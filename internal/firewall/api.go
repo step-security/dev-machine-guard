@@ -76,9 +76,11 @@ var (
 )
 
 // fetchLatest asks latest-firewall what this device should run. A nil
-// response comes with the outcome to return: not available (404/501, one
-// line, no report) or failed (reported).
-func (m *Manager) fetchLatest(ctx context.Context) (*latestResponse, Outcome) {
+// response comes with the outcome to return: not available (501, or 404 when
+// downloading; one line, no report) or failed (reported). With bundled, a
+// 404 (no build served for this arch) is not a removal, so it reads as an
+// install answer: the bundled zip needs nothing from the response.
+func (m *Manager) fetchLatest(ctx context.Context, bundled bool) (*latestResponse, Outcome) {
 	q := url.Values{}
 	q.Set("os", "windows")
 	q.Set("arch", m.Arch)
@@ -109,6 +111,8 @@ attempts:
 		case err != nil:
 			lastErr = fmt.Sprintf("[%s] %v (attempt %d/%d)", telemetry.NetErrorCode(err), err, attempt, apiAttempts)
 			continue
+		case status == http.StatusNotFound && bundled:
+			return &latestResponse{Action: "install"}, ""
 		case status == http.StatusNotFound || status == http.StatusNotImplemented:
 			m.Logf("firewall: the on-device firewall is not available yet (latest-firewall returned HTTP %d); skipping it on this tick", status)
 			return nil, OutcomeNotAvailable
@@ -223,39 +227,47 @@ func validPackagesURL(raw, packagesPath string) bool {
 	return strings.HasSuffix(u.EscapedPath(), "/"+packagesPath) && !strings.Contains(u.EscapedPath(), "..")
 }
 
-// sendRemoved tells the API the requested removal is done (POST
-// devices/<id>/firewall/lifecycle {"event":"removed"}), which marks the
-// device removed in the console at once. Best effort, like the loader's
-// Send-OnDeviceFirewallRemoved: 2 attempts of 3 s; 2xx and 4xx are final.
+// sendRemoved tells the API the requested removal is done (lifecycle
+// "removed"), which marks the device removed in the console at once, like the
+// loader's Send-OnDeviceFirewallRemoved.
 func (m *Manager) sendRemoved(ctx context.Context) {
+	if !m.sendLifecycle(ctx, "removed") {
+		m.Logf("firewall: could not report the on-device firewall removal to the API; the console updates once its last check-in ages out")
+	}
+}
+
+// sendLifecycle POSTs devices/<id>/firewall/lifecycle {"event":event}. Best
+// effort, the loaders' rule: 2 attempts of 3 s; a 2xx or 4xx answer is final
+// (reported true), anything else is not.
+func (m *Manager) sendLifecycle(ctx context.Context, event string) bool {
 	id := m.DeviceID()
 	if id == "" {
-		return
+		return false
 	}
 	endpoint := fmt.Sprintf("%s/v1/%s/developer-mdm-agent/devices/%s/firewall/lifecycle",
 		strings.TrimRight(m.APIEndpoint, "/"), url.PathEscape(m.CustomerID), url.PathEscape(id))
 	for attempt := 1; attempt <= lifecycleAttempts; attempt++ {
 		if attempt > 1 {
 			if m.Sleep(ctx, residueCheckPeriod) != nil {
-				return
+				return false
 			}
 		}
-		status, err := m.postLifecycle(ctx, endpoint)
+		status, err := m.postLifecycle(ctx, endpoint, event)
 		switch {
 		case err == nil && status < 300:
-			return
+			return true
 		case err == nil && status < 500:
-			m.Logf("firewall: the API did not record the on-device firewall removal (HTTP %d)", status)
-			return
+			m.Logf("firewall: the API did not record the on-device firewall event %q (HTTP %d)", event, status)
+			return true
 		}
 	}
-	m.Logf("firewall: could not report the on-device firewall removal to the API; the console updates once its last check-in ages out")
+	return false
 }
 
-func (m *Manager) postLifecycle(ctx context.Context, endpoint string) (int, error) {
+func (m *Manager) postLifecycle(ctx context.Context, endpoint, event string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(`{"event":"removed"}`)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(`{"event":"`+event+`"}`)))
 	if err != nil {
 		return 0, err
 	}

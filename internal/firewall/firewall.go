@@ -6,6 +6,19 @@
 // install directory, named mutex, verification, upgrade with rollback, removal
 // and on_device_firewall_* run-status codes.
 //
+// Where the firewall comes from: never a runtime download. The MSI carries
+// the firewall release zip (seed\<v>\stepsecurity-ondevice-firewall.zip, with
+// its .sha256 and .sha256.sig) when it is installed with
+// INSTALLONDEVICEFIREWALL=1, adopt-seed copies it into versions\<v>\, and
+// self-update brings each DMG release's zip into the new versions\<v>\ on
+// hosts with install_on_device_firewall on (selfupdate Client.Firewall). The
+// firewall step installs or upgrades from the running version's copy, else
+// the seed's (Manager.BundleDirs). latest-firewall is still asked, for the
+// console's removal (action uninstall) and as the backend's go-ahead (501
+// means no install); its release fields are not used. Only test-key builds
+// can still download a firewall release (DMG_TEST_FIREWALL_DOWNLOAD=1,
+// testkeys_on.go), to test firewall builds that no DMG release carries.
+//
 // Who calls it, and when:
 //   - Reconcile: the SYSTEM update tick (`self-update --system`), after the
 //     agent's own update, only from an MSI layout. On a loader install the
@@ -77,6 +90,11 @@ const (
 	downloadTimeout   = 3 * time.Minute
 	maxPackageBytes   = 64 << 20
 	exeVersionTimeout = 15 * time.Second
+	// installerPoll and installerWait: a tick that finds a Windows Installer
+	// transaction running (the MSI's own install action starts one right
+	// after it registers the tasks) waits for it to end, at most this long.
+	installerPoll     = 5 * time.Second
+	installerWait     = 2 * time.Minute
 	exeCommandTimeout = 60 * time.Second
 	stopTimeout       = 45 * time.Second
 	// swapBudget covers the swap's worst case: a stop wait and an install,
@@ -110,6 +128,11 @@ const (
 	// CodeMSITooOld is new (no loader counterpart): installing was asked
 	// for, but the installed MSI predates FirstFirewallMSIVersion.
 	CodeMSITooOld = "on_device_firewall_msi_too_old"
+	// CodeBundleMissing is new (no loader counterpart): installing was asked
+	// for, but neither the running version nor the seed carries the
+	// firewall zip (an MSI installed without INSTALLONDEVICEFIREWALL=1 whose
+	// config was turned on another way, or a release built without one).
+	CodeBundleMissing = "on_device_firewall_bundle_missing"
 )
 
 // Outcome is what one Reconcile did.
@@ -184,9 +207,12 @@ type Manager struct {
 	ConfigPath string
 	// Dir and DataDir are the install and data dirs (fwpath).
 	Dir, DataDir string
-	// StateDir is a SYSTEM/Administrators-only dir for staging and the
-	// report state (the MSI layout's state\).
+	// StateDir is a SYSTEM/Administrators-only dir for staging, the report
+	// state and the error-reported marker (the MSI layout's state\).
 	StateDir string
+	// BundleDirs are searched in order for the firewall zip (the running
+	// version's dir, then the seed's).
+	BundleDirs []string
 	// SelfExe is this agent's exe, the Authenticode reference.
 	SelfExe string
 
@@ -284,7 +310,9 @@ func (m *Manager) msiAllowsInstall() (bool, string) {
 // or remove the firewall as latest-firewall says. ctx bounds it
 // (ReconcileTimeout). It never panics past its caller: a panic is reported as
 // on_device_firewall_unhandled_error, so the update tick's exit code, which
-// the bootstrap counts, is never affected.
+// the bootstrap counts, is never affected. A step that completes after an
+// earlier one reported a failure tells the API (lifecycle "succeeded"),
+// which clears the device's firewall error in the console, as the loaders do.
 func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 	m.normalize()
 	defer func() {
@@ -294,11 +322,20 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 			out = OutcomeFailed
 		}
 	}()
+	out = m.reconcile(ctx)
+	switch out {
+	case OutcomeNothing, OutcomeUpToDate, OutcomeInstalled, OutcomeRemoved, OutcomeNotAvailable:
+		m.reportRecovered(ctx)
+	}
+	return out
+}
+
+func (m *Manager) reconcile(ctx context.Context) Outcome {
 	present := m.present()
 	if !m.WantInstall && !present {
 		return OutcomeNothing
 	}
-	if m.Sys.InstallerBusy() {
+	if !m.waitInstaller(ctx) {
 		m.Logf("firewall: a Windows Installer transaction is running; skipping the on-device firewall on this tick")
 		return OutcomeBusy
 	}
@@ -317,7 +354,8 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 		return OutcomeFailed
 	}
 
-	resp, out := m.fetchLatest(ctx)
+	download := testFirewallDownload()
+	resp, out := m.fetchLatest(ctx, !download)
 	if resp == nil {
 		return out
 	}
@@ -335,6 +373,10 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 		m.fail(ctx, CodeMSITooOld, "", msiWhy)
 		return OutcomeFailed
 	}
+	if !download {
+		return m.installBundle(ctx)
+	}
+	m.Logf("firewall: WARNING: test-key build with DMG_TEST_FIREWALL_DOWNLOAD=1: downloading the firewall release latest-firewall serves")
 	rel, ok := m.validate(ctx, resp)
 	if !ok {
 		return OutcomeFailed
@@ -343,6 +385,31 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 		return OutcomeFailed
 	}
 	return m.installRelease(ctx, rel)
+}
+
+// waitInstaller reports whether no Windows Installer transaction runs,
+// waiting for one to end for at most installerWait, and never into the time
+// the swap needs (swapBudget) plus a minute for staging.
+func (m *Manager) waitInstaller(ctx context.Context) bool {
+	if !m.Sys.InstallerBusy() {
+		return true
+	}
+	deadline := m.Now().Add(installerWait)
+	if dl, ok := ctx.Deadline(); ok {
+		if latest := dl.Add(-swapBudget - time.Minute); latest.Before(deadline) {
+			deadline = latest
+		}
+	}
+	m.Logf("firewall: a Windows Installer transaction is running; waiting for it to end")
+	for m.Now().Before(deadline) {
+		if m.Sleep(ctx, installerPoll) != nil {
+			return false
+		}
+		if !m.Sys.InstallerBusy() {
+			return true
+		}
+	}
+	return false
 }
 
 // Uninstall removes a present firewall for the agent's `uninstall`: its own

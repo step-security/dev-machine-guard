@@ -11,6 +11,12 @@ import (
 // reportStateFile, in StateDir, records when each failure was last posted.
 const reportStateFile = "firewall-reports.json"
 
+// errorReportedFile, in StateDir, is present once a firewall step reported a
+// failure: the next step that completes tells the API (lifecycle
+// "succeeded"), which clears the device's firewall error in the console. The
+// loaders keep the same marker (macOS FIREWALL_ERROR_REPORTED).
+const errorReportedFile = "firewall-error-reported"
+
 // reportState maps a failure key (code, plus the served release when there
 // is one) to when it was last posted.
 type reportState struct {
@@ -22,6 +28,7 @@ type reportState struct {
 // execution status in the console, and the update tick runs hourly. A new
 // release, or another failure, posts at once.
 func (m *Manager) fail(ctx context.Context, code, releaseKey, msg string) {
+	m.markErrorReported()
 	key := code
 	if releaseKey != "" {
 		key += "|" + releaseKey
@@ -42,6 +49,33 @@ func (m *Manager) fail(ctx context.Context, code, releaseKey, msg string) {
 	}
 	st.Reported[key] = now
 	m.saveReports(st)
+}
+
+// markErrorReported records that a failure was reported (before the post, so
+// a run killed mid-report still clears it later).
+func (m *Manager) markErrorReported() {
+	if m.StateDir == "" {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(m.StateDir, errorReportedFile), nil, 0o600) // #nosec G306 -- protected state dir
+}
+
+// reportRecovered tells the API that a firewall step completed after an
+// earlier one reported a failure (lifecycle "succeeded"). Nothing is sent
+// while no failure is on record, so a healthy step makes no request. A final
+// answer (2xx or 4xx) deletes the marker; otherwise the next step retries.
+func (m *Manager) reportRecovered(ctx context.Context) {
+	if m.StateDir == "" {
+		return
+	}
+	marker := filepath.Join(m.StateDir, errorReportedFile)
+	if _, err := os.Lstat(marker); err != nil {
+		return
+	}
+	if m.sendLifecycle(ctx, "succeeded") {
+		_ = os.Remove(marker)
+		m.Logf("firewall: told the API the on-device firewall step completed after an earlier failure")
+	}
 }
 
 // clearReports forgets posted failures after a success, so the next failure

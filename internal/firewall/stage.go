@@ -17,6 +17,7 @@ import (
 
 	"github.com/step-security/dev-machine-guard/internal/fwpath"
 	"github.com/step-security/dev-machine-guard/internal/telemetry"
+	"github.com/step-security/dev-machine-guard/internal/updatestate"
 )
 
 // exeVersion is what `<exe> version --json` prints.
@@ -77,23 +78,130 @@ func (m *Manager) verifySignature(ctx context.Context, rel release) bool {
 		m.fail(ctx, CodeResponseInvalid, rel.key(), msg)
 		return false
 	}
-	signed := strings.TrimSpace(rel.Signed)
+	return m.checkSignedChecksum(ctx, rel.Checksum, rel.Signed, "on-device firewall "+rel.String(), rel.key())
+}
+
+// checkSignedChecksum verifies signed (base64 of the armored SSH signature,
+// or the armor itself) over checksum with the release key, reporting a
+// failure under key with what naming the file.
+func (m *Manager) checkSignedChecksum(ctx context.Context, checksum, signed, what, key string) bool {
+	signed = strings.TrimSpace(signed)
 	if !strings.HasPrefix(signed, "-----BEGIN") {
 		decoded, err := base64.StdEncoding.DecodeString(signed)
 		if err != nil || len(decoded) == 0 {
-			msg := fmt.Sprintf("Failed to base64-decode signed_checksum for on-device firewall %s", rel)
+			msg := fmt.Sprintf("Failed to base64-decode signed_checksum for %s", what)
 			m.Logf("firewall: %s", msg)
-			m.fail(ctx, CodeSignatureDecodeFailed, rel.key(), msg)
+			m.fail(ctx, CodeSignatureDecodeFailed, key, msg)
 			return false
 		}
 	}
-	if err := m.verifyChecksum(rel.Checksum, []byte(signed)); err != nil {
-		msg := fmt.Sprintf("Checksum signature verification failed for on-device firewall %s: %v", rel, err)
+	if err := m.verifyChecksum(checksum, []byte(signed)); err != nil {
+		msg := fmt.Sprintf("Checksum signature verification failed for %s: %v", what, err)
 		m.Logf("firewall: %s; not installing", msg)
-		m.fail(ctx, CodeSignatureInvalid, rel.key(), msg)
+		m.fail(ctx, CodeSignatureInvalid, key, msg)
 		return false
 	}
 	return true
+}
+
+// stageBundle verifies the bundled zip (a copy of it, so the file checked is
+// the file unpacked) the way a download is verified, with no network: its
+// sha256 against the .sha256 beside it when present, the .sha256.sig beside
+// it with the release key (required), the zip shape, the Authenticode
+// publisher and the exe's version --json. It returns the staged exe and the
+// private staging dir (the caller removes it).
+func (m *Manager) stageBundle(ctx context.Context, zip, key string) (exe, dir string, ok bool) {
+	dir, err := os.MkdirTemp(m.StateDir, "fw-staging-")
+	if err != nil {
+		msg := fmt.Sprintf("Failed to create a staging dir: %v", err)
+		m.Logf("firewall: %s", msg)
+		m.fail(ctx, CodeMktempFailed, key, msg)
+		return "", "", false
+	}
+	staged := filepath.Join(dir, updatestate.FirewallZipFile)
+	if err := copyFile(zip, staged); err != nil {
+		msg := fmt.Sprintf("Failed to copy %s to the staging dir: %v", zip, err)
+		m.Logf("firewall: %s", msg)
+		m.fail(ctx, CodeMktempFailed, key, msg)
+		return "", dir, false
+	}
+	sum, err := fileSHA256(staged)
+	if err != nil || sum != key {
+		msg := fmt.Sprintf("%s changed while it was staged", zip)
+		m.Logf("firewall: %s", msg)
+		m.fail(ctx, CodeChecksumMismatch, key, msg)
+		return "", dir, false
+	}
+	src := filepath.Dir(zip)
+	if b, err := os.ReadFile(filepath.Join(src, updatestate.FirewallSumFile)); err == nil { // #nosec G304 -- MSI/updater-owned dir
+		if want := strings.ToLower(strings.TrimSpace(string(b))); want != sum {
+			msg := fmt.Sprintf("%s sha256 %s does not match %s (%s)", zip, sum, updatestate.FirewallSumFile, want)
+			m.Logf("firewall: %s", msg)
+			m.fail(ctx, CodeChecksumMismatch, key, msg)
+			return "", dir, false
+		}
+	}
+	if testFirewallUnsigned() {
+		m.Logf("firewall: WARNING: test-key build with DMG_TEST_FIREWALL_UNSIGNED=1: skipping the signed-checksum check of %s", zip)
+	} else {
+		sig, err := os.ReadFile(filepath.Join(src, updatestate.FirewallSigFile)) // #nosec G304 -- MSI/updater-owned dir
+		if err != nil || len(strings.TrimSpace(string(sig))) == 0 {
+			msg := fmt.Sprintf("No signed checksum (%s) beside %s", updatestate.FirewallSigFile, zip)
+			m.Logf("firewall: %s; not installing", msg)
+			m.fail(ctx, CodeSignatureInvalid, key, msg)
+			return "", dir, false
+		}
+		if !m.checkSignedChecksum(ctx, sum, string(sig), zip, key) {
+			return "", dir, false
+		}
+	}
+	exe = filepath.Join(dir, "unpacked", fwpath.ExeName)
+	if err := unpackExe(staged, exe); err != nil {
+		msg := fmt.Sprintf("%s: %v", zip, err)
+		m.Logf("firewall: failed to unpack the on-device firewall: %s", msg)
+		m.fail(ctx, CodeUnpackFailed, key, msg)
+		return "", dir, false
+	}
+	if testFirewallUnsigned() {
+		m.Logf("firewall: WARNING: test-key build with DMG_TEST_FIREWALL_UNSIGNED=1: skipping the Authenticode check of %s", zip)
+	} else if err := m.Sys.VerifyPublisher(exe, m.SelfExe); err != nil {
+		msg := fmt.Sprintf("On-device firewall in %s: %v", zip, err)
+		m.Logf("firewall: Authenticode check failed: %s", msg)
+		m.fail(ctx, CodeAuthenticodeFailed, key, msg)
+		return "", dir, false
+	}
+	v := m.exeVersionOf(ctx, exe)
+	if v == nil {
+		msg := fmt.Sprintf("The on-device firewall in %s does not report its version (version --json)", zip)
+		m.Logf("firewall: %s", msg)
+		m.fail(ctx, CodeBuildMismatch, key, msg)
+		return "", dir, false
+	}
+	m.Logf("firewall: on-device firewall %s in %s verified", v, zip)
+	return exe, dir, true
+}
+
+// zipExeSHA256 is the sha256 of the firewall exe inside a well-formed
+// package zip (one entry, the exe), read without unpacking it.
+func zipExeSHA256(zipPath string) (string, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return "", err
+	}
+	defer zr.Close()
+	if len(zr.File) != 1 || zr.File[0].Name != fwpath.ExeName || zr.File[0].UncompressedSize64 > maxPackageBytes {
+		return "", errors.New("not a firewall package zip")
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(rc, maxPackageBytes+1)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // stage downloads, verifies and unpacks rel into a new private dir under

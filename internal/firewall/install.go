@@ -5,35 +5,87 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/step-security/dev-machine-guard/internal/updatestate"
 )
 
-// installRelease applies an install answer: nothing when the installed exe
-// is rel and the service runs it with this ConfigPath; otherwise stage and
-// verify, copy the new exe beside the old one (.next), stop the service
-// (at most stopTimeout), keep the old exe (.old), move the new one in and run
-// its `install --config <ConfigPath>`, which registers (or updates) and
-// starts the service. When that fails the old exe comes back and is
-// installed again. The loader's Install-OnDeviceFirewall.
+// installRelease applies a downloaded release (test-key builds only, see
+// testFirewallDownload): nothing when the installed exe is rel and the
+// service runs it with this ConfigPath; otherwise download, verify and swap.
 func (m *Manager) installRelease(ctx context.Context, rel release) Outcome {
-	exe := m.exe()
-	installed := m.exeVersionOf(ctx, exe)
+	installed := m.exeVersionOf(ctx, m.exe())
 	if installed.matches(rel) && m.serviceCurrent() {
 		m.Logf("firewall: on-device firewall %s is up to date and running", rel)
 		m.clearReports()
 		return OutcomeUpToDate
 	}
+	return m.stageAndSwap(ctx, installed.String(), rel.String(), rel.key(), func(ctx context.Context) (string, string, bool) {
+		return m.stage(ctx, rel)
+	})
+}
 
-	// Staging gets what is left of ctx minus swapBudget; the swap, once
-	// started, runs to its end on its own budget: an install cancelled
-	// half-way would leave the service stopped.
+// installBundle installs or upgrades the firewall from the bundled zip, with
+// no download: nothing when the installed exe is byte for byte the zip's and
+// the service runs it with this ConfigPath; otherwise verify the zip and
+// swap.
+func (m *Manager) installBundle(ctx context.Context) Outcome {
+	zip := m.findBundle()
+	if zip == "" {
+		msg := fmt.Sprintf("install_on_device_firewall is on, but no %s is in %s; install the MSI with INSTALLONDEVICEFIREWALL=1",
+			updatestate.FirewallZipFile, strings.Join(m.BundleDirs, " or "))
+		m.Logf("firewall: not installing the on-device firewall: %s", msg)
+		m.fail(ctx, CodeBundleMissing, "", msg)
+		return OutcomeFailed
+	}
+	if want, err := zipExeSHA256(zip); err == nil {
+		if got, err := updatestate.FileSHA256(m.exe()); err == nil && got == want && m.serviceCurrent() {
+			m.Logf("firewall: the on-device firewall in %s is installed and running", zip)
+			m.clearReports()
+			return OutcomeUpToDate
+		}
+	}
+	key, _ := updatestate.FileSHA256(zip)
+	installed := m.exeVersionOf(ctx, m.exe())
+	return m.stageAndSwap(ctx, installed.String(), "from "+zip, key, func(ctx context.Context) (string, string, bool) {
+		return m.stageBundle(ctx, zip, key)
+	})
+}
+
+// findBundle is the first BundleDirs entry that holds the firewall zip.
+func (m *Manager) findBundle() string {
+	for _, d := range m.BundleDirs {
+		if d == "" {
+			continue
+		}
+		if p := filepath.Join(d, updatestate.FirewallZipFile); fileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// stageAndSwap stages with stage (what is left of ctx minus swapBudget), then
+// swaps the staged exe in: copy it beside the old one (.next), stop the
+// service (at most stopTimeout), keep the old exe (.old), move the new one in
+// and run its `install --config <ConfigPath>`, which registers (or updates)
+// and starts the service. When that fails the old exe comes back and is
+// installed again. The loader's Install-OnDeviceFirewall. The swap, once
+// started, runs to its end on its own budget: an install cancelled half-way
+// would leave the service stopped.
+func (m *Manager) stageAndSwap(ctx context.Context, from, to, key string, stage func(context.Context) (exe, dir string, ok bool)) Outcome {
 	stageCtx := ctx
 	if dl, has := ctx.Deadline(); has {
 		var cancel context.CancelFunc
 		stageCtx, cancel = context.WithDeadline(ctx, dl.Add(-swapBudget))
 		defer cancel()
 	}
-	staged, dir, ok := m.stage(stageCtx, rel)
+	if stageCtx.Err() != nil {
+		m.Logf("firewall: not enough time left on this tick to replace the on-device firewall; the next tick does it")
+		return OutcomeBusy
+	}
+	staged, dir, ok := stage(stageCtx)
 	if dir != "" {
 		defer func() { _ = os.RemoveAll(dir) }()
 	}
@@ -43,29 +95,30 @@ func (m *Manager) installRelease(ctx context.Context, rel release) Outcome {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), swapBudget)
 	defer cancel()
 
+	exe := m.exe()
 	// Copy the new exe next to the old one while the old one still runs, so
 	// a failed copy leaves the installed firewall untouched.
 	next, old := exe+".next", exe+".old"
 	if err := os.MkdirAll(m.Dir, 0o755); err != nil { // #nosec G301 -- Program Files: SYSTEM/Admins write, Users read
-		m.appInstallFailed(ctx, rel, fmt.Sprintf("Failed to create %s: %v", m.Dir, err))
+		m.appInstallFailed(ctx, key, fmt.Sprintf("Failed to create %s: %v", m.Dir, err))
 		return OutcomeFailed
 	}
 	_ = os.Remove(next)
 	if err := copyFile(staged, next); err != nil {
 		_ = os.Remove(next)
-		m.appInstallFailed(ctx, rel, fmt.Sprintf("Failed to copy the on-device firewall to %s: %v", m.Dir, err))
+		m.appInstallFailed(ctx, key, fmt.Sprintf("Failed to copy the on-device firewall to %s: %v", m.Dir, err))
 		return OutcomeFailed
 	}
 
 	st, _ := m.Sys.Service.Status()
 	hadService := st.Exists
 	if hadService {
-		m.Logf("firewall: stopping the installed on-device firewall %s...", installed)
+		m.Logf("firewall: stopping the installed on-device firewall %s...", from)
 		if !m.stopAndWait(ctx) {
 			_ = os.Remove(next)
 			msg := fmt.Sprintf("Service %s still running %s after stop", ServiceName, stopTimeout)
 			m.Logf("firewall: the on-device firewall service did not stop, not replacing it")
-			m.fail(ctx, CodeStopFailed, rel.key(), msg)
+			m.fail(ctx, CodeStopFailed, key, msg)
 			// Leave it running as it was.
 			_ = m.Sys.Service.Start()
 			return OutcomeFailed
@@ -92,7 +145,7 @@ func (m *Manager) installRelease(ctx context.Context, rel release) Outcome {
 		if hadService {
 			_ = m.Sys.Service.Start()
 		}
-		m.appInstallFailed(ctx, rel, fmt.Sprintf("Failed to install %s: %v", exe, err))
+		m.appInstallFailed(ctx, key, fmt.Sprintf("Failed to install %s: %v", exe, err))
 		return OutcomeFailed
 	}
 
@@ -102,23 +155,23 @@ func (m *Manager) installRelease(ctx context.Context, rel release) Outcome {
 			m.Logf("firewall: the on-device firewall's install failed (exit %d); restoring the previous version", code)
 			rolledBack = m.rollback(ctx, exe, old)
 		}
-		msg := fmt.Sprintf("%s install failed for %s (exit %d): %s (%s)", exe, rel.Version, code, out, rolledBack)
+		msg := fmt.Sprintf("%s install failed for %s (exit %d): %s (%s)", exe, to, code, out, rolledBack)
 		m.Logf("firewall: failed to install the on-device firewall service: %s", msg)
-		m.fail(ctx, CodeServiceInstallFailed, rel.key(), msg)
+		m.fail(ctx, CodeServiceInstallFailed, key, msg)
 		return OutcomeFailed
 	}
 	// Best effort: a leftover is removed by the next upgrade.
 	if hasOld {
 		_ = os.Remove(old)
 	}
-	m.Logf("firewall: on-device firewall %s installed and started", rel)
+	m.Logf("firewall: on-device firewall %s installed and started", to)
 	m.clearReports()
 	return OutcomeInstalled
 }
 
-func (m *Manager) appInstallFailed(ctx context.Context, rel release, msg string) {
+func (m *Manager) appInstallFailed(ctx context.Context, key, msg string) {
 	m.Logf("firewall: failed to install the on-device firewall: %s", msg)
-	m.fail(ctx, CodeAppInstallFailed, rel.key(), msg)
+	m.fail(ctx, CodeAppInstallFailed, key, msg)
 }
 
 // rollback puts the previous exe back and installs it again; it returns

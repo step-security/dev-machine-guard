@@ -1,0 +1,232 @@
+package firewall
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/step-security/dev-machine-guard/internal/fwpath"
+)
+
+// The bundled zip installs with no download: only latest-firewall is asked
+// (for removal), the release download URL and the packages mirror never.
+func TestReconcile_BundleInstallsWithoutDownload(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	h.bundle(1, "0.2.0", "42", false) // the seed only (no self-update yet)
+	h.serve("0.9.0", "99", makeZip(t, map[string][]byte{fwpath.ExeName: exeContent("0.9.0", "99", false)}), testSigned)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s, reports %q", got, h.reports)
+	}
+	if v := h.installedVersion(); v != "0.2.0 (42)" {
+		t.Errorf("installed %q, want the bundled 0.2.0", v)
+	}
+	for i, u := range h.api.requests {
+		if !strings.HasSuffix(u.Path, "/latest-firewall") {
+			t.Errorf("request %d to %s%s: only latest-firewall may be asked", i, h.api.hosts[i], u.Path)
+		}
+	}
+	if len(h.verified) != 1 || !strings.HasSuffix(h.verified[0], "|"+h.m.SelfExe) {
+		t.Errorf("Authenticode checks %v, want one against the agent", h.verified)
+	}
+	h.wantReports()
+	h.wantNoStaging()
+
+	// Byte-identical exe and the service running it: up to date, no work.
+	if got := h.m.Reconcile(context.Background()); got != OutcomeUpToDate {
+		t.Fatalf("second Reconcile = %s", got)
+	}
+	if h.svc.stops != 0 || len(h.verified) != 1 {
+		t.Errorf("an up-to-date firewall was touched (stops %d, checks %d)", h.svc.stops, len(h.verified))
+	}
+}
+
+// The running version's zip (self-update brought it) wins over the seed's.
+func TestReconcile_BundlePrefersRunningVersion(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	h.bundle(1, "0.1.0", "41", false)
+	h.bundle(0, "0.2.0", "42", false)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	if v := h.installedVersion(); v != "0.2.0 (42)" {
+		t.Errorf("installed %q, want the running version's 0.2.0", v)
+	}
+}
+
+// Turned on with no zip anywhere: reported once a day, nothing downloaded.
+func TestReconcile_BundleMissing(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	h.serveExe("0.2.0", "42", false)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	h.wantReports(CodeBundleMissing)
+	if h.api.assetHits() != 0 {
+		t.Error("downloaded the firewall with no bundle")
+	}
+	h.m.Reconcile(context.Background())
+	h.wantReports(CodeBundleMissing)
+}
+
+// The bundled zip is verified like a download, with the loader's codes.
+func TestReconcile_BundleChecks(t *testing.T) {
+	exe := exeContent("0.2.0", "42", false)
+	good := func(t *testing.T) []byte { return makeZip(t, map[string][]byte{fwpath.ExeName: exe}) }
+	for _, tc := range []struct {
+		name   string
+		zip    func(t *testing.T) []byte
+		sum    string // "" = the zip's; "-" = no .sha256
+		sig    string
+		sigErr error
+		pubErr error
+		code   string
+	}{
+		{"no signed checksum", good, "", "", nil, nil, CodeSignatureInvalid},
+		{"undecodable signature", good, "", "%%%", nil, nil, CodeSignatureDecodeFailed},
+		{"bad signature", good, "", testSigned, errors.New("bad"), nil, CodeSignatureInvalid},
+		{"sha256 sidecar mismatch", good, strings.Repeat("0", 64), testSigned, nil, nil, CodeChecksumMismatch},
+		{"wrong publisher", good, "", testSigned, nil, errors.New("signed by someone else"), CodeAuthenticodeFailed},
+		{"extra entry", func(t *testing.T) []byte {
+			return makeZip(t, map[string][]byte{fwpath.ExeName: exe, "readme.txt": []byte("x")})
+		}, "", testSigned, nil, nil, CodeUnpackFailed},
+		{"not a zip", func(*testing.T) []byte { return []byte("nope") }, "", testSigned, nil, nil, CodeUnpackFailed},
+		{"exe without a version", func(t *testing.T) []byte {
+			return makeZip(t, map[string][]byte{fwpath.ExeName: []byte("not json")})
+		}, "", testSigned, nil, nil, CodeBuildMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, testEndpoint)
+			h.m.WantInstall = true
+			h.sigErr, h.pubErr = tc.sigErr, tc.pubErr
+			z := tc.zip(t)
+			sum := tc.sum
+			switch sum {
+			case "":
+				sum = sha(z)
+			case "-":
+				sum = ""
+			}
+			h.bundleFiles(0, z, sum, tc.sig)
+			if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
+				t.Fatalf("Reconcile = %s", got)
+			}
+			h.wantReports(tc.code)
+			if fileExists(h.m.exe()) {
+				t.Error("an unverified exe was installed")
+			}
+			h.wantNoStaging()
+		})
+	}
+}
+
+// A .sha256 sidecar is optional; the signature is not.
+func TestReconcile_BundleWithoutSumFile(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	z := makeZip(t, map[string][]byte{fwpath.ExeName: exeContent("0.2.0", "42", false)})
+	h.bundleFiles(0, z, "", testSigned)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s, reports %q", got, h.reports)
+	}
+}
+
+// After a reported failure, the next step that completes posts lifecycle
+// "succeeded" once (clearing the console's firewall error); a healthy step
+// posts nothing; an unanswered post keeps the marker for the next step.
+func TestReconcile_ReportsSucceededAfterFailure(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	marker := filepath.Join(h.m.StateDir, errorReportedFile)
+
+	h.bundle(0, "0.2.0", "42", true) // install fails
+	h.m.Reconcile(context.Background())
+	h.wantReports(CodeServiceInstallFailed)
+	if !fileExists(marker) {
+		t.Fatal("no marker after a reported failure")
+	}
+	if len(h.api.events) != 0 {
+		t.Fatalf("events after a failure: %v", h.api.events)
+	}
+
+	// The API is down for lifecycle: the marker stays.
+	h.api.lifeStatus = 503
+	h.bundle(0, "0.2.1", "43", false)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	if !fileExists(marker) || len(h.api.events) != lifecycleAttempts {
+		t.Fatalf("marker %v, events %v", fileExists(marker), h.api.events)
+	}
+
+	h.api.lifeStatus = 0
+	if got := h.m.Reconcile(context.Background()); got != OutcomeUpToDate {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	if fileExists(marker) {
+		t.Error("marker kept after the API took the event")
+	}
+	last := h.api.events[len(h.api.events)-1]
+	if last != "succeeded" || h.api.lifecycle[len(h.api.lifecycle)-1] != testDevice {
+		t.Errorf("last event %q for %q", last, h.api.lifecycle[len(h.api.lifecycle)-1])
+	}
+	n := len(h.api.events)
+	h.m.Reconcile(context.Background())
+	if len(h.api.events) != n {
+		t.Errorf("a healthy step posted %v", h.api.events[n:])
+	}
+}
+
+// Nothing to do also counts as a completed step (the loader's rule).
+func TestReconcile_SucceededWhenNothingToDo(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	must(t, os.WriteFile(filepath.Join(h.m.StateDir, errorReportedFile), nil, 0o600))
+	if got := h.m.Reconcile(context.Background()); got != OutcomeNothing {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	if len(h.api.events) != 1 || h.api.events[0] != "succeeded" {
+		t.Errorf("events %v", h.api.events)
+	}
+}
+
+// A tick that finds msiexec running (the MSI's install action starts the
+// update task inside its own transaction) waits for it to end, bounded.
+func TestReconcile_WaitsForInstaller(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	h.bundle(0, "0.2.0", "42", false)
+	polls := 0
+	h.m.Sys.InstallerBusy = func() bool { polls++; return polls <= 3 }
+	ctx, cancel := context.WithTimeout(context.Background(), ReconcileTimeout)
+	defer cancel()
+	if got := h.m.Reconcile(ctx); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s", got)
+	}
+
+	h = newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	h.bundle(0, "0.2.0", "42", false)
+	h.busy = true
+	start := h.now
+	if got := h.m.Reconcile(ctx); got != OutcomeBusy {
+		t.Fatalf("still busy: Reconcile = %s", got)
+	}
+	if waited := h.now.Sub(start); waited > installerWait+installerPoll {
+		t.Errorf("waited %s, more than %s", waited, installerWait)
+	}
+	if len(h.api.requests) != 0 || len(h.reports) != 0 {
+		t.Errorf("requests %d, reports %v while busy", len(h.api.requests), h.reports)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
