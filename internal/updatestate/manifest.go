@@ -24,6 +24,23 @@ const (
 // its manifest.
 var VersionFiles = []string{AgentFile, LauncherFile, LinuxFile}
 
+// The on-device firewall release zip a Windows MSI may carry (only when it
+// was installed with INSTALLONDEVICEFIREWALL=1), byte for byte the
+// firewall release's asset, with its sha256 and that release's signed
+// checksum. Self-update adds them to a version on hosts where
+// install_on_device_firewall is on. The agent's firewall step installs the
+// firewall from them, with no download.
+const (
+	FirewallZipFile = "stepsecurity-ondevice-firewall.zip"
+	FirewallSumFile = FirewallZipFile + ".sha256"
+	FirewallSigFile = FirewallZipFile + ".sha256.sig"
+)
+
+// OptionalVersionFiles may be in a version directory. When present they are
+// in its manifest and verified like VersionFiles; their absence never makes
+// a version incomplete.
+var OptionalVersionFiles = []string{FirewallZipFile, FirewallSumFile, FirewallSigFile}
+
 // maxManifestSize bounds what ReadManifest reads.
 const maxManifestSize = 64 << 10
 
@@ -99,6 +116,20 @@ func VerifyVersionDir(dir string, v Version) error {
 		got, err := FileSHA256(filepath.Join(dir, name))
 		if err != nil {
 			return err
+		}
+		if got != want {
+			return fmt.Errorf("updatestate: %s in %s does not match its manifest hash", name, dir)
+		}
+	}
+	// An optional file the manifest lists must be there and match.
+	for _, name := range OptionalVersionFiles {
+		want := m.Files[name]
+		if want == "" {
+			continue
+		}
+		got, err := FileSHA256(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrIncomplete, name, err)
 		}
 		if got != want {
 			return fmt.Errorf("updatestate: %s in %s does not match its manifest hash", name, dir)
