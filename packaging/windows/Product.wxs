@@ -18,6 +18,15 @@
                               architecture: Windows on ARM runs an aarch64
                               WSL2 kernel. Windows never executes it.
     -d Arch=<x64|arm64>       selects InstallScope + UpgradeCode
+    -d FirewallZipPath=<path> optional: the on-device firewall release zip
+                              of the MSI's arch (byte for byte the firewall
+                              release asset), installed as
+                              seed\<Version>\stepsecurity-ondevice-firewall.zip
+                              ONLY when the install asks for the firewall
+                              (INSTALLONDEVICEFIREWALL=1, remembered).
+    -d FirewallSumPath=<path> optional: that zip's .sha256 (same rule)
+    -d FirewallSigPath=<path> optional: that zip's .sha256.sig (same rule;
+                              release builds always pass it)
 
   Self-update layout (see internal/launcher/bootstrap.go):
 
@@ -26,6 +35,8 @@
       seed\<Version>\{stepsecurity-dev-machine-guard.exe,
                      stepsecurity-dev-machine-guard-task.exe,
                      dmg-linux}                       MSI (read-only fallback)
+                     {stepsecurity-ondevice-firewall.zip, .sha256, .sha256.sig}
+                                                      MSI, only with the firewall
       versions\, state\                               updater-owned, created by
                                                       the adopt-seed CA
 
@@ -118,6 +129,33 @@
          bootstrap.json key (install_on_device_firewall). -->
     <Property Id="INSTALLONDEVICEFIREWALL" Secure="yes"/>
 
+    <!-- Remembering the firewall choice. Windows Installer keeps no
+         command-line property, so a later repair or major upgrade without
+         INSTALLONDEVICEFIREWALL would otherwise drop the firewall zip from
+         the seed. The choice is kept in HKLM\Software\StepSecurity
+         InstallOnDeviceFirewall ("1", written by the FirewallChoice
+         component) and read back here by AppSearch, which runs before a
+         major upgrade removes the old product. FIREWALLSEED is the
+         effective choice: the command line when it says 1/true, else the
+         remembered value when the command line says nothing. An explicit 0
+         clears it (the zip and the value go; the installed firewall stays
+         until the console removes it). The enabled state the agent acts on
+         is config.json install_on_device_firewall, which an install without
+         the property never changes. -->
+    <Property Id="FIREWALLREMEMBERED" Secure="yes">
+      <RegistrySearch Id="FirewallRememberedSearch"
+                      Root="HKLM"
+                      Key="Software\StepSecurity"
+                      Name="InstallOnDeviceFirewall"
+                      Type="raw"
+                      Bitness="always64"/>
+    </Property>
+    <SetProperty Id="FIREWALLSEED"
+                 Value="1"
+                 After="AppSearch"
+                 Sequence="both"
+                 Condition="INSTALLONDEVICEFIREWALL=&quot;1&quot; OR INSTALLONDEVICEFIREWALL~=&quot;t&quot; OR INSTALLONDEVICEFIREWALL~=&quot;true&quot; OR (NOT INSTALLONDEVICEFIREWALL AND FIREWALLREMEMBERED=&quot;1&quot;)"/>
+
     <!-- Empty disable=do-not-allow-modify in Add/Remove Programs.
          Customers manage via SCCM, not via the user-facing ARP. -->
     <Property Id="ARPNOMODIFY" Value="1"/>
@@ -158,6 +196,37 @@
                     Name="dmg-linux"
                     KeyPath="yes"/>
             </Component>
+            <!-- The on-device firewall, as inert payload: the agent's
+                 firewall step verifies and installs it (no download). The
+                 MSI never installs the service itself. Copied only with the
+                 firewall (FIREWALLSEED). Transitive: a repair re-evaluates
+                 the condition, so REINSTALL with INSTALLONDEVICEFIREWALL=1
+                 adds the zip to a host installed without it, and =0 removes
+                 it. -->
+            <?ifdef FirewallZipPath?>
+            <Component Id="SeedFirewallZip" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallZip"
+                    Source="$(var.FirewallZipPath)"
+                    Name="stepsecurity-ondevice-firewall.zip"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
+            <?ifdef FirewallSumPath?>
+            <Component Id="SeedFirewallSum" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallSum"
+                    Source="$(var.FirewallSumPath)"
+                    Name="stepsecurity-ondevice-firewall.zip.sha256"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
+            <?ifdef FirewallSigPath?>
+            <Component Id="SeedFirewallSig" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallSig"
+                    Source="$(var.FirewallSigPath)"
+                    Name="stepsecurity-ondevice-firewall.zip.sha256.sig"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
           </Directory>
         </Directory>
         <!-- Stable registry marker for Intune/SCCM detection rules.
@@ -169,6 +238,16 @@
              versions even when the binary is at the same path.
              Self-update never writes it (it writes RunningVersion), so the
              detection rule stays true and Intune never reinstalls. -->
+        <!-- The remembered firewall choice (see FIREWALLREMEMBERED). -->
+        <Component Id="FirewallChoice" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+          <RegistryValue
+              Root="HKLM"
+              Key="Software\StepSecurity"
+              Name="InstallOnDeviceFirewall"
+              Type="string"
+              Value="1"
+              KeyPath="yes"/>
+        </Component>
         <Component Id="VersionRegistry" Bitness="always64">
           <RegistryValue
               Root="HKLM"
@@ -192,6 +271,16 @@
       <ComponentRef Id="SeedLauncher"/>
       <ComponentRef Id="SeedLinuxBinary"/>
       <ComponentRef Id="VersionRegistry"/>
+      <ComponentRef Id="FirewallChoice"/>
+      <?ifdef FirewallZipPath?>
+      <ComponentRef Id="SeedFirewallZip"/>
+      <?endif?>
+      <?ifdef FirewallSumPath?>
+      <ComponentRef Id="SeedFirewallSum"/>
+      <?endif?>
+      <?ifdef FirewallSigPath?>
+      <ComponentRef Id="SeedFirewallSig"/>
+      <?endif?>
     </Feature>
 
     <!--

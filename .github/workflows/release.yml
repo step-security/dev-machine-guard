@@ -403,17 +403,127 @@ jobs:
             ${{ steps.paths.outputs.task_amd64 }}
             ${{ steps.paths.outputs.task_arm64 }}
 
+      # The on-device firewall the MSIs bake in: the newest published Windows
+      # firewall release at build time (tag v<ver>-win on the public
+      # firewall release repo; drafts and prereleases are never taken), one
+      # zip per arch, byte for byte. It is verified here like the agent
+      # verifies it on the device (sha256, the release key's signature over
+      # it, a zip holding only the exe, an Authenticode signature by the same
+      # publisher as the DMG exes signed above, and the version and build the
+      # exe reports) and never re-signed (that would change its bytes). With
+      # no Windows firewall release at all, the release goes on without the
+      # firewall and its notes say so; a firewall release that fails any
+      # check fails the release.
+      - name: Fetch the newest Windows on-device firewall release
+        id: firewall
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIREWALL_REPO: step-security/on-device-firewall-releases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rels = gh api "repos/$env:FIREWALL_REPO/releases?per_page=100" | ConvertFrom-Json
+          $rel = $rels |
+            Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v(\d+\.\d+\.\d+)-win$' } |
+            Sort-Object { [version]($_.tag_name -replace '^v', '' -replace '-win$', '') } -Descending |
+            Select-Object -First 1
+          if (-not $rel) {
+            Write-Host "::warning::No Windows on-device firewall release in $env:FIREWALL_REPO; this release ships without the firewall"
+            "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $fwver = $rel.tag_name -replace '^v', '' -replace '-win$', ''
+          New-Item -ItemType Directory -Force -Path fw | Out-Null
+          $build = ''
+          foreach ($arch in 'amd64', 'arm64') {
+            $asset = $rel.assets | Where-Object { $_.name -cmatch "^StepSecurityOnDeviceFirewall-$([regex]::Escape($fwver))-(\d+)-$arch\.zip$" } | Select-Object -First 1
+            if (-not $asset) { Write-Error "$($rel.tag_name) has no $arch zip"; exit 1 }
+            $b = [regex]::Match($asset.name, '-(\d+)-' + $arch + '\.zip$').Groups[1].Value
+            if ($build -and $b -ne $build) { Write-Error "$($rel.tag_name): the amd64 and arm64 zips carry different builds ($build, $b)"; exit 1 }
+            $build = $b
+            gh release download $rel.tag_name -R $env:FIREWALL_REPO -p $asset.name -p "$($asset.name).sha256" -p "$($asset.name).sha256.sig" -D fw
+            foreach ($f in @($asset.name, "$($asset.name).sha256", "$($asset.name).sha256.sig")) {
+              if (-not (Test-Path "fw\$f")) { Write-Error "$($rel.tag_name) lacks $f"; exit 1 }
+            }
+            "zip_$arch=$((Get-Item "fw\$($asset.name)").FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          "found=true"       | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$fwver"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build=$build"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$($rel.tag_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify the on-device firewall checksums and signatures
+        if: steps.firewall.outputs.found == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same key, namespace and identity as verify-release.yml.
+          PUBLIC_KEY_SSH="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILN+WG4lOH/x6MysYOf1oY0PKXLLu9d3ZvQDcvq5Cboi releases@stepsecurity.io"
+          allowed="$(mktemp)"
+          printf '%s namespaces="%s" %s\n' releases@stepsecurity.io stepsecurity-mdm-checksum "$PUBLIC_KEY_SSH" > "$allowed"
+          for zip in "${{ steps.firewall.outputs.zip_amd64 }}" "${{ steps.firewall.outputs.zip_arm64 }}"; do
+            zip="$(cygpath -u "$zip")"
+            hex="$(sha256sum "$zip" | awk '{print $1}')"
+            want="$(tr -d ' \r\n' < "$zip.sha256")"
+            [ "$hex" = "$want" ] || { echo "::error::$(basename "$zip"): sha256 $hex, .sha256 says $want"; exit 1; }
+            decoded="$(mktemp)"
+            base64 -d < "$zip.sha256.sig" > "$decoded"
+            printf '%s' "$hex" | ssh-keygen -Y verify -f "$allowed" -I releases@stepsecurity.io -n stepsecurity-mdm-checksum -s "$decoded" \
+              || { echo "::error::$(basename "$zip"): checksum signature does not verify"; exit 1; }
+            echo "OK: $(basename "$zip") sha256=$hex, signature verified"
+          done
+
+      - name: Verify the on-device firewall exes (zip shape, Authenticode, version)
+        if: steps.firewall.outputs.found == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $agentSig = Get-AuthenticodeSignature '${{ steps.paths.outputs.amd64 }}'
+          if ($agentSig.Status -ne 'Valid') { Write-Error "the DMG agent exe is not validly signed ($($agentSig.Status))"; exit 1 }
+          $publisher = $agentSig.SignerCertificate.Subject
+          $fwver = '${{ steps.firewall.outputs.version }}'
+          $build = '${{ steps.firewall.outputs.build }}'
+          foreach ($zip in @('${{ steps.firewall.outputs.zip_amd64 }}', '${{ steps.firewall.outputs.zip_arm64 }}')) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
+            try { $names = @($z.Entries | ForEach-Object FullName) } finally { $z.Dispose() }
+            if ($names.Count -ne 1 -or $names[0] -cne 'stepsecurity-ondevice-firewall.exe') {
+              Write-Error "$(Split-Path $zip -Leaf) must hold only stepsecurity-ondevice-firewall.exe at its root (holds: $($names -join ', '))"; exit 1
+            }
+            $dir = Join-Path $env:RUNNER_TEMP ("fwx-" + [IO.Path]::GetFileNameWithoutExtension($zip))
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            $exe = Join-Path $dir 'stepsecurity-ondevice-firewall.exe'
+            $sig = Get-AuthenticodeSignature $exe
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate) { Write-Error "${exe}: Authenticode $($sig.Status), timestamped: $([bool]$sig.TimeStamperCertificate)"; exit 1 }
+            if ($sig.SignerCertificate.Subject -cne $publisher) { Write-Error "$exe is signed by '$($sig.SignerCertificate.Subject)', not the DMG publisher '$publisher'"; exit 1 }
+            # Only the amd64 exe runs on this runner; arm64 is checked by its signature.
+            if ($zip -like '*-amd64.zip') {
+              $v = & $exe version --json | ConvertFrom-Json
+              if ($v.version -ne $fwver -or $v.build -ne $build) { Write-Error "$exe reports $($v.version) ($($v.build)), the release is $fwver ($build)"; exit 1 }
+            }
+            Write-Host "OK: $(Split-Path $zip -Leaf): one exe, signed by the DMG publisher, $fwver ($build)"
+          }
+
       - name: Build MSIs (x64 + arm64)
         id: msi
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = "${{ needs.release.outputs.version }}"
+          # The verified firewall zips (per arch) when a firewall release exists.
+          $fwX64 = @(); $fwArm64 = @()
+          if ('${{ steps.firewall.outputs.found }}' -eq 'true') {
+            foreach ($a in @(@{arch='amd64'; zip='${{ steps.firewall.outputs.zip_amd64 }}'}, @{arch='arm64'; zip='${{ steps.firewall.outputs.zip_arm64 }}'})) {
+              $d = @("-d", "FirewallZipPath=$($a.zip)", "-d", "FirewallSumPath=$($a.zip).sha256", "-d", "FirewallSigPath=$($a.zip).sha256.sig")
+              if ($a.arch -eq 'amd64') { $fwX64 = $d } else { $fwArm64 = $d }
+            }
+          }
 
           wix build packaging/windows/Product.wxs `
             -arch x64 `
             -ext WixToolset.Util.wixext `
             -d Arch=x64 `
+            @fwX64 `
             -d "Version=$version" `
             -d "BinaryPath=${{ steps.paths.outputs.amd64 }}" `
             -d "LauncherPath=${{ steps.paths.outputs.task_amd64 }}" `
@@ -424,6 +534,7 @@ jobs:
             -arch arm64 `
             -ext WixToolset.Util.wixext `
             -d Arch=arm64 `
+            @fwArm64 `
             -d "Version=$version" `
             -d "BinaryPath=${{ steps.paths.outputs.arm64 }}" `
             -d "LauncherPath=${{ steps.paths.outputs.task_arm64 }}" `
@@ -506,6 +617,36 @@ jobs:
             "dist/stepsecurity-dev-machine-guard-${version}-x64.msi.bundle" \
             "dist/stepsecurity-dev-machine-guard-${version}-arm64.msi.bundle" \
             --clobber
+
+      # The baked firewall zips also go on the DMG release, renamed to the
+      # DMG version (the bytes and so their signatures are unchanged), so
+      # self-update brings the firewall to hosts that run it from the same
+      # place it brings DMG (the release, or the customer's update mirror).
+      # The release notes name the firewall version, or say there is none.
+      - name: Attach the on-device firewall to the release and note it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ needs.release.outputs.release_tag }}"
+          $version = "${{ needs.release.outputs.version }}"
+          if ('${{ steps.firewall.outputs.found }}' -eq 'true') {
+            $files = @()
+            foreach ($a in @(@{arch='amd64'; zip='${{ steps.firewall.outputs.zip_amd64 }}'}, @{arch='arm64'; zip='${{ steps.firewall.outputs.zip_arm64 }}'})) {
+              $name = "dist/stepsecurity-ondevice-firewall-$version-windows_$($a.arch).zip"
+              Copy-Item $a.zip $name -Force
+              Copy-Item "$($a.zip).sha256.sig" "$name.sha256.sig" -Force
+              $files += $name, "$name.sha256.sig"
+            }
+            gh release upload $tag @files --clobber
+            $note = "On-device firewall (Windows MSI): ${{ steps.firewall.outputs.version }} (build ${{ steps.firewall.outputs.build }}), from ${{ steps.firewall.outputs.tag }}. MSIs installed with INSTALLONDEVICEFIREWALL=1 carry it; self-update brings it to hosts that run the firewall."
+          } else {
+            $note = "On-device firewall (Windows MSI): not included (no Windows firewall release was published when this release was built). MSI hosts set to run the firewall report on_device_firewall_bundle_missing until a release carries it."
+          }
+          $body = gh release view $tag --json body --jq .body
+          Set-Content -Path release-notes.md -Value ($body + "`n`n" + $note) -Encoding utf8
+          gh release edit $tag --notes-file release-notes.md
 
       - name: Attest MSI build provenance
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0

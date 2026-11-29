@@ -137,36 +137,55 @@ redeploy with `AUTOUPDATE=1`, or repair in place with
 On MSI installs the agent installs, upgrades and removes the StepSecurity
 on-device firewall (the `StepSecurityOnDeviceFirewall` service, installed to
 `%ProgramFiles%\StepSecurity\OnDeviceFirewall\`, the same place the
-PowerShell loader uses). The `INSTALLONDEVICEFIREWALL` property opts a device
-in and works like `AUTOUPDATE` (no default; applied on install, upgrade and
-repair; unset leaves the setting alone; another value is logged and ignored):
+PowerShell loader uses). **The firewall is never downloaded at run time:** it
+comes inside the MSI and, later, with DMG's own self-update.
 
-| `INSTALLONDEVICEFIREWALL` | Effect |
+| `INSTALLONDEVICEFIREWALL` | Effect (install, upgrade, repair) |
 |---------------------------|--------|
-| `1` (or `true`) | `"install_on_device_firewall": true` in the machine config |
-| `0` (or `false`) | `"install_on_device_firewall": false`: nothing new is installed |
-| unset | the setting is left as it is (off on a fresh install) |
+| `1` (or `true`) | `"install_on_device_firewall": true` in the machine config; the MSI copies the firewall zip it carries into `seed\<version>\` and remembers the choice (`HKLM\Software\StepSecurity` `InstallOnDeviceFirewall` = `1`) |
+| unset | nothing changes: a host where it was turned on keeps it, and its later repairs and upgrades keep copying the firewall zip (the remembered choice) |
+| `0` (or `false`) | `"install_on_device_firewall": false`; the zip and the remembered choice are removed; nothing new is installed (a firewall already installed stays until the console removes it) |
 
 `install_on_device_firewall` is also accepted as a `bootstrap.json` key and by
-`configure --install-on-device-firewall=BOOL`.
+`configure --install-on-device-firewall=BOOL`, but the firewall zip is copied
+only by the MSI property: turn it on with `INSTALLONDEVICEFIREWALL=1`. Off and
+removal go through the console.
 
-- **When it happens.** The SYSTEM update task (hourly, and 15 minutes after a
-  boot) installs the firewall after its own update check, so the first install
-  comes up to about 75 minutes after `msiexec`. To start it at once:
+- **What the MSI carries.** Each DMG release's MSIs bake in the newest
+  published Windows firewall release at build time (the zip of the MSI's
+  architecture, byte for byte, with its `.sha256` and `.sha256.sig`); the
+  release notes name its version. The MSI never installs the service itself:
+  the agent verifies and installs it.
+- **When it starts.** The MSI's install action starts the SYSTEM update task
+  right away on a host with the firewall turned on, and the update task's
+  firewall step waits for `msiexec` to finish, then installs it: the firewall
+  runs within a few minutes of the install. Otherwise it is the next hourly
+  tick (or 15 minutes after a boot). To start it by hand:
   `schtasks /run /tn "StepSecurity Dev Machine Guard (Update)"`.
-- **Download and verification.** The release comes from its GitHub release
-  asset, or, when that fails, from the packages mirror URL the API returns
-  (`packages_url`, https only). Every release is verified before anything is
-  replaced: the checksum signed with the StepSecurity release key, the
-  download's sha256, a zip holding only the exe, an Authenticode signature by
-  the agent's own publisher, and the version and build the exe reports.
+- **Verification.** The bundled zip is checked like a download would be,
+  with no network: its sha256 (and its `.sha256`), the StepSecurity release
+  key's signature over it (`.sha256.sig`), a zip holding only the firewall
+  exe, an Authenticode signature by the agent's own publisher, and the
+  version the exe reports. Failures are reported with the same
+  `on_device_firewall_*` codes as the loaders; a later success clears the
+  error in the console.
+- **Upgrades.** On a host with the firewall turned on, self-update adds the
+  firewall zip of each new DMG release to that version (`versions\<v>\`),
+  downloaded from the same place as the agent (the DMG GitHub release, or
+  your `update_mirror_url`) and verified the same way; the next update tick
+  upgrades the firewall from it. Hosts without the firewall never download
+  it. With `AUTOUPDATE=0`, the firewall changes only with a new MSI.
+- **The API.** The agent still asks the API (`latest-firewall`) on each
+  update tick, for a removal requested in the console; that call downloads
+  nothing.
 - **Minimum MSI.** It installs only when the installed MSI
   (`HKLM\Software\StepSecurity` `AgentVersion`) is at least the first
   firewall-aware release, because an older MSI's uninstall cannot remove the
   firewall again. A device on an older MSI reports
   `on_device_firewall_msi_too_old` (once a day): redeploy the current MSI.
-- **Removal.** Turning the setting off does not remove a firewall that is
-  installed. Remove it from the console (the on-device firewall removal
+  A host whose MSI carries no firewall zip reports
+  `on_device_firewall_bundle_missing`.
+- **Removal.** Remove it from the console (the on-device firewall removal
   setting, per device or for the organization): the next update tick removes
   it. `msiexec /x` removes it too. MSI repairs and upgrades leave it running.
 - **Intune.** Detection is `AgentVersion`, so changing only the install

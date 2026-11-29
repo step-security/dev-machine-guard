@@ -47,7 +47,7 @@ jobs:
   msi-smoke:
     name: Build, install, verify, repair, upgrade, uninstall
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -106,11 +106,24 @@ jobs:
           $version = $vline.Matches[0].Groups[1].Value
           Write-Host "Building MSI with Package Version: $version"
 
+          # A stand-in on-device firewall release zip (not a real firewall;
+          # the msi-firewall e2e uses a real build): the MSI carries it, its
+          # .sha256 and a .sha256.sig, but copies them only with
+          # INSTALLONDEVICEFIREWALL=1.
+          New-Item -ItemType Directory -Force -Path fwpkg | Out-Null
+          Set-Content -Path fwpkg\stepsecurity-ondevice-firewall.exe -Value "stand-in" -NoNewline
+          Compress-Archive -Path fwpkg\stepsecurity-ondevice-firewall.exe -DestinationPath "$PWD\dmg-smoke-fw.zip" -Force
+          $fwsum = (Get-FileHash "$PWD\dmg-smoke-fw.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$PWD\dmg-smoke-fw.zip.sha256" -Value $fwsum -NoNewline
+          Set-Content -Path "$PWD\dmg-smoke-fw.zip.sha256.sig" -Value "stand-in" -NoNewline
+          $fw = @("-d", "FirewallZipPath=$PWD\dmg-smoke-fw.zip", "-d", "FirewallSumPath=$PWD\dmg-smoke-fw.zip.sha256", "-d", "FirewallSigPath=$PWD\dmg-smoke-fw.zip.sha256.sig")
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           wix build packaging/windows/Product.wxs `
             -arch x64 `
             -ext WixToolset.Util.wixext `
             -d Arch=x64 `
+            @fw `
             -d "Version=$version" `
             -d "BinaryPath=$PWD\dmg-smoke.exe" `
             -d "LauncherPath=$PWD\dmg-smoke-task.exe" `
@@ -126,6 +139,7 @@ jobs:
             -arch x64 `
             -ext WixToolset.Util.wixext `
             -d Arch=x64 `
+            @fw `
             -d "Version=$next" `
             -d "BinaryPath=$PWD\dmg-smoke.exe" `
             -d "LauncherPath=$PWD\dmg-smoke-task.exe" `
@@ -138,11 +152,26 @@ jobs:
             -ext WixToolset.Util.wixext `
             -d Arch=x64 `
             -d "Version=$next" `
+            @fw `
             -d "TestFailUpgrade=1" `
             -d "BinaryPath=$PWD\dmg-smoke.exe" `
             -d "LauncherPath=$PWD\dmg-smoke-task.exe" `
             -d "LinuxBinaryPath=$PWD\dmg-smoke-linux" `
             -out "dist\dmg-smoke-next-fail.msi"
+          # N+2, for an upgrade without INSTALLONDEVICEFIREWALL after it was
+          # turned on (the remembered choice keeps the firewall zip).
+          $next2 = "$($p[0]).$($p[1]).$([int]$p[2] + 2)"
+          wix build packaging/windows/Product.wxs `
+            -arch x64 `
+            -ext WixToolset.Util.wixext `
+            -d Arch=x64 `
+            @fw `
+            -d "Version=$next2" `
+            -d "BinaryPath=$PWD\dmg-smoke.exe" `
+            -d "LauncherPath=$PWD\dmg-smoke-task.exe" `
+            -d "LinuxBinaryPath=$PWD\dmg-smoke-linux" `
+            -out "dist\dmg-smoke-next2.msi"
+          "MSI_NEXT2_VERSION=$next2" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "MSI_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "MSI_NEXT_VERSION=$next" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "INSTALLED_MSI=dist\dmg-smoke.msi" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -267,6 +296,9 @@ jobs:
           Check (UsableDir $seed) "seed\$ver has the agent, launcher and dmg-linux"
           Check (-not (Test-Path "$root\stepsecurity-dev-machine-guard.exe")) "no top-level agent"
           Check (-not (Test-Path "$root\stepsecurity-dev-machine-guard-task.exe")) "no top-level launcher"
+          # Installed without INSTALLONDEVICEFIREWALL: no firewall payload, no remembered choice.
+          Check (-not (Test-Path "$seed\stepsecurity-ondevice-firewall.zip")) "no firewall zip in the seed without INSTALLONDEVICEFIREWALL"
+          Check (-not (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name InstallOnDeviceFirewall -ErrorAction SilentlyContinue)) "no remembered firewall choice"
 
           # 1b. dmg-linux must sit beside agent.exe (the WSL scan phase looks next
           # to its own executable) and be a 64-bit x86-64 ELF.
@@ -511,16 +543,44 @@ jobs:
           Check $warned "AUTOUPDATE=maybe: configure's rejection is in the MSI log"
           Done
 
-      - name: INSTALLONDEVICEFIREWALL writes the setting; repair leaves the firewall folder's processes running
-        timeout-minutes: 8
+      - name: INSTALLONDEVICEFIREWALL bakes the firewall zip in, remembers it across repair and upgrade, and repairs leave the firewall folder's processes running
+        timeout-minutes: 12
         shell: pwsh
         run: |
           . "$env:RUNNER_TEMP\dmg-assert.ps1"
           function FirewallSetting { (Get-Content "$data\config.json" -Raw | ConvertFrom-Json).install_on_device_firewall }
+          function Remembered { (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name InstallOnDeviceFirewall -ErrorAction SilentlyContinue).InstallOnDeviceFirewall }
+          function SeedZip($v) { "$root\seed\$v\stepsecurity-ondevice-firewall.zip" }
+          $ver = $env:MSI_NEXT_VERSION
+          $want = (Get-FileHash dmg-smoke-fw.zip -Algorithm SHA256).Hash
+          Check (-not (Test-Path (SeedZip $ver))) "no firewall zip in seed\$ver before INSTALLONDEVICEFIREWALL=1"
+
+          # On: the zip (byte for byte), its .sha256 and .sha256.sig land in the seed.
           $code = Msi @("/i", $env:INSTALLED_MSI, "/qn", "REINSTALL=ALL", "REINSTALLMODE=omus", "INSTALLONDEVICEFIREWALL=1") "dist\dmg-fw-on.log"
           Check ($code -eq 0) "reinstall with INSTALLONDEVICEFIREWALL=1 exit 0 ($code)"
           Check ((FirewallSetting) -eq $true) "INSTALLONDEVICEFIREWALL=1 wrote install_on_device_firewall true (got $(FirewallSetting))"
           Check ((AutoUpdate) -eq 'true') "INSTALLONDEVICEFIREWALL left auto_update alone (got $(AutoUpdate))"
+          Check ((Test-Path (SeedZip $ver)) -and ((Get-FileHash (SeedZip $ver) -Algorithm SHA256).Hash -eq $want)) "the firewall zip is in seed\$ver, byte for byte"
+          Check ((Test-Path "$(SeedZip $ver).sha256") -and (Test-Path "$(SeedZip $ver).sha256.sig")) "its .sha256 and .sha256.sig are beside it"
+          Check ((Remembered) -eq '1') "the choice is remembered (got '$(Remembered)')"
+
+          # A repair without the property (SCCM's /fa) keeps it.
+          $code = Msi @("/fa", $env:INSTALLED_MSI, "/qn") "dist\dmg-fw-repair.log"
+          Check ($code -eq 0) "msiexec /fa exit 0 ($code)"
+          Check (Test-Path (SeedZip $ver)) "repair without the property kept the firewall zip"
+          Check ((Remembered) -eq '1') "repair kept the remembered choice"
+
+          # A major upgrade without the property keeps the enabled firewall:
+          # the new seed carries the zip and the config stays on.
+          $next2 = $env:MSI_NEXT2_VERSION
+          $code = Msi @("/i", "dist\dmg-smoke-next2.msi", "/qn") "dist\dmg-fw-upgrade.log"
+          Check ($code -eq 0) "upgrade to $next2 without INSTALLONDEVICEFIREWALL exit 0 ($code)"
+          if ($code -eq 0) {
+            "INSTALLED_MSI=dist\dmg-smoke-next2.msi" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          Check ((Test-Path (SeedZip $next2)) -and ((Get-FileHash (SeedZip $next2) -Algorithm SHA256).Hash -eq $want)) "the upgrade put the firewall zip in seed\$next2"
+          Check ((Remembered) -eq '1') "the upgrade kept the remembered choice"
+          Check ((FirewallSetting) -eq $true) "the upgrade left install_on_device_firewall true"
 
           # stop-for-msi (this MSI's helper now) spares the firewall's folder:
           # a process running from $root\OnDeviceFirewall survives a repair.
@@ -529,9 +589,12 @@ jobs:
           Copy-Item "$env:SystemRoot\System32\PING.EXE" "$fwDir\fw-probe.exe"
           $probe = Start-Process -FilePath "$fwDir\fw-probe.exe" -ArgumentList @("-n", "600", "127.0.0.1") -WindowStyle Hidden -PassThru
           Start-Sleep -Seconds 2
-          $code = Msi @("/i", $env:INSTALLED_MSI, "/qn", "REINSTALL=ALL", "REINSTALLMODE=omus", "INSTALLONDEVICEFIREWALL=0") "dist\dmg-fw-off.log"
+          # Off: an explicit 0 drops the zip and the remembered choice.
+          $code = Msi @("/i", "dist\dmg-smoke-next2.msi", "/qn", "REINSTALL=ALL", "REINSTALLMODE=omus", "INSTALLONDEVICEFIREWALL=0") "dist\dmg-fw-off.log"
           Check ($code -eq 0) "reinstall with INSTALLONDEVICEFIREWALL=0 exit 0 ($code)"
           Check ((FirewallSetting) -eq $false) "INSTALLONDEVICEFIREWALL=0 wrote install_on_device_firewall false (got $(FirewallSetting))"
+          Check (-not (Test-Path (SeedZip $next2))) "INSTALLONDEVICEFIREWALL=0 removed the firewall zip"
+          Check (-not (Remembered)) "INSTALLONDEVICEFIREWALL=0 cleared the remembered choice"
           Check (-not $probe.HasExited) "a process under OnDeviceFirewall\ survived the repair's stop-for-msi"
           Stop-Process -Id $probe.Id -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 1
@@ -565,6 +628,7 @@ jobs:
           $reg = Get-ItemProperty -Path 'HKLM:\Software\StepSecurity' -ErrorAction SilentlyContinue
           Check (-not $reg.RunningVersion) "RunningVersion removed"
           Check (-not $reg.AgentVersion) "AgentVersion removed"
+          Check (-not $reg.InstallOnDeviceFirewall) "remembered firewall choice removed"
           $procs = Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) }
           Check (-not $procs) "no DMG processes left running"
 
