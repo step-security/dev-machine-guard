@@ -1,0 +1,161 @@
+package selfupdate
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/step-security/dev-machine-guard/internal/updatestate"
+)
+
+// A host that runs the on-device firewall stages the release's firewall zip
+// with its sha256 and signed checksum, verified like the other files; a
+// host that doesn't never downloads it; a release without one stages as
+// before.
+func TestStageFirewallZip(t *testing.T) {
+	zip := []byte("firewall zip 1.20.0")
+	for _, tc := range []struct {
+		name          string
+		want, carries bool
+		wantZip       bool
+	}{
+		{"firewall host, release carries it", true, true, true},
+		{"firewall host, release without it", true, false, false},
+		{"host without the firewall", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.installVersion("1.19.0")
+			e.writeState(baseState("1.19.0", ""))
+			if tc.carries {
+				e.api.addFirewall("1.20.0", testArch, zip)
+			}
+			d := e.deps()
+			d.Client.Firewall = tc.want
+			if code := Run(t.Context(), d); code != ExitOK {
+				t.Fatalf("tick = %d", code)
+			}
+			v := mustV("1.20.0")
+			dir := e.L.VersionDir(v)
+			if err := updatestate.VerifyVersionDir(dir, v); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, updatestate.FirewallZipFile))
+			if tc.wantZip != (err == nil) {
+				t.Fatalf("zip staged = %v, want %v", err == nil, tc.wantZip)
+			}
+			hits := e.api.githubHits[firewallRemote("1.20.0", testArch)]
+			if !tc.wantZip {
+				if hits != 0 {
+					t.Errorf("firewall zip downloaded %d times on a host that doesn't need it", hits)
+				}
+				return
+			}
+			if string(got) != string(zip) || hits != 1 {
+				t.Errorf("zip %q, downloads %d", got, hits)
+			}
+			sumFile, _ := os.ReadFile(filepath.Join(dir, updatestate.FirewallSumFile))
+			sigFile, _ := os.ReadFile(filepath.Join(dir, updatestate.FirewallSigFile))
+			_, wantSig := e.api.assetFields("1.20.0", firewallRemote("1.20.0", testArch))
+			if string(sumFile) != sum(zip) || string(sigFile) != wantSig {
+				t.Errorf("sidecars: sha256 %q, sig %d bytes", sumFile, len(sigFile))
+			}
+			m, err := updatestate.ReadManifest(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range updatestate.OptionalVersionFiles {
+				if m.Files[f] == "" {
+					t.Errorf("manifest lacks %s", f)
+				}
+			}
+		})
+	}
+}
+
+// A firewall zip whose signature does not verify fails the stage before it
+// is downloaded, like any other file (update_verify_failed).
+func TestStageFirewallZipBadSignature(t *testing.T) {
+	e := newEnv(t)
+	e.installVersion("1.19.0")
+	e.writeState(baseState("1.19.0", ""))
+	e.api.addFirewall("1.20.0", testArch, []byte("zip"))
+	e.api.badSig[firewallRemote("1.20.0", testArch)] = true
+	d := e.deps()
+	d.Client.Firewall = true
+	Run(t.Context(), d)
+	wantEvents(t, e.events(), EventVerifyFailed)
+	if _, err := os.Stat(e.L.VersionDir(mustV("1.20.0"))); err == nil {
+		t.Fatal("a release with a bad firewall signature was staged")
+	}
+	if n := e.api.githubHits[firewallRemote("1.20.0", testArch)]; n != 0 {
+		t.Errorf("downloaded %d times before the signature check", n)
+	}
+}
+
+// A firewall zip the running version already has is copied, not downloaded.
+func TestStageFirewallZipReusesRunningCopy(t *testing.T) {
+	zip := []byte("same firewall zip")
+	e := newEnv(t)
+	e.installVersion("1.19.0")
+	cur := e.L.VersionDir(mustV("1.19.0"))
+	must(t, os.WriteFile(filepath.Join(cur, updatestate.FirewallZipFile), zip, 0o644))
+	e.writeState(baseState("1.19.0", ""))
+	e.api.addFirewall("1.20.0", testArch, zip)
+	d := e.deps()
+	d.Client.Firewall = true
+	if code := Run(t.Context(), d); code != ExitOK {
+		t.Fatalf("tick = %d", code)
+	}
+	if n := e.api.githubHits[firewallRemote("1.20.0", testArch)]; n != 0 {
+		t.Errorf("unchanged firewall zip downloaded %d times", n)
+	}
+	got, err := os.ReadFile(filepath.Join(e.L.VersionDir(mustV("1.20.0")), updatestate.FirewallZipFile))
+	if err != nil || string(got) != string(zip) {
+		t.Fatalf("zip %q %v", got, err)
+	}
+}
+
+// A release without a firewall zip carries the running version's (verified)
+// files forward, so the firewall never falls back to the seed's older zip.
+func TestStageFirewallCarriedForward(t *testing.T) {
+	e := newEnv(t)
+	e.installVersion("1.19.0")
+	cur := e.L.VersionDir(mustV("1.19.0"))
+	m, err := updatestate.ReadManifest(cur)
+	must(t, err)
+	for name, body := range map[string]string{
+		updatestate.FirewallZipFile: "running zip", updatestate.FirewallSumFile: "sum", updatestate.FirewallSigFile: "sig",
+	} {
+		must(t, os.WriteFile(filepath.Join(cur, name), []byte(body), 0o644))
+		m.Files[name] = sum([]byte(body))
+	}
+	must(t, updatestate.WriteManifest(cur, *m))
+	e.writeState(baseState("1.19.0", ""))
+	d := e.deps()
+	d.Client.Firewall = true
+	if code := Run(t.Context(), d); code != ExitOK {
+		t.Fatalf("tick = %d", code)
+	}
+	dir := e.L.VersionDir(mustV("1.20.0"))
+	if err := updatestate.VerifyVersionDir(dir, mustV("1.20.0")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, updatestate.FirewallZipFile))
+	if err != nil || string(got) != "running zip" {
+		t.Fatalf("zip %q %v, want the running version's", got, err)
+	}
+
+	// Without the firewall on, nothing is carried.
+	e2 := newEnv(t)
+	e2.installVersion("1.19.0")
+	cur2 := e2.L.VersionDir(mustV("1.19.0"))
+	must(t, os.WriteFile(filepath.Join(cur2, updatestate.FirewallZipFile), []byte("zip"), 0o644))
+	e2.writeState(baseState("1.19.0", ""))
+	if code := e2.tick(); code != ExitOK {
+		t.Fatalf("tick = %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(e2.L.VersionDir(mustV("1.20.0")), updatestate.FirewallZipFile)); err == nil {
+		t.Error("carried the firewall on a host that does not run it")
+	}
+}

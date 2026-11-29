@@ -94,6 +94,17 @@ func (f *fakeAPI) addUnixRelease(v, goos, arch string, agent []byte) {
 	f.releases[v][remote] = agent
 }
 
+// addFirewall attaches the on-device firewall zip to release v for arch.
+func (f *fakeAPI) addFirewall(v, arch string, zip []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases[v][firewallRemote(v, arch)] = zip
+}
+
+func firewallRemote(v, arch string) string {
+	return fmt.Sprintf("stepsecurity-ondevice-firewall-%s-windows_%s.zip", v, arch)
+}
+
 func (f *fakeAPI) setTarget(v string) { f.mu.Lock(); f.target = v; f.mu.Unlock() }
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -136,6 +147,9 @@ func (f *fakeAPI) latest(w http.ResponseWriter, r *http.Request) {
 		resp["launcher_checksum"], resp["signed_launcher_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-task-%s-windows_%s.exe", v, arch))
 		if !f.noLinuxFields {
 			resp["linux_checksum"], resp["signed_linux_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-linux_%s", v, arch))
+		}
+		if cs, sg := f.assetFields(v, firewallRemote(v, arch)); cs != "" {
+			resp["firewall_checksum"], resp["signed_firewall_checksum"] = cs, sg
 		}
 	case "darwin":
 		resp["checksum"], resp["signed_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-darwin", v))

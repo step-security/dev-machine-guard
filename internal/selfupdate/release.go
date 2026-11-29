@@ -37,6 +37,10 @@ const (
 
 	agentAssetBase    = "stepsecurity-dev-machine-guard"
 	launcherAssetBase = "stepsecurity-dev-machine-guard-task"
+	// firewallAssetBase names the on-device firewall zip a DMG release may
+	// carry: stepsecurity-ondevice-firewall-<ver>-windows_<arch>.zip, the
+	// firewall release's asset byte for byte (its .sha256.sig beside it).
+	firewallAssetBase = "stepsecurity-ondevice-firewall"
 
 	defaultReleaseBaseURL = "https://github.com/step-security/dev-machine-guard/releases/download"
 )
@@ -85,6 +89,10 @@ type Client struct {
 	MirrorURL     string // optional HTTPS mirror (config update_mirror_url)
 	// DeviceID names the device on update checks (backend per-device log).
 	DeviceID func() string
+	// Firewall makes a version carry the on-device firewall zip when its
+	// release has one (config install_on_device_firewall): hosts without the
+	// firewall never download it.
+	Firewall bool
 	// ReleaseBaseURL and SigningKey default to the GitHub releases and the
 	// pinned release key; only tests and selfupdate_testkeys builds change them.
 	ReleaseBaseURL string
@@ -147,6 +155,9 @@ type latestBinaryResponse struct {
 	SignedLauncherChecksum string `json:"signed_launcher_checksum"`
 	LinuxChecksum          string `json:"linux_checksum"`
 	SignedLinuxChecksum    string `json:"signed_linux_checksum"`
+	// Present only when the release carries the on-device firewall zip.
+	FirewallChecksum       string `json:"firewall_checksum"`
+	SignedFirewallChecksum string `json:"signed_firewall_checksum"`
 }
 
 // ErrCheck wraps every latest-binary failure (update_check_failed).
@@ -189,14 +200,23 @@ func (c *Client) LatestFor(ctx context.Context, info CheckInfo) (*Release, error
 		return nil, fmt.Errorf("%w: target %q is not a strict x.y.z release", ErrCheck, win.Version)
 	}
 	vs := v.String()
-	return &Release{Version: v, Assets: []Asset{
+	rel := &Release{Version: v, Assets: []Asset{
 		{File: updatestate.AgentFile, Remote: fmt.Sprintf("%s-%s-windows_%s.exe", agentAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.Checksum), Signed: win.SignedChecksum},
 		{File: updatestate.LauncherFile, Remote: fmt.Sprintf("%s-%s-windows_%s.exe", launcherAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.LauncherChecksum), Signed: win.SignedLauncherChecksum},
 		{File: updatestate.LinuxFile, Remote: fmt.Sprintf("%s-%s-linux_%s", agentAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.LinuxChecksum), Signed: win.SignedLinuxChecksum},
-	}}, nil
+	}}
+	// The firewall zip rides along only on hosts that run the firewall,
+	// and only for a release that carries one; it is then verified like
+	// the other files (signature before the download, sha256 after).
+	if c.Firewall && strings.TrimSpace(win.FirewallChecksum) != "" {
+		rel.Assets = append(rel.Assets, Asset{File: updatestate.FirewallZipFile,
+			Remote:   fmt.Sprintf("%s-%s-windows_%s.zip", firewallAssetBase, vs, c.Arch),
+			Checksum: strings.ToLower(strings.TrimSpace(win.FirewallChecksum)), Signed: win.SignedFirewallChecksum})
+	}
+	return rel, nil
 }
 
 // LatestForOS resolves the single-asset target of a macOS or Linux
