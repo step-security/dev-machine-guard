@@ -171,6 +171,23 @@ func RunNow(exec executor.Executor, log *progress.Logger) error {
 	return nil
 }
 
+// RunUpdateNow asks Task Scheduler to fire the SYSTEM update task now. The
+// MSI's install action uses it on a host installed with
+// INSTALLONDEVICEFIREWALL=1, so the firewall starts within minutes rather
+// than at the next hourly tick. Like RunNow it returns once the scheduler
+// accepted the request.
+func RunUpdateNow(exec executor.Executor, log *progress.Logger) error {
+	_, stderr, exitCode, err := exec.Run(context.Background(), "schtasks", "/run", "/tn", updateTaskName)
+	log.Debug("schtasks /run %q: exit_code=%d err=%v", updateTaskName, exitCode, err)
+	if err != nil {
+		return fmt.Errorf("failed to trigger the update task: %w", err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("failed to trigger the update task (exit code %d): %s", exitCode, stderr)
+	}
+	return nil
+}
+
 // ReconcileTaskSettings re-applies the scan tasks' settings to whatever is
 // registered now: power and retry settings, the execution limit and, on a
 // host that scans per session, MultipleInstancesPolicy=Parallel. The policy

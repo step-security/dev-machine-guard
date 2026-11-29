@@ -179,3 +179,35 @@ func TestFirewallStepAllowed(t *testing.T) {
 		t.Errorf("ReconcileTimeout %s exceeds the %s budget", firewall.ReconcileTimeout, firewallMinBudget)
 	}
 }
+
+// The firewall zip is looked up in the running version's dir, then the
+// MSI's seed; a seed run looks only in the seed.
+func TestFirewallBundleDirs(t *testing.T) {
+	root := t.TempDir()
+	l := updatestate.Layout{InstallRoot: root, DataRoot: t.TempDir()}
+	seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
+		if err := os.WriteFile(filepath.Join(seed, f), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running := filepath.Join(l.VersionDir(mustParseVersion(t, "1.21.0")), updatestate.AgentFile)
+	if got := bundleDirs(l, running); len(got) != 2 || got[0] != filepath.Dir(running) || got[1] != seed {
+		t.Errorf("versions run: %v", got)
+	}
+	if got := bundleDirs(l, filepath.Join(seed, updatestate.AgentFile)); len(got) != 1 || got[0] != seed {
+		t.Errorf("seed run: %v", got)
+	}
+}
+
+func mustParseVersion(t *testing.T, s string) updatestate.Version {
+	t.Helper()
+	v, err := updatestate.ParseVersion(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}

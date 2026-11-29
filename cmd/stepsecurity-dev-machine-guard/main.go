@@ -421,6 +421,7 @@ func main() {
 			if err := schtasks.RunNow(exec, log); err != nil {
 				log.Warn("could not trigger initial scan (%v) — the scheduled task will fire on its next interval", err)
 			}
+			startFirewallSoon(exec, log)
 			runHookStateReconcile(exec, log, cfg)
 			return
 		}

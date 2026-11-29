@@ -255,6 +255,20 @@ func TestRunNow_NonZeroExit(t *testing.T) {
 	}
 }
 
+// RunUpdateNow fires the SYSTEM update task (MSI installs with the firewall).
+func TestRunUpdateNow(t *testing.T) {
+	mock := executor.NewMock()
+	mock.SetGOOS("windows")
+	mock.SetCommand("SUCCESS", "", 0, "schtasks", "/run", "/tn", updateTaskName)
+	if err := RunUpdateNow(mock, newTestLogger()); err != nil {
+		t.Fatalf("RunUpdateNow: %v", err)
+	}
+	mock.SetCommand("", "ERROR: The system cannot find the file specified.", 1, "schtasks", "/run", "/tn", updateTaskName)
+	if err := RunUpdateNow(mock, newTestLogger()); err == nil || !strings.Contains(err.Error(), "exit code 1") {
+		t.Fatalf("non-zero exit: %v", err)
+	}
+}
+
 // The task action must invoke the binary directly. A `cmd /c` wrapper
 // (the pre-fix form) spawns a console window every time Task Scheduler
 // fires the task under an interactive user session.

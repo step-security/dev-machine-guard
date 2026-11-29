@@ -196,6 +196,7 @@ func runSelfUpdate(args []string) int {
 			APIKey: config.APIKey, AgentVersion: buildinfo.Version, Arch: selfupdate.NativeArch(),
 			LagBehind: config.UpdateLagBehind, CooldownHours: config.UpdateCooldownHours,
 			MirrorURL: config.UpdateMirrorURL, DeviceID: deviceID,
+			Firewall: config.InstallOnDeviceFirewall != nil && *config.InstallOnDeviceFirewall,
 		},
 		AutoUpdate:      config.AutoUpdate == nil || *config.AutoUpdate,
 		VerifyPublisher: func(p string) error { return authenticode.SamePublisher(p, selfExe) },

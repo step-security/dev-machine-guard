@@ -16,6 +16,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/firewall"
 	"github.com/step-security/dev-machine-guard/internal/launcher"
 	"github.com/step-security/dev-machine-guard/internal/progress"
+	"github.com/step-security/dev-machine-guard/internal/schtasks"
 	"github.com/step-security/dev-machine-guard/internal/selfupdate"
 	"github.com/step-security/dev-machine-guard/internal/telemetry"
 	"github.com/step-security/dev-machine-guard/internal/updatestate"
@@ -73,6 +74,7 @@ func newFirewallManager(layout updatestate.Layout, selfExe string, hc *http.Clie
 		WantInstall: config.InstallOnDeviceFirewall != nil && *config.InstallOnDeviceFirewall,
 		ConfigPath:  filepath.Join(layout.DataRoot, "config.json"),
 		StateDir:    layout.StateDir(),
+		BundleDirs:  bundleDirs(layout, selfExe),
 		SelfExe:     selfExe,
 		Sys:         firewall.NewSystem(executor.NewReal()),
 		Report: func(ctx context.Context, msg string) error {
@@ -80,6 +82,43 @@ func newFirewallManager(layout updatestate.Layout, selfExe string, hc *http.Clie
 		},
 		Logf: logf,
 	}
+}
+
+// startFirewallSoon runs the SYSTEM update task once from the MSI's install
+// action when the host is set to run the on-device firewall, so the firewall
+// starts within minutes, not at the next hourly tick (up to about 75 min after
+// msiexec). The tick it starts runs while the MSI transaction is still open,
+// as an hourly tick sometimes already does: the updater does not adopt or
+// stage from the seed while msiexec runs, a rollback stops DMG processes
+// before restoring files (RunStopForMsiRollback), and the firewall step waits
+// (bounded) for the transaction to end before it installs. If that wait runs
+// out, the next hourly tick installs it.
+// Best-effort: a failure only means the firewall waits for that tick.
+func startFirewallSoon(exec executor.Executor, log *progress.Logger) {
+	if config.InstallOnDeviceFirewall == nil || !*config.InstallOnDeviceFirewall {
+		return
+	}
+	if _, err := ownLayout(); err != nil {
+		return // not an MSI install: the loader owns the firewall
+	}
+	if err := schtasks.RunUpdateNow(exec, log); err != nil {
+		log.Warn("could not start the update task now (%v); the on-device firewall is installed on its next run", err)
+		return
+	}
+	log.Progress("Started the update task: the on-device firewall is installed within minutes")
+}
+
+// bundleDirs are where the firewall step looks for the bundled firewall zip:
+// the running version's dir (self-update puts each release's zip there),
+// then the MSI's seed (the zip the MSI carried).
+func bundleDirs(layout updatestate.Layout, selfExe string) []string {
+	dirs := []string{filepath.Dir(selfExe)}
+	if v, ok := layout.FindSeed(); ok {
+		if d := layout.SeedDir(v); !strings.EqualFold(filepath.Clean(d), filepath.Clean(dirs[0])) {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
 }
 
 // removeFirewallOnUninstall removes the on-device firewall in `uninstall`
