@@ -54,6 +54,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/fwpath"
@@ -427,8 +428,17 @@ func (m *Manager) waitInstaller(ctx context.Context) bool {
 // what is left (empty when all is gone, or when nothing was installed) and
 // reports residue as on_device_firewall_uninstall_failed. It never fails the
 // caller's uninstall.
-func (m *Manager) Uninstall(ctx context.Context) (left []string) {
+//
+// It takes the firewall lock first (waiting up to uninstallLockWait for a
+// tick that holds it), whether or not a firewall is present, and returns it
+// held: the caller releases it only after the scheduled tasks are deleted
+// and DMG's processes are stopped. An update tick that starts meanwhile
+// finds the lock held and skips, so it can neither reinstall the firewall it
+// just removed nor install one, which would be left running with no agent.
+// release is never nil, and safe to call more than once.
+func (m *Manager) Uninstall(ctx context.Context) (left []string, release func()) {
 	m.normalize()
+	release = func() {}
 	defer func() {
 		if r := recover(); r != nil {
 			m.Logf("firewall: unhandled error: %v", r)
@@ -436,23 +446,29 @@ func (m *Manager) Uninstall(ctx context.Context) (left []string) {
 			left = []string{fmt.Sprintf("on-device firewall (%s, service %s)", m.Dir, ServiceName)}
 		}
 	}()
+	unlock, lockErr := m.acquireWait(ctx, uninstallLockWait)
+	if lockErr == nil {
+		var once sync.Once
+		release = func() { once.Do(unlock) }
+	}
 	if !m.present() {
-		return nil
+		if lockErr != nil {
+			m.Logf("firewall: the on-device firewall lock is held (%v); uninstalling without it", lockErr)
+		}
+		return nil, release
 	}
 	m.Logf("firewall: removing the on-device firewall...")
-	release, err := m.acquireWait(ctx, uninstallLockWait)
-	if err != nil {
+	if lockErr != nil {
 		left = []string{"on-device firewall (another run held its lock)"}
 	} else {
 		left = m.remove(ctx)
-		release()
 	}
 	if len(left) > 0 {
 		what := strings.Join(left, ", ")
 		m.Logf("firewall: on-device firewall removal incomplete; still present: %s", what)
 		m.fail(ctx, CodeUninstallFailed, "", "Still present after removing the on-device firewall: "+what)
 	}
-	return left
+	return left, release
 }
 
 // acquireWait retries Sys.Lock until wait passes.

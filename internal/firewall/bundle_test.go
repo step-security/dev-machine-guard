@@ -3,9 +3,11 @@ package firewall
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -279,7 +281,7 @@ func TestUninstall_LeftoverDirs(t *testing.T) {
 	h := newHarness(t, testEndpoint)
 	must(t, os.MkdirAll(h.m.Dir, 0o755))
 	must(t, os.MkdirAll(h.m.DataDir, 0o755))
-	if left := h.m.Uninstall(context.Background()); len(left) != 0 {
+	if left := h.uninstall(); len(left) != 0 {
 		t.Fatalf("left %v", left)
 	}
 	for _, d := range []string{h.m.Dir, h.m.DataDir} {
@@ -335,5 +337,106 @@ func TestSplitCommandLine(t *testing.T) {
 		if strings.Join(got, "|") != strings.Join(tc.want, "|") || len(got) != len(tc.want) {
 			t.Errorf("splitCommandLine(%s) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// exclusiveLock is a non-blocking lock shared by managers in one test, like
+// the named mutex the uninstall and the update tick share.
+type exclusiveLock struct {
+	mu   sync.Mutex
+	held bool
+}
+
+func (l *exclusiveLock) acquire() (func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held {
+		return nil, fmt.Errorf("%w: test", ErrLockHeld)
+	}
+	l.held = true
+	return func() { l.mu.Lock(); l.held = false; l.mu.Unlock() }, nil
+}
+
+// The race a CLI uninstall had: the update tick ran its firewall step
+// between the firewall's removal and the scheduled tasks' deletion and
+// reinstalled it, and the teardown (which spares the firewall's process)
+// left it running with no agent. Uninstall now returns the lock held until
+// the teardown is done: a tick in that window skips.
+func TestUninstall_HoldsLockAcrossTeardown(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	lk := &exclusiveLock{}
+	h.m.Sys.Lock = lk.acquire
+	h.installed("0.1.0", "41")
+	h.bundle(0, "0.1.0", "41", false)
+	// The update tick, sharing the machine and the lock.
+	tick := *h.m
+	tick.WantInstall = true
+
+	// t1: uninstall removes the firewall and keeps the lock.
+	left, release := h.m.Uninstall(context.Background())
+	if len(left) != 0 || h.svc.exists || fileExists(h.m.exe()) {
+		t.Fatalf("removal: left %v, service %v, exe %v", left, h.svc.exists, fileExists(h.m.exe()))
+	}
+	// t2: a tick reaches its firewall step while the tasks are being deleted.
+	if got := tick.Reconcile(context.Background()); got != OutcomeBusy {
+		t.Fatalf("tick during teardown = %s, want busy", got)
+	}
+	if h.svc.exists || fileExists(h.m.exe()) {
+		t.Fatal("the tick reinstalled the firewall during the uninstall's teardown")
+	}
+	// t3: teardown done (tasks deleted, processes stopped), lock released.
+	release()
+	// What the lock prevented: a tick in that window would have installed it.
+	if got := tick.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("tick after release = %s (the window the held lock closes)", got)
+	}
+}
+
+// With no firewall present the lock is still taken, so a tick cannot install
+// one mid-teardown either.
+func TestUninstall_HoldsLockWhenAbsent(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	lk := &exclusiveLock{}
+	h.m.Sys.Lock = lk.acquire
+	h.bundle(0, "0.1.0", "41", false)
+	tick := *h.m
+	tick.WantInstall = true
+	left, release := h.m.Uninstall(context.Background())
+	if len(left) != 0 {
+		t.Fatalf("left %v", left)
+	}
+	if got := tick.Reconcile(context.Background()); got != OutcomeBusy || h.svc.exists {
+		t.Fatalf("tick during teardown = %s, service %v", got, h.svc.exists)
+	}
+	release()
+}
+
+// A tick already holding the lock is waited for (up to uninstallLockWait);
+// the removal then runs under the lock.
+func TestUninstall_WaitsForRunningTick(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	lk := &exclusiveLock{}
+	h.m.Sys.Lock = lk.acquire
+	h.installed("0.1.0", "41")
+	tickRelease, err := lk.acquire() // the tick is mid-step
+	must(t, err)
+	sleeps := 0
+	h.m.Sleep = func(ctx context.Context, d time.Duration) error {
+		h.now = h.now.Add(d)
+		if sleeps++; sleeps == 3 {
+			tickRelease() // the tick finishes after ~3 s
+		}
+		return ctx.Err()
+	}
+	left, release := h.m.Uninstall(context.Background())
+	defer release()
+	if len(left) != 0 || h.svc.exists {
+		t.Fatalf("left %v, service %v", left, h.svc.exists)
+	}
+	if sleeps < 3 {
+		t.Errorf("did not wait for the running tick (%d sleeps)", sleeps)
+	}
+	if _, err := lk.acquire(); err == nil {
+		t.Error("the lock is not held after Uninstall returned")
 	}
 }

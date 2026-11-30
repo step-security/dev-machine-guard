@@ -518,11 +518,14 @@ func main() {
 		switch runtime.GOOS {
 		case model.PlatformWindows:
 			// The on-device firewall first (MSI layout only), while its
-			// config and the update state are still in place. An MSI update
-			// tick cannot reinstall it meanwhile: it skips the firewall while
-			// msiexec runs.
-			removeFirewallOnUninstall(exec, log)
-			if err := schtasks.Uninstall(exec, log); err != nil {
+			// config and the update state are still in place. Its lock stays
+			// held until the scheduled tasks are deleted and DMG's processes
+			// are stopped, so an update tick (a CLI uninstall runs outside
+			// msiexec) cannot install it again mid-teardown.
+			releaseFirewall := removeFirewallOnUninstall(exec, log)
+			err := schtasks.Uninstall(exec, log)
+			releaseFirewall()
+			if err != nil {
 				log.Error("%v", err)
 				os.Exit(1)
 			}

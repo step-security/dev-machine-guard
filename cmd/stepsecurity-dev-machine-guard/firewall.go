@@ -133,15 +133,21 @@ func bundleDirs(layout updatestate.Layout) []string {
 // reads the config.json the uninstall leaves without an agent to manage it.
 // On a loader install the loader removes it. Residue is logged and reported
 // (on_device_firewall_uninstall_failed); it never fails the uninstall.
-func removeFirewallOnUninstall(exec executor.Executor, log *progress.Logger) {
+//
+// It returns the firewall lock held (see firewall.Manager.Uninstall): call
+// the returned func once the scheduled tasks are deleted and DMG's processes
+// are stopped, so no update tick can install the firewall again mid-teardown.
+// It is a no-op off an MSI layout.
+func removeFirewallOnUninstall(exec executor.Executor, log *progress.Logger) (release func()) {
+	release = func() {}
 	selfExe, err := os.Executable()
 	if err != nil {
-		return
+		return release
 	}
 	layout, err := updatestate.ResolveLayout(selfExe)
 	if err != nil {
 		log.Debug("not an MSI layout (%v); the on-device firewall is left to the loader", err)
-		return
+		return release
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), firewall.UninstallTimeout)
 	defer cancel()
@@ -154,7 +160,9 @@ func removeFirewallOnUninstall(exec executor.Executor, log *progress.Logger) {
 	m := newFirewallManager(layout, selfExe, selfupdate.NewHTTPClient(), deviceID, func(format string, args ...any) {
 		log.Progress(format, args...)
 	})
-	if left := m.Uninstall(ctx); len(left) > 0 {
+	left, release := m.Uninstall(ctx)
+	if len(left) > 0 {
 		log.Warn("the on-device firewall was not fully removed; still present: %s", strings.Join(left, ", "))
 	}
+	return release
 }

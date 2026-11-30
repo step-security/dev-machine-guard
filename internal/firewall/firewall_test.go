@@ -383,6 +383,18 @@ func (h *harness) installed(version, build string) {
 	h.svc.binPath = fmt.Sprintf(`"%s" run --config "%s"`, h.m.exe(), h.m.ConfigPath)
 }
 
+// uninstall runs Manager.Uninstall and releases the lock it returns held.
+func (h *harness) uninstall() []string {
+	h.t.Helper()
+	left, release := h.m.Uninstall(context.Background())
+	if release == nil {
+		h.t.Fatal("Uninstall returned a nil release")
+	}
+	release()
+	release() // safe twice
+	return left
+}
+
 func (h *harness) installedVersion() string {
 	b, err := os.ReadFile(h.m.exe())
 	if err != nil {
@@ -751,7 +763,7 @@ func TestReconcile_ReportsOncePerRelease(t *testing.T) {
 func TestUninstall(t *testing.T) {
 	h := newHarness(t, testEndpoint)
 	h.installed("0.1.0", "41")
-	if left := h.m.Uninstall(context.Background()); len(left) != 0 {
+	if left := h.uninstall(); len(left) != 0 {
 		t.Fatalf("left %v", left)
 	}
 	if h.svc.exists || fileExists(h.m.exe()) {
@@ -768,7 +780,7 @@ func TestUninstall(t *testing.T) {
 		t.Errorf("the firewall's own uninstall did not run: %v", h.runs)
 	}
 	// Nothing installed: nothing to do.
-	if left := h.m.Uninstall(context.Background()); len(left) != 0 {
+	if left := h.uninstall(); len(left) != 0 {
 		t.Fatalf("second Uninstall left %v", left)
 	}
 	h.wantReports()
@@ -777,7 +789,7 @@ func TestUninstall(t *testing.T) {
 func TestUninstall_ServiceWithoutExe(t *testing.T) {
 	h := newHarness(t, testEndpoint)
 	h.svc.exists, h.svc.running = true, true
-	if left := h.m.Uninstall(context.Background()); len(left) != 0 {
+	if left := h.uninstall(); len(left) != 0 {
 		t.Fatalf("left %v", left)
 	}
 	if h.svc.stops != 1 || h.svc.deletes != 1 {
@@ -804,7 +816,7 @@ func TestUninstall_Residue(t *testing.T) {
 			h := newHarness(t, testEndpoint)
 			h.installed("0.1.0", "41")
 			tc.setup(h)
-			left := h.m.Uninstall(context.Background())
+			left := h.uninstall()
 			if !strings.Contains(strings.Join(left, ", "), tc.want) {
 				t.Fatalf("left %v, want %q", left, tc.want)
 			}
