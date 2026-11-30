@@ -73,23 +73,70 @@ func TestStageFirewallZip(t *testing.T) {
 	}
 }
 
-// A firewall zip whose signature does not verify fails the stage before it
-// is downloaded, like any other file (update_verify_failed).
-func TestStageFirewallZipBadSignature(t *testing.T) {
-	e := newEnv(t)
-	e.installVersion("1.19.0")
-	e.writeState(baseState("1.19.0", ""))
-	e.api.addFirewall("1.20.0", testArch, []byte("zip"))
-	e.api.badSig[firewallRemote("1.20.0", testArch)] = true
-	d := e.deps()
-	d.Client.Firewall = true
-	Run(t.Context(), d)
-	wantEvents(t, e.events(), EventVerifyFailed)
-	if _, err := os.Stat(e.L.VersionDir(mustV("1.20.0"))); err == nil {
-		t.Fatal("a release with a bad firewall signature was staged")
-	}
-	if n := e.api.githubHits[firewallRemote("1.20.0", testArch)]; n != 0 {
-		t.Errorf("downloaded %d times before the signature check", n)
+// Staging the release's firewall zip is best-effort: whatever is wrong with
+// it (signature, sha256, no source serves it), the agent updates exactly as
+// it would without it, the fault is handed to Deps.FirewallFault, and the
+// confirmed version's firewall files are carried forward instead.
+func TestStageFirewallZipFaultsNeverBlockTheAgent(t *testing.T) {
+	remote := firewallRemote("1.20.0", testArch)
+	for _, tc := range []struct {
+		name  string
+		fault func(f *fakeAPI)
+		want  FirewallFault
+		hits  int
+	}{
+		{"bad signature", func(f *fakeAPI) { f.badSig[remote] = true }, FirewallSignatureInvalid, 0},
+		{"checksum not a sha256", func(f *fakeAPI) { f.checksumOver[remote] = "not a sha256" }, FirewallSignatureInvalid, 0},
+		{"checksum mismatch", func(f *fakeAPI) { f.checksumOver[remote] = sum([]byte("another zip")) }, FirewallChecksumMismatch, 1},
+		{"not served", func(f *fakeAPI) { f.notServed[remote] = true }, FirewallDownloadFailed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.installVersion("1.19.0")
+			cur := e.L.VersionDir(mustV("1.19.0"))
+			m, err := updatestate.ReadManifest(cur)
+			must(t, err)
+			for name, body := range map[string]string{
+				updatestate.FirewallZipFile: "confirmed zip", updatestate.FirewallSumFile: "sum", updatestate.FirewallSigFile: "sig",
+			} {
+				must(t, os.WriteFile(filepath.Join(cur, name), []byte(body), 0o644))
+				m.Files[name] = sum([]byte(body))
+			}
+			must(t, updatestate.WriteManifest(cur, *m))
+			e.writeState(baseState("1.19.0", ""))
+			e.api.addFirewall("1.20.0", testArch, []byte("new zip"))
+			tc.fault(e.api)
+			d := e.deps()
+			d.Client.Firewall = true
+			var faults []FirewallFault
+			d.FirewallFault = func(k FirewallFault, err error) {
+				if err == nil {
+					t.Error("fault without an error")
+				}
+				faults = append(faults, k)
+			}
+			if code := Run(t.Context(), d); code != ExitOK {
+				t.Fatalf("tick = %d", code)
+			}
+			wantEvents(t, e.events(), EventOK)
+			if len(faults) != 1 || faults[0] != tc.want {
+				t.Errorf("faults = %v, want [%v]", faults, tc.want)
+			}
+			if st := e.state(); st.Current != "1.20.0" {
+				t.Fatalf("current = %q, want the agent updated to 1.20.0", st.Current)
+			}
+			dir := e.L.VersionDir(mustV("1.20.0"))
+			if err := updatestate.VerifyVersionDir(dir, mustV("1.20.0")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, updatestate.FirewallZipFile))
+			if err != nil || string(got) != "confirmed zip" {
+				t.Errorf("zip %q %v, want the confirmed version's carried forward", got, err)
+			}
+			if n := e.api.githubHits[remote]; n != tc.hits {
+				t.Errorf("firewall zip downloads = %d, want %d", n, tc.hits)
+			}
+		})
 	}
 }
 

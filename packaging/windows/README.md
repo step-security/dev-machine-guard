@@ -174,7 +174,13 @@ removal go through the console.
   downloaded from the same place as the agent (the DMG GitHub release, or
   your `update_mirror_url`) and verified the same way; the next update tick
   upgrades the firewall from it. Hosts without the firewall never download
-  it. With `AUTOUPDATE=0`, the firewall changes only with a new MSI.
+  it. A firewall zip that fails verification or cannot be downloaded never
+  holds up the agent's update: the new DMG version is staged without it,
+  keeping the firewall zip of the version the host ran, and the failure is
+  reported with the `on_device_firewall_*` code for it. A version whose
+  firewall zip goes missing later (quarantined, or
+  `INSTALLONDEVICEFIREWALL=0`) stays a valid agent version. With
+  `AUTOUPDATE=0`, the firewall changes only with a new MSI.
 - **Turning it on for a host that has already self-updated.** A DMG version
   that self-update staged while the firewall was off carries no firewall
   zip, and is not given one later. Until the next DMG release is staged

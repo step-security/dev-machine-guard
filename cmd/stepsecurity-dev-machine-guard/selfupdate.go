@@ -22,6 +22,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/device"
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/faultinject"
+	"github.com/step-security/dev-machine-guard/internal/firewall"
 	"github.com/step-security/dev-machine-guard/internal/lock"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/progress"
@@ -187,6 +188,7 @@ func runSelfUpdate(args []string) int {
 		}
 	}
 
+	var stageFaults []firewall.StageFault
 	deps := &selfupdate.Deps{
 		Layout:  layout,
 		Self:    self,
@@ -262,13 +264,16 @@ func runSelfUpdate(args []string) int {
 			}
 		},
 		FreeBytes: selfupdate.FreeBytes,
-		Now:       time.Now,
-		Logf:      logf,
+		FirewallFault: func(kind selfupdate.FirewallFault, err error) {
+			stageFaults = append(stageFaults, firewallStageFault(kind, err))
+		},
+		Now:  time.Now,
+		Logf: logf,
 	}
 	code := selfupdate.Run(context.Background(), deps)
 	// The on-device firewall (MSI hosts: this agent owns it). After the
 	// agent's own update, and never changing the code the bootstrap counts.
-	runFirewallStep(start, layout, selfExe, httpClient, deviceID, logf)
+	runFirewallStep(start, layout, selfExe, httpClient, deviceID, stageFaults, logf)
 	return code
 }
 

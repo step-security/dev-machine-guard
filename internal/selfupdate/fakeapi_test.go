@@ -31,6 +31,7 @@ type fakeAPI struct {
 	mirrorDown     bool              // mirror downloads 404
 	badSig         map[string]bool   // remote asset -> signature over wrong data
 	checksumOver   map[string]string // remote asset -> served checksum override
+	notServed      map[string]bool   // remote asset -> 404 from every source
 	eventStatus    int               // non-zero: run-status returns this
 	requests       []*http.Request
 	events         []map[string]any
@@ -49,6 +50,7 @@ func startFakeAPI(t testing.TB, useTLS bool) *fakeAPI {
 		releases:     map[string]map[string][]byte{},
 		badSig:       map[string]bool{},
 		checksumOver: map[string]string{},
+		notServed:    map[string]bool{},
 		githubHits:   map[string]int{},
 		mirrorHits:   map[string]int{},
 	}
@@ -170,7 +172,7 @@ func (f *fakeAPI) download(prefix string, down *bool, hits map[string]int) http.
 		v, remote, _ := strings.Cut(rest, "/")
 		hits[remote]++
 		body, ok := f.releases[v][remote]
-		if *down || !ok {
+		if *down || !ok || f.notServed[remote] {
 			http.NotFound(w, r)
 			return
 		}

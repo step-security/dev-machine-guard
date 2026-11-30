@@ -476,3 +476,29 @@ func TestReconcile_ConfirmedZipMissingOrDamaged(t *testing.T) {
 		}
 	})
 }
+
+// A firewall zip the self-update could not stage is reported on the
+// firewall step of the same tick, which still installs from what is there,
+// and does not report the firewall recovered on that tick: the console keeps
+// the error until a tick without one.
+func TestReconcile_ReportsStageFaults(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.m.WantInstall = true
+	must(t, os.WriteFile(filepath.Join(h.m.StateDir, errorReportedFile), nil, 0o600))
+	h.bundle(0, "0.2.0", "42", false)
+	h.m.StageFaults = []StageFault{{Code: CodeChecksumMismatch, Msg: "zip sha256 differs"}}
+	if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	h.wantReports(CodeChecksumMismatch)
+	if len(h.api.events) != 0 {
+		t.Fatalf("reported recovered on a tick with a stage fault: %v", h.api.events)
+	}
+	h.m.StageFaults = nil
+	if got := h.m.Reconcile(context.Background()); got != OutcomeUpToDate {
+		t.Fatalf("Reconcile = %s", got)
+	}
+	if len(h.api.events) != 1 || h.api.events[0] != "succeeded" {
+		t.Errorf("events %v", h.api.events)
+	}
+}

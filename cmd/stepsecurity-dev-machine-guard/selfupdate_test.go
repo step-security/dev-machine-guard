@@ -7,6 +7,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/firewall"
 	"github.com/step-security/dev-machine-guard/internal/launcher"
+	"github.com/step-security/dev-machine-guard/internal/selfupdate"
 	"github.com/step-security/dev-machine-guard/internal/telemetry"
 	"github.com/step-security/dev-machine-guard/internal/updatestate"
 	"io"
@@ -288,4 +289,20 @@ func mustParseVersion(t *testing.T, s string) updatestate.Version {
 		t.Fatal(err)
 	}
 	return v
+}
+
+// A firewall zip the self-update could not stage is reported with the code
+// the loaders use for the same failure.
+func TestFirewallStageFaultCodes(t *testing.T) {
+	for kind, want := range map[selfupdate.FirewallFault]string{
+		selfupdate.FirewallSignatureInvalid: firewall.CodeSignatureInvalid,
+		selfupdate.FirewallChecksumMismatch: firewall.CodeChecksumMismatch,
+		selfupdate.FirewallDownloadFailed:   firewall.CodeDownloadFailed,
+		selfupdate.FirewallStageFailed:      firewall.CodeAppInstallFailed,
+	} {
+		f := firewallStageFault(kind, errors.New("detail"))
+		if f.Code != want || !strings.Contains(f.Msg, "detail") {
+			t.Errorf("kind %d: %+v, want code %s", kind, f, want)
+		}
+	}
 }

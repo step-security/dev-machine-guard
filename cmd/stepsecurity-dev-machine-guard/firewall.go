@@ -45,13 +45,15 @@ func firewallStepAllowed(system bool, elapsed time.Duration) (bool, string) {
 // (MSI layout only: runSelfUpdate resolved it). It runs after the agent's own
 // update, so a firewall problem never holds up agent updates, and it never
 // changes the tick's exit code (the bootstrap counts that code toward the
-// updater's failures). start is when this process began.
-func runFirewallStep(start time.Time, layout updatestate.Layout, selfExe string, hc *http.Client, deviceID func() string, logf func(string, ...any)) {
+// updater's failures). start is when this process began; stageFaults are
+// the firewall zips the self-update could not stage on this tick.
+func runFirewallStep(start time.Time, layout updatestate.Layout, selfExe string, hc *http.Client, deviceID func() string, stageFaults []firewall.StageFault, logf func(string, ...any)) {
 	if ok, why := firewallStepAllowed(winproc.IsLocalSystem(), time.Since(start)); !ok {
 		logf("firewall: skipping the on-device firewall on this tick: %s", why)
 		return
 	}
 	m := newFirewallManager(layout, selfExe, hc, deviceID, logf)
+	m.StageFaults = stageFaults
 	if _, err := os.Stat(m.ConfigPath); err != nil {
 		logf("firewall: skipping the on-device firewall: no machine config at %s", m.ConfigPath)
 		return
@@ -61,6 +63,21 @@ func runFirewallStep(start time.Time, layout updatestate.Layout, selfExe string,
 	if out := m.Reconcile(ctx); out != firewall.OutcomeNothing {
 		logf("firewall: on-device firewall step: %s", out)
 	}
+}
+
+// firewallStageFault maps a self-update firewall staging failure to the
+// on_device_firewall_* code the loaders report for the same failure.
+func firewallStageFault(kind selfupdate.FirewallFault, err error) firewall.StageFault {
+	code := firewall.CodeAppInstallFailed
+	switch kind {
+	case selfupdate.FirewallSignatureInvalid:
+		code = firewall.CodeSignatureInvalid
+	case selfupdate.FirewallChecksumMismatch:
+		code = firewall.CodeChecksumMismatch
+	case selfupdate.FirewallDownloadFailed:
+		code = firewall.CodeDownloadFailed
+	}
+	return firewall.StageFault{Code: code, Msg: "staging the on-device firewall zip of an agent update: " + err.Error()}
 }
 
 // newFirewallManager wires firewall.Manager for an MSI layout: the machine

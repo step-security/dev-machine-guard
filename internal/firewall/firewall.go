@@ -149,6 +149,10 @@ const (
 	OutcomeFailed       Outcome = "failed"
 )
 
+// StageFault is one failure to stage the firewall zip of an agent release:
+// Code is one of the on_device_firewall_* codes, Msg the detail.
+type StageFault struct{ Code, Msg string }
+
 // ServiceStatus is the firewall service as SCM reports it.
 type ServiceStatus struct {
 	Exists, Running, Stopped bool
@@ -216,6 +220,11 @@ type Manager struct {
 	BundleDirs []string
 	// SelfExe is this agent's exe, the Authenticode reference.
 	SelfExe string
+	// StageFaults are failures to stage an agent release's firewall zip
+	// on this tick's self-update (the agent was staged without it).
+	// Reconcile reports them, and a tick that had one does not report the
+	// firewall recovered.
+	StageFaults []StageFault
 
 	Sys System
 	// Report posts a run-status failure (message "<code>: <detail>").
@@ -333,7 +342,13 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 			out = OutcomeFailed
 		}
 	}()
+	for _, f := range m.StageFaults {
+		m.fail(ctx, f.Code, "", f.Msg)
+	}
 	out = m.reconcile(ctx)
+	if len(m.StageFaults) > 0 {
+		return out
+	}
 	switch out {
 	case OutcomeNothing, OutcomeUpToDate, OutcomeInstalled, OutcomeRemoved, OutcomeNotAvailable:
 		m.reportRecovered(ctx)
