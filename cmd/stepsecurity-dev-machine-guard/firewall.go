@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,21 +49,87 @@ func firewallStepAllowed(system bool, elapsed time.Duration) (bool, string) {
 // updater's failures). start is when this process began; stageFaults are
 // the firewall zips the self-update could not stage on this tick.
 func runFirewallStep(start time.Time, layout updatestate.Layout, selfExe string, hc *http.Client, deviceID func() string, stageFaults []firewall.StageFault, logf func(string, ...any)) {
-	if ok, why := firewallStepAllowed(winproc.IsLocalSystem(), time.Since(start)); !ok {
+	defer firewallGuard("update tick", logf, func(ctx context.Context, msg string) error {
+		return telemetry.PostRunStatusFailed(ctx, hc, deviceID(), msg, firewall.InvocationMethod)
+	})
+	if ok, why := firewallStepAllowed(isLocalSystem(), time.Since(start)); !ok {
 		logf("firewall: skipping the on-device firewall on this tick: %s", why)
 		return
 	}
 	m := newFirewallManager(layout, selfExe, hc, deviceID, logf)
 	m.StageFaults = stageFaults
+	reconcileFirewall(m, logf)
+}
+
+// isLocalSystem is winproc.IsLocalSystem; tests replace it.
+var isLocalSystem = winproc.IsLocalSystem
+
+// reconcileFirewall runs m's Reconcile when the machine config exists.
+func reconcileFirewall(m *firewall.Manager, logf func(string, ...any)) firewall.Outcome {
 	if _, err := os.Stat(m.ConfigPath); err != nil {
 		logf("firewall: skipping the on-device firewall: no machine config at %s", m.ConfigPath)
-		return
+		return firewall.OutcomeNothing
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), firewall.ReconcileTimeout)
 	defer cancel()
-	if out := m.Reconcile(ctx); out != firewall.OutcomeNothing {
+	out := m.Reconcile(ctx)
+	if out != firewall.OutcomeNothing {
 		logf("firewall: on-device firewall step: %s", out)
 	}
+	return out
+}
+
+// firewallReportTimeout bounds firewallGuard's report.
+const firewallReportTimeout = 30 * time.Second
+
+// firewallGuard is deferred first in every on-device firewall call site
+// (the update tick's firewall step, the MSI install and uninstall actions):
+// a panic anywhere in it, including in building the manager or in the
+// firewall package's own recovery, is logged and reported as
+// on_device_firewall_unhandled_error (best-effort: report may be nil, and a
+// panic in it is swallowed), and never reaches the caller, so it never
+// changes the process's exit code (which the bootstrap counts, or msiexec
+// acts on).
+func firewallGuard(where string, logf func(string, ...any), report func(ctx context.Context, msg string) error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	msg := fmt.Sprintf("%s: %v", where, r)
+	func() {
+		defer func() { _ = recover() }()
+		logf("firewall: unhandled error in the on-device firewall (%s); continuing", msg)
+	}()
+	if report == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	ctx, cancel := context.WithTimeout(context.Background(), firewallReportTimeout)
+	defer cancel()
+	if err := report(ctx, firewall.CodeUnhandledError+": "+msg); err != nil {
+		logf("firewall: %s not reported: %v", firewall.CodeUnhandledError, err)
+	}
+}
+
+// firewallReporter posts a firewall run-status failure from the MSI's
+// install or uninstall action, with the device id resolved as in
+// removeFirewallOnUninstall.
+func firewallReporter(exec executor.Executor, layout updatestate.Layout) func(ctx context.Context, msg string) error {
+	return func(ctx context.Context, msg string) error {
+		return telemetry.PostRunStatusFailed(ctx, selfupdate.NewHTTPClient(), firewallDeviceID(ctx, exec, layout)(), msg, firewall.InvocationMethod)
+	}
+}
+
+// firewallDeviceID resolves the device id for a firewall report outside the
+// update tick: as SYSTEM through device.SystemID (state\device-id), else
+// the interactive resolution.
+func firewallDeviceID(ctx context.Context, exec executor.Executor, layout updatestate.Layout) func() string {
+	return sync.OnceValue(func() string {
+		if winproc.IsLocalSystem() {
+			return device.SystemID(ctx, exec, filepath.Join(layout.StateDir(), "device-id"), device.SystemProbeTimeout)
+		}
+		return resolveDeviceID(ctx)
+	})
 }
 
 // firewallStageFault maps a self-update firewall staging failure to the
@@ -112,12 +179,21 @@ func newFirewallManager(layout updatestate.Layout, selfExe string, hc *http.Clie
 // out, the next hourly tick installs it.
 // Best-effort: a failure only means the firewall waits for that tick.
 func startFirewallSoon(exec executor.Executor, log *progress.Logger) {
+	var report func(ctx context.Context, msg string) error
+	defer firewallGuard("install", log.Warn, func(ctx context.Context, msg string) error {
+		if report == nil {
+			return nil
+		}
+		return report(ctx, msg)
+	})
 	if config.InstallOnDeviceFirewall == nil || !*config.InstallOnDeviceFirewall {
 		return
 	}
-	if _, err := ownLayout(); err != nil {
+	layout, err := ownLayout()
+	if err != nil {
 		return // not an MSI install: the loader owns the firewall
 	}
+	report = firewallReporter(exec, layout)
 	if err := schtasks.RunUpdateNow(exec, log); err != nil {
 		log.Warn("could not start the update task now (%v); the on-device firewall is installed on its next run", err)
 		return
@@ -157,6 +233,13 @@ func bundleDirs(layout updatestate.Layout) []string {
 // It is a no-op off an MSI layout.
 func removeFirewallOnUninstall(exec executor.Executor, log *progress.Logger) (release func()) {
 	release = func() {}
+	var report func(ctx context.Context, msg string) error
+	defer firewallGuard("uninstall", log.Warn, func(ctx context.Context, msg string) error {
+		if report == nil {
+			return nil
+		}
+		return report(ctx, msg)
+	})
 	selfExe, err := os.Executable()
 	if err != nil {
 		return release
@@ -166,14 +249,10 @@ func removeFirewallOnUninstall(exec executor.Executor, log *progress.Logger) (re
 		log.Debug("not an MSI layout (%v); the on-device firewall is left to the loader", err)
 		return release
 	}
+	report = firewallReporter(exec, layout)
 	ctx, cancel := context.WithTimeout(context.Background(), firewall.UninstallTimeout)
 	defer cancel()
-	deviceID := sync.OnceValue(func() string {
-		if winproc.IsLocalSystem() {
-			return device.SystemID(ctx, exec, filepath.Join(layout.StateDir(), "device-id"), device.SystemProbeTimeout)
-		}
-		return resolveDeviceID(ctx)
-	})
+	deviceID := firewallDeviceID(ctx, exec, layout)
 	m := newFirewallManager(layout, selfExe, selfupdate.NewHTTPClient(), deviceID, func(format string, args ...any) {
 		log.Progress(format, args...)
 	})
