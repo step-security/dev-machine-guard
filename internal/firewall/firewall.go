@@ -271,13 +271,23 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 
 func (m *Manager) exe() string { return filepath.Join(m.Dir, fwpath.ExeName) }
 
-// present reports the firewall's exe or service on this machine.
+// present reports the firewall's exe, service, install dir or data dir on
+// this machine. A dir a removal left behind counts: the next tick retries the
+// removal (and reports it) rather than reading the firewall as gone.
 func (m *Manager) present() bool {
-	if fileExists(m.exe()) {
+	if fileExists(m.exe()) || dirExists(m.Dir) || dirExists(m.DataDir) {
 		return true
 	}
 	st, err := m.Sys.Service.Status()
 	return err == nil && st.Exists
+}
+
+func dirExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	fi, err := os.Lstat(p)
+	return err == nil && fi.IsDir()
 }
 
 func fileExists(p string) bool {

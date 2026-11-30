@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/fwpath"
 )
@@ -228,5 +229,62 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A removal that leaves the install or data dir behind is retried on the
+// next tick and reported again; the console's error is not cleared while
+// residue remains, and the agent's uninstall cleans it up later.
+func TestReconcile_RemovalResidueRetried(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	h.installed("0.1.0", "41")
+	h.api.latest = func() (int, any) { return 200, map[string]any{"action": "uninstall"} }
+	// A file the removal cannot delete: the data dir's parent is read-only.
+	stuck := filepath.Join(h.m.DataDir, "logs")
+	must(t, os.MkdirAll(stuck, 0o755))
+	must(t, os.WriteFile(filepath.Join(stuck, "fw.log"), []byte("x"), 0o644))
+	must(t, os.Chmod(h.m.DataDir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(h.m.DataDir, 0o755) })
+
+	if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
+		t.Fatalf("first removal = %s", got)
+	}
+	h.wantReports(CodeUninstallFailed)
+	if h.svc.exists || fileExists(h.m.exe()) {
+		t.Fatal("exe or service left behind (test setup)")
+	}
+	// Next tick: the leftover data dir still counts as present.
+	h.now = h.now.Add(25 * time.Hour)
+	if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
+		t.Fatalf("second tick = %s, want the removal retried", got)
+	}
+	h.wantReports(CodeUninstallFailed, CodeUninstallFailed)
+	for _, ev := range h.api.events {
+		if ev == "succeeded" {
+			t.Error("succeeded reported while residue remains")
+		}
+	}
+	// Once the leftover can go, the removal completes.
+	must(t, os.Chmod(h.m.DataDir, 0o755))
+	if got := h.m.Reconcile(context.Background()); got != OutcomeRemoved {
+		t.Fatalf("third tick = %s", got)
+	}
+	if _, err := os.Stat(h.m.DataDir); err == nil {
+		t.Error("data dir still there")
+	}
+}
+
+// The agent's uninstall also cleans up leftover dirs of an earlier removal.
+func TestUninstall_LeftoverDirs(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	must(t, os.MkdirAll(h.m.Dir, 0o755))
+	must(t, os.MkdirAll(h.m.DataDir, 0o755))
+	if left := h.m.Uninstall(context.Background()); len(left) != 0 {
+		t.Fatalf("left %v", left)
+	}
+	for _, d := range []string{h.m.Dir, h.m.DataDir} {
+		if _, err := os.Stat(d); err == nil {
+			t.Errorf("%s left behind", d)
+		}
 	}
 }
