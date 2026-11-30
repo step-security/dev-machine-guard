@@ -20,6 +20,13 @@
       <id>corp</id>
       <username>dev</username>
       <password>corp-password</password>
+      <configuration>
+        <httpConfiguration>
+          <all>
+            <readTimeout>120000</readTimeout>
+          </all>
+        </httpConfiguration>
+      </configuration>
     </server>
     <!-- StepSecurity java maven dmg server begin -->
     <server>
