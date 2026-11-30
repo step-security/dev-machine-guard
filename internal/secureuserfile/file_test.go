@@ -681,6 +681,65 @@ func TestSecureUserFile_SharedRestoreSnapshotRefusesInPlaceEdit(t *testing.T) {
 	}
 }
 
+func TestSecureUserFile_SharedWriteKeepsEditMadeBeforeRename(t *testing.T) {
+	tests := []struct {
+		name    string
+		seed    bool // the leaf exists before the commit
+		edit    bool // edit during the commit
+		restore bool // edit during the rollback instead
+		want    string
+	}{
+		{"commit replaces an unchanged source", true, false, false, "managed"},
+		{"commit keeps an in-place edit", true, true, false, "later edit"},
+		{"commit keeps a file created meanwhile", false, true, false, "later edit"},
+		{"rollback keeps an in-place edit", true, false, true, "later edit"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "config")
+			var source []byte
+			if tc.seed {
+				source = []byte("original")
+				if err := os.WriteFile(path, source, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := newSecureTestHome(t, home)
+			// randomSuffix names the backup and the temp, so the edit lands after
+			// the source was read and before the rename.
+			armed := tc.edit
+			next := h.randomSuffix
+			h.randomSuffix = func() (string, error) {
+				if armed {
+					armed = false
+					if err := os.WriteFile(path, []byte("later edit"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return next()
+			}
+			f := openSecureTestFile(t, h, "config")
+			f.SharedWithOtherWriters()
+			if committed, err := f.CommitIfUnchanged(source, tc.seed, []byte("managed"), FileMode); err != nil || committed == tc.edit {
+				t.Fatalf("CommitIfUnchanged = %v, %v, want %v, nil", committed, err, !tc.edit)
+			}
+			if tc.restore {
+				armed = true
+				if err := f.RestoreSnapshot(); err == nil {
+					t.Fatal("RestoreSnapshot replaced an edit made before its rename")
+				}
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+				t.Fatalf("file = %q, %v, want %q", got, err, tc.want)
+			}
+			if temps, _ := filepath.Glob(path + ".dmg-tmp-*"); len(temps) != 0 {
+				t.Fatalf("temp files remain: %v", temps)
+			}
+		})
+	}
+}
+
 func TestSecureUserFile_PurgeTempsAndHasScratch(t *testing.T) {
 	home := t.TempDir()
 	f := openSecureTestFile(t, newSecureTestHome(t, home), "config")

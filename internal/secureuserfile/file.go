@@ -781,6 +781,31 @@ func (f *File) readCurrentWithOwner(rt *secureResolvedTarget, verifyOwner bool) 
 }
 
 func (f *File) Commit(data []byte, mode os.FileMode) error {
+	return f.commitLeaf(data, mode, nil)
+}
+
+var errLeafChanged = errors.New("secure user file: leaf changed before replacement")
+
+// CommitIfUnchanged is Commit for a file other tools edit without DMG's lock.
+// Immediately before the rename it checks that the leaf still holds source
+// (still absent when sourceExisted is false). If not, it writes nothing and
+// reports false so the caller can replan. An edit that lands between that
+// check and the rename is still replaced.
+func (f *File) CommitIfUnchanged(source []byte, sourceExisted bool, data []byte, mode os.FileMode) (bool, error) {
+	err := f.commitLeaf(data, mode, func(rt *secureResolvedTarget) error {
+		current, existed, _, err := f.readCurrent(rt)
+		if err == nil && (existed != sourceExisted || !bytes.Equal(current, source)) {
+			err = errLeafChanged
+		}
+		return err
+	})
+	if errors.Is(err, errLeafChanged) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (f *File) commitLeaf(data []byte, mode os.FileMode, unchanged func(*secureResolvedTarget) error) error {
 	if mode.Perm()&^os.FileMode(0o600) != 0 {
 		return fmt.Errorf("secure user file: file mode must be no broader than 0600: %w", ErrTargetUnusable)
 	}
@@ -805,7 +830,7 @@ func (f *File) Commit(data []byte, mode os.FileMode) error {
 			f.log("secure user file: backup of %q failed: %v", rt.base, err)
 		}
 	}
-	out, err := f.commit(rt, data, mode)
+	out, err := f.commit(rt, data, mode, unchanged)
 	if err != nil {
 		if out.renamed {
 			return f.afterFailedRollback(rt, snap, err)
@@ -1035,7 +1060,11 @@ func (f *File) restoreFrom(rt *secureResolvedTarget, snap *secureFileSnapshot) e
 		}
 		return nil
 	}
-	if _, err := f.commit(rt, snap.data, snap.mode); err != nil {
+	var unchanged func(*secureResolvedTarget) error
+	if f.shared && !snap.removed {
+		unchanged = func(rt *secureResolvedTarget) error { return f.stillCommitted(rt, snap) }
+	}
+	if _, err := f.commit(rt, snap.data, snap.mode, unchanged); err != nil {
 		return err
 	}
 	data, exists, _, err := f.readCurrent(rt)
@@ -1088,7 +1117,10 @@ type secureCommitOutcome struct {
 	renamed   bool
 }
 
-func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode) (secureCommitOutcome, error) {
+// commit stages data in a temp sibling and renames it over the leaf. A non-nil
+// unchanged runs immediately before the rename; its error leaves the leaf as
+// it is.
+func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode, unchanged func(*secureResolvedTarget) error) (secureCommitOutcome, error) {
 	tmp, tmpName, err := f.createExclusive(rt, rt.base+".dmg-tmp-", "")
 	if err != nil {
 		return secureCommitOutcome{}, err
@@ -1118,6 +1150,11 @@ func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode) (
 	}
 	if err := tmp.Close(); err != nil {
 		return secureCommitOutcome{}, fmt.Errorf("secure user file: close temp: %w", err)
+	}
+	if unchanged != nil {
+		if err := unchanged(rt); err != nil {
+			return secureCommitOutcome{}, err
+		}
 	}
 	if err := rt.child.Rename(tmpName, rt.base); err != nil {
 		return secureCommitOutcome{}, fmt.Errorf("secure user file: rename into place: %w", err)

@@ -280,9 +280,9 @@ func (w *MavenSettingsWriter) clearNeeded() (bool, error) {
 	return w.file.HasScratch()
 }
 
-// apply plans an edit from the bytes read under the lock and commits it,
-// replanning once when the file changes before the commit. A nil plan means
-// nothing to write.
+// apply plans an edit from the bytes read under the lock and commits it only
+// while the file still holds those bytes, replanning once when it changed.
+// Developer tools do not take the lock. A nil plan means nothing to write.
 func (w *MavenSettingsWriter) apply(plan func(data []byte, existed bool) ([]byte, error)) (bool, error) {
 	if !w.locked {
 		return false, errMavenUnlocked
@@ -293,17 +293,14 @@ func (w *MavenSettingsWriter) apply(plan func(data []byte, existed bool) ([]byte
 		if out, err = plan(data, existed); err != nil || out == nil {
 			return false, err
 		}
-		again, againExisted, rerr := w.read()
-		if rerr != nil {
-			return false, rerr
-		}
-		if againExisted == existed && bytes.Equal(again, data) {
-			return true, w.file.Commit(out, secureuserfile.FileMode)
+		committed, cerr := w.file.CommitIfUnchanged(data, existed, out, secureuserfile.FileMode)
+		if committed || cerr != nil {
+			return true, cerr
 		}
 		if attempt > 0 {
 			return false, errors.New("maven settings: file kept changing during the edit")
 		}
-		data, existed = again, againExisted
+		data, existed, err = w.read()
 	}
 	return false, err
 }
