@@ -93,7 +93,10 @@ jobs:
             -o "$PWD\dmg-smoke-linux" `
             ./cmd/stepsecurity-dev-machine-guard
           $env:GOOS = "windows"
-          Get-Item "$PWD\dmg-smoke.exe", "$PWD\dmg-smoke-task.exe", "$PWD\dmg-smoke-linux" |
+          # A stand-in for the on-device firewall exe (a service that only
+          # waits to be stopped), planted before msiexec /x.
+          go build -trimpath -o "$PWD\fw-standin.exe" ./internal/firewall/testdata/standin
+          Get-Item "$PWD\dmg-smoke.exe", "$PWD\dmg-smoke-task.exe", "$PWD\dmg-smoke-linux", "$PWD\fw-standin.exe" |
             Select-Object Name, Length
 
       - name: Build MSI
@@ -611,6 +614,29 @@ jobs:
           Remove-Item -Recurse -Force $fwDir -ErrorAction SilentlyContinue
           Done
 
+      - name: Plant a stand-in on-device firewall service for msiexec /x
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          . "$env:RUNNER_TEMP\dmg-assert.ps1"
+          # What an installed firewall leaves on the host: its exe under
+          # OnDeviceFirewall\, a running StepSecurityOnDeviceFirewall service
+          # and its data dir. msiexec /x must remove all three, through the
+          # firewall exe's own `uninstall` first.
+          $fwDir = "$root\OnDeviceFirewall"
+          $fwData = "$env:ProgramData\StepSecurity\OnDeviceFirewall"
+          Remove-Item "$env:ProgramData\dmg-fw-standin-uninstall.marker" -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $fwDir, $fwData | Out-Null
+          Copy-Item fw-standin.exe "$fwDir\stepsecurity-ondevice-firewall.exe"
+          Set-Content -Path "$fwData\status.json" -Value '{}'
+          sc.exe create StepSecurityOnDeviceFirewall binPath= "`"$fwDir\stepsecurity-ondevice-firewall.exe`" run" start= demand | Out-Host
+          Check ($LASTEXITCODE -eq 0) "stand-in firewall service created"
+          sc.exe start StepSecurityOnDeviceFirewall | Out-Host
+          $deadline = (Get-Date).AddSeconds(30)
+          do { Start-Sleep -Seconds 1; $svc = Get-Service StepSecurityOnDeviceFirewall -ErrorAction SilentlyContinue } while ($svc.Status -ne 'Running' -and (Get-Date) -lt $deadline)
+          Check ($svc.Status -eq 'Running') "stand-in firewall service running ($($svc.Status))"
+          Done
+
       - name: Uninstall MSI
         if: always()
         timeout-minutes: 8
@@ -641,6 +667,12 @@ jobs:
           Check (-not $reg.InstallOnDeviceFirewall) "remembered firewall choice removed"
           $procs = Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) }
           Check (-not $procs) "no DMG processes left running"
+          # The on-device firewall (the stand-in planted above) is gone too,
+          # removed through its own `uninstall`.
+          Check (-not (Get-Service StepSecurityOnDeviceFirewall -ErrorAction SilentlyContinue)) "firewall service removed"
+          Check (-not (Test-Path "$root\OnDeviceFirewall")) "firewall install dir removed"
+          Check (-not (Test-Path "$env:ProgramData\StepSecurity\OnDeviceFirewall")) "firewall data dir removed"
+          Check (Test-Path "$env:ProgramData\dmg-fw-standin-uninstall.marker") "msiexec /x ran the firewall exe's own uninstall"
 
           # Note: C:\ProgramData\StepSecurity\config.json intentionally persists
           # across uninstall — it's tenant config, not MSI-managed payload (M-8
@@ -662,6 +694,118 @@ jobs:
           Check ($code -eq 0) "uninstall exit 0 ($code)"
           Done
 
+      - name: Fresh install with INSTALLONDEVICEFIREWALL=1 starts the update task
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          . "$env:RUNNER_TEMP\dmg-assert.ps1"
+          $ver = $env:MSI_VERSION
+          $zip = "$root\seed\$ver\stepsecurity-ondevice-firewall.zip"
+          Remove-Item "$data\config.json" -Force -ErrorAction SilentlyContinue
+          $before = Get-Date
+          $code = Msi @("/i", "dist\dmg-smoke.msi", "/qn", "CUSTOMERID=ci-smoke", "APIENDPOINT=https://api.invalid.example", "APIKEY=ci-test-fake-api-key", "INSTALLONDEVICEFIREWALL=1") "dist\dmg-fw-fresh.log"
+          Check ($code -eq 0) "fresh install with INSTALLONDEVICEFIREWALL=1 exit 0 ($code)"
+          $cfg = Get-Content "$data\config.json" -Raw | ConvertFrom-Json
+          Check ($cfg.install_on_device_firewall -eq $true) "install_on_device_firewall true (got $($cfg.install_on_device_firewall))"
+          Check ((Test-Path $zip) -and ((Get-FileHash $zip -Algorithm SHA256).Hash -eq (Get-FileHash dmg-smoke-fw.zip -Algorithm SHA256).Hash)) "the firewall zip is in seed\$ver, byte for byte"
+          Check ((Test-Path "$zip.sha256") -and (Test-Path "$zip.sha256.sig")) "its .sha256 and .sha256.sig are beside it"
+          $rem = (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name InstallOnDeviceFirewall -ErrorAction SilentlyContinue).InstallOnDeviceFirewall
+          Check ($rem -eq '1') "the choice is remembered (got '$rem')"
+          AssertTasks
+          # The install action started the update task (not the next hourly
+          # tick); its firewall step ran and ended cleanly (this MSI predates
+          # the first firewall release, so it installs nothing).
+          $deadline = (Get-Date).AddMinutes(6)
+          do {
+            Start-Sleep -Seconds 3
+            $info = Get-ScheduledTask -TaskName $tasks[2] | Get-ScheduledTaskInfo
+            $state = (Get-ScheduledTask -TaskName $tasks[2]).State
+          } while (($state -eq 'Running' -or $info.LastRunTime -lt $before) -and (Get-Date) -lt $deadline)
+          Check ($info.LastRunTime -ge $before) "the install started the update task (last run $($info.LastRunTime), install began $before)"
+          Check ($state -ne 'Running') "the update task finished"
+          $log = Get-Content "$root\state\update.log" -Raw -ErrorAction SilentlyContinue
+          Check ($log -match 'firewall: ') "the update tick ran the firewall step"
+          Check ($log -notmatch 'unhandled error') "no unhandled firewall error"
+          Check (-not (Test-Path "$root\OnDeviceFirewall")) "nothing installed by an MSI older than the first firewall release"
+          ($log -split "`n") | Select-String 'firewall' | Select-Object -Last 15 | Out-Host
+          $code = Msi @("/x", "dist\dmg-smoke.msi", "/qn") "dist\dmg-fw-fresh-uninstall.log"
+          Check ($code -eq 0) "uninstall exit 0 ($code)"
+          Check (-not (Test-Path "$root\seed")) "seed removed"
+          Done
+
+      - name: Download and verify the released MSI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The released MSI this upgrade starts from, verified like the
+          # release does: the checksum signed with the release key.
+          v="$RELEASED_MSI_VERSION"
+          base="https://github.com/step-security/dev-machine-guard/releases/download/v${v}"
+          msi="stepsecurity-dev-machine-guard-${v}-x64.msi"
+          mkdir -p dist
+          curl -fsSL --retry 3 -o "dist/released.msi" "${base}/${msi}"
+          curl -fsSL --retry 3 -o "dist/released.msi.sha256.sig" "${base}/${msi}.sha256.sig"
+          allowed="$(mktemp)"
+          printf '%s namespaces="%s" %s\n' releases@stepsecurity.io stepsecurity-mdm-checksum \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILN+WG4lOH/x6MysYOf1oY0PKXLLu9d3ZvQDcvq5Cboi releases@stepsecurity.io" > "$allowed"
+          sig="$(mktemp)"
+          base64 -d < dist/released.msi.sha256.sig > "$sig"
+          hex="$(sha256sum dist/released.msi | cut -d' ' -f1)"
+          printf '%s' "$hex" | ssh-keygen -Y verify -f "$allowed" -I releases@stepsecurity.io \
+            -n stepsecurity-mdm-checksum -s "$sig"
+          echo "released ${msi}: sha256 ${hex}, signature verified"
+        env:
+          RELEASED_MSI_VERSION: "1.19.1"
+
+      - name: Upgrade the released MSI to N+2 with INSTALLONDEVICEFIREWALL=1
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          RELEASED_MSI_VERSION: "1.19.1"
+        run: |
+          . "$env:RUNNER_TEMP\dmg-assert.ps1"
+          $rel = $env:RELEASED_MSI_VERSION
+          $next2 = $env:MSI_NEXT2_VERSION
+          $sig = Get-AuthenticodeSignature dist\released.msi
+          Check ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'StepSecurity') "released MSI Authenticode: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          Remove-Item "$data\config.json" -Force -ErrorAction SilentlyContinue
+          $code = Msi @("/i", "dist\released.msi", "/qn", "CUSTOMERID=ci-smoke", "APIENDPOINT=https://api.invalid.example", "APIKEY=ci-test-fake-api-key", "AUTOUPDATE=0") "dist\dmg-released.log"
+          Check ($code -eq 0) "released $rel install exit 0 ($code)"
+          $av = (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name AgentVersion -ErrorAction SilentlyContinue).AgentVersion
+          Check ($av -eq $rel) "AgentVersion = $rel ($av)"
+          if ($code -ne 0) { Done }
+
+          $before = Get-Date
+          $code = Msi @("/i", "dist\dmg-smoke-next2.msi", "/qn", "INSTALLONDEVICEFIREWALL=1") "dist\dmg-released-upgrade.log"
+          Check ($code -eq 0) "upgrade $rel -> $next2 with INSTALLONDEVICEFIREWALL=1 exit 0 ($code)"
+          $av = (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name AgentVersion -ErrorAction SilentlyContinue).AgentVersion
+          Check ($av -eq $next2) "AgentVersion = $next2 ($av)"
+          $zip = "$root\seed\$next2\stepsecurity-ondevice-firewall.zip"
+          Check ((Test-Path $zip) -and (Test-Path "$zip.sha256") -and (Test-Path "$zip.sha256.sig")) "the firewall zip and its sidecars are in seed\$next2"
+          Check (-not (Test-Path "$root\seed\$rel")) "the released seed was removed"
+          Check ((UsableDir "$root\versions\$next2") -and ((State).current -eq $next2)) "current = $next2 (got $((State).current))"
+          $cfg = Get-Content "$data\config.json" -Raw | ConvertFrom-Json
+          Check ($cfg.install_on_device_firewall -eq $true) "install_on_device_firewall true"
+          Check ((AutoUpdate) -eq 'false') "the upgrade left auto_update false"
+          $rem = (Get-ItemProperty 'HKLM:\Software\StepSecurity' -Name InstallOnDeviceFirewall -ErrorAction SilentlyContinue).InstallOnDeviceFirewall
+          Check ($rem -eq '1') "the choice is remembered (got '$rem')"
+          AssertTasks
+          $deadline = (Get-Date).AddMinutes(6)
+          do {
+            Start-Sleep -Seconds 3
+            $info = Get-ScheduledTask -TaskName $tasks[2] | Get-ScheduledTaskInfo
+            $state = (Get-ScheduledTask -TaskName $tasks[2]).State
+          } while (($state -eq 'Running' -or $info.LastRunTime -lt $before) -and (Get-Date) -lt $deadline)
+          Check ($info.LastRunTime -ge $before -and $state -ne 'Running') "the upgrade started the update task and it finished"
+          $log = Get-Content "$root\state\update.log" -Raw -ErrorAction SilentlyContinue
+          Check ($log -notmatch 'unhandled error') "no unhandled firewall error"
+          $code = Msi @("/x", "dist\dmg-smoke-next2.msi", "/qn") "dist\dmg-released-uninstall.log"
+          Check ($code -eq 0) "uninstall exit 0 ($code)"
+          foreach ($leftover in @($boot, "$root\seed", "$root\versions", "$root\state")) {
+            Check (-not (Test-Path $leftover)) "removed: $leftover"
+          }
+          Done
+
       - name: Upload install logs on failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -678,4 +822,6 @@ jobs:
             dist/dmg-upgrade-fail.log
             dist/dmg-repair-busy-*.log
             dist/dmg-uninstall.log
+            dist/dmg-fw-*.log
+            dist/dmg-released*.log
           if-no-files-found: ignore
