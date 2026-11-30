@@ -511,6 +511,65 @@ jobs:
             Write-Host "OK: $(Split-Path $zip -Leaf): one exe, signed by the DMG publisher, $fwver ($build)"
           }
 
+      # The arm64 exe can't run on this x64 runner (x64 Windows does not run
+      # ARM64 code), so its version is not checked by running it. These
+      # checks need no ARM64 machine: its PE machine type is ARM64, its Go
+      # build info says windows/arm64, and it was built from the same clean
+      # commit as the amd64 exe, whose version and build were checked above
+      # by running it. A missing build info fails the release. (Running it
+      # natively on a windows-11-arm runner is a planned follow-up.)
+      - name: Set up Go (reads the firewall exes' build info)
+        if: steps.firewall.outputs.found == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify the arm64 firewall exe by its metadata
+        if: steps.firewall.outputs.found == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function ExeOf($zip) { Join-Path (Join-Path $env:RUNNER_TEMP ("fwx-" + [IO.Path]::GetFileNameWithoutExtension($zip))) 'stepsecurity-ondevice-firewall.exe' }
+          # The COFF Machine field: the uint16 after the "PE\0\0" signature,
+          # whose offset is the uint32 at 0x3C.
+          function PEMachine($path) {
+            $fs = [IO.File]::OpenRead($path)
+            try {
+              $br = [IO.BinaryReader]::new($fs)
+              $fs.Position = 0x3C
+              $fs.Position = $br.ReadUInt32()
+              if ($br.ReadUInt32() -ne 0x00004550) { throw "$path is not a PE file" }
+              return [int]$br.ReadUInt16()
+            } finally { $fs.Dispose() }
+          }
+          function BuildInfo($path) {
+            $out = go version -m $path
+            if ($LASTEXITCODE -ne 0) { throw "go version -m ${path} failed (exit $LASTEXITCODE): no Go build info" }
+            $info = @{}
+            foreach ($line in $out) {
+              if ($line -match '^\s+build\s+([^=\s]+)=(.*)$') { $info[$Matches[1]] = $Matches[2].Trim() }
+            }
+            return $info
+          }
+          $want = @{
+            amd64 = @{ exe = ExeOf '${{ steps.firewall.outputs.zip_amd64 }}'; machine = 0x8664 }
+            arm64 = @{ exe = ExeOf '${{ steps.firewall.outputs.zip_arm64 }}'; machine = 0xAA64 }
+          }
+          $rev = @{}
+          foreach ($arch in 'amd64', 'arm64') {
+            $exe = $want[$arch].exe
+            $m = PEMachine $exe
+            if ($m -ne $want[$arch].machine) { throw ("{0}: PE machine 0x{1:X4}, want 0x{2:X4} ({3})" -f $exe, $m, $want[$arch].machine, $arch) }
+            $info = BuildInfo $exe
+            if ($info['GOOS'] -ne 'windows' -or $info['GOARCH'] -ne $arch) { throw "${exe}: build info says $($info['GOOS'])/$($info['GOARCH']), want windows/$arch" }
+            if (-not $info['vcs.revision']) { throw "${exe}: no vcs.revision in its build info" }
+            if ($info['vcs.modified'] -ne 'false') { throw "${exe}: built from a modified tree (vcs.modified=$($info['vcs.modified']))" }
+            $rev[$arch] = $info['vcs.revision']
+            Write-Host ("OK: {0}: PE machine 0x{1:X4}, windows/{2}, revision {3}" -f (Split-Path (Split-Path $exe) -Leaf), $m, $arch, $rev[$arch])
+          }
+          if ($rev['arm64'] -ne $rev['amd64']) { throw "the arm64 exe was built from $($rev['arm64']), the verified amd64 exe from $($rev['amd64'])" }
+          Write-Host "OK: the arm64 exe is a windows/arm64 build of the same commit as the verified amd64 exe"
+
       - name: Build MSIs (x64 + arm64)
         id: msi
         shell: pwsh
