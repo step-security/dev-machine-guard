@@ -151,11 +151,17 @@ comes inside the MSI and, later, with DMG's own self-update.
 only by the MSI property: turn it on with `INSTALLONDEVICEFIREWALL=1`. Off and
 removal go through the console.
 
-- **What the MSI carries.** Each DMG release's MSIs bake in the newest
-  published Windows firewall release at build time (the zip of the MSI's
-  architecture, byte for byte, with its `.sha256` and `.sha256.sig`); the
-  release notes name its version. The MSI never installs the service itself:
-  the agent verifies and installs it.
+- **What the MSI carries.** Each DMG release's MSIs bake in the Windows
+  firewall release pinned in `packaging/windows/firewall-version` (the zip of
+  the MSI's architecture, byte for byte, with its `.sha256` and
+  `.sha256.sig`); the release notes name its version. The release workflow
+  (`Get-PinnedFirewall.ps1`) downloads exactly that tag, never "the newest",
+  and fails the release if it is missing or fails a check. The file pins no
+  tag until the first Windows firewall release is published; until then DMG
+  releases ship without the firewall. Each new firewall release is pinned by
+  a PR that changes that file (test the script with
+  `pwsh packaging/windows/tests/Test-GetPinnedFirewall.ps1`). The MSI never
+  installs the service itself: the agent verifies and installs it.
 - **When it starts.** The MSI's install action starts the SYSTEM update task
   right away on a host with the firewall turned on, and the update task's
   firewall step waits for `msiexec` to finish, then installs it: the firewall

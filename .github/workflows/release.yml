@@ -403,61 +403,23 @@ jobs:
             ${{ steps.paths.outputs.task_amd64 }}
             ${{ steps.paths.outputs.task_arm64 }}
 
-      # The on-device firewall the MSIs bake in: the newest published Windows
-      # firewall release at build time (tag v<ver>-win on the public
-      # firewall release repo; drafts and prereleases are never taken), one
-      # zip per arch, byte for byte. It is verified here like the agent
-      # verifies it on the device (sha256, the release key's signature over
-      # it, a zip holding only the exe, an Authenticode signature by the same
-      # publisher as the DMG exes signed above, and the version and build the
-      # exe reports) and never re-signed (that would change its bytes). With
-      # no Windows firewall release at all, the release goes on without the
-      # firewall and its notes say so; a firewall release that fails any
-      # check fails the release.
-      - name: Fetch the newest Windows on-device firewall release
+      # The on-device firewall the MSIs bake in: exactly the Windows firewall
+      # release pinned in packaging/windows/firewall-version (tag v<ver>-win
+      # on the public firewall release repo; changed by a PR, never "the
+      # newest"), one zip per arch, byte for byte. It is verified here like
+      # the agent verifies it on the device (sha256, the release key's
+      # signature over it, a zip holding only the exe, an Authenticode
+      # signature by the same publisher as the DMG exes signed above, and the
+      # version and build the exe reports) and never re-signed (that would
+      # change its bytes). With no tag pinned, the release goes on without
+      # the firewall and its notes say so; a pinned release that is missing
+      # or fails any check fails the release.
+      - name: Fetch the pinned Windows on-device firewall release
         id: firewall
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FIREWALL_REPO: step-security/on-device-firewall-releases
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # A native command's failure does not throw under
-          # $ErrorActionPreference; check its exit code, so that an API error
-          # (authentication, rate limit, network) fails the release instead of
-          # reading as "no firewall release".
-          $json = gh api "repos/$env:FIREWALL_REPO/releases?per_page=100"
-          if ($LASTEXITCODE -ne 0) { Write-Error "listing the releases of $env:FIREWALL_REPO failed (gh exit $LASTEXITCODE)"; exit 1 }
-          $rels = @($json | ConvertFrom-Json)
-          $rel = $rels |
-            Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v(\d+\.\d+\.\d+)-win$' } |
-            Sort-Object { [version]($_.tag_name -replace '^v', '' -replace '-win$', '') } -Descending |
-            Select-Object -First 1
-          if (-not $rel) {
-            Write-Host "::warning::No Windows on-device firewall release in $env:FIREWALL_REPO; this release ships without the firewall"
-            "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            exit 0
-          }
-          $fwver = $rel.tag_name -replace '^v', '' -replace '-win$', ''
-          New-Item -ItemType Directory -Force -Path fw | Out-Null
-          $build = ''
-          foreach ($arch in 'amd64', 'arm64') {
-            $asset = $rel.assets | Where-Object { $_.name -cmatch "^StepSecurityOnDeviceFirewall-$([regex]::Escape($fwver))-(\d+)-$arch\.zip$" } | Select-Object -First 1
-            if (-not $asset) { Write-Error "$($rel.tag_name) has no $arch zip"; exit 1 }
-            $b = [regex]::Match($asset.name, '-(\d+)-' + $arch + '\.zip$').Groups[1].Value
-            if ($build -and $b -ne $build) { Write-Error "$($rel.tag_name): the amd64 and arm64 zips carry different builds ($build, $b)"; exit 1 }
-            $build = $b
-            gh release download $rel.tag_name -R $env:FIREWALL_REPO -p $asset.name -p "$($asset.name).sha256" -p "$($asset.name).sha256.sig" -D fw
-            if ($LASTEXITCODE -ne 0) { Write-Error "downloading $($asset.name) from $($rel.tag_name) failed (gh exit $LASTEXITCODE)"; exit 1 }
-            foreach ($f in @($asset.name, "$($asset.name).sha256", "$($asset.name).sha256.sig")) {
-              if (-not (Test-Path "fw\$f")) { Write-Error "$($rel.tag_name) lacks $f"; exit 1 }
-            }
-            "zip_$arch=$((Get-Item "fw\$($asset.name)").FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          }
-          "found=true"       | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "version=$fwver"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "build=$build"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$($rel.tag_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        run: ./packaging/windows/Get-PinnedFirewall.ps1 -OutDir fw -OutputFile $env:GITHUB_OUTPUT
 
       - name: Verify the on-device firewall checksums and signatures
         if: steps.firewall.outputs.found == 'true'
@@ -712,7 +674,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Write-Error "uploading the firewall zips failed (gh exit $LASTEXITCODE)"; exit 1 }
             $note = "On-device firewall (Windows MSI): ${{ steps.firewall.outputs.version }} (build ${{ steps.firewall.outputs.build }}), from ${{ steps.firewall.outputs.tag }}. MSIs installed with INSTALLONDEVICEFIREWALL=1 carry it; self-update brings it to hosts that run the firewall."
           } else {
-            $note = "On-device firewall (Windows MSI): not included (no Windows firewall release was published when this release was built). MSI hosts set to run the firewall report on_device_firewall_bundle_missing until a release carries it."
+            $note = "On-device firewall (Windows MSI): not included (no Windows firewall release is pinned in packaging/windows/firewall-version). MSI hosts set to run the firewall report on_device_firewall_bundle_missing until a release carries it."
           }
           $body = gh release view $tag --json body --jq .body
           if ($LASTEXITCODE -ne 0) { Write-Error "reading the release notes failed (gh exit $LASTEXITCODE)"; exit 1 }
