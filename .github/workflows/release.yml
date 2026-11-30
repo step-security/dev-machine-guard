@@ -422,7 +422,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $rels = gh api "repos/$env:FIREWALL_REPO/releases?per_page=100" | ConvertFrom-Json
+          # A native command's failure does not throw under
+          # $ErrorActionPreference; check its exit code, so that an API error
+          # (authentication, rate limit, network) fails the release instead of
+          # reading as "no firewall release".
+          $json = gh api "repos/$env:FIREWALL_REPO/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { Write-Error "listing the releases of $env:FIREWALL_REPO failed (gh exit $LASTEXITCODE)"; exit 1 }
+          $rels = @($json | ConvertFrom-Json)
           $rel = $rels |
             Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v(\d+\.\d+\.\d+)-win$' } |
             Sort-Object { [version]($_.tag_name -replace '^v', '' -replace '-win$', '') } -Descending |
@@ -442,6 +448,7 @@ jobs:
             if ($build -and $b -ne $build) { Write-Error "$($rel.tag_name): the amd64 and arm64 zips carry different builds ($build, $b)"; exit 1 }
             $build = $b
             gh release download $rel.tag_name -R $env:FIREWALL_REPO -p $asset.name -p "$($asset.name).sha256" -p "$($asset.name).sha256.sig" -D fw
+            if ($LASTEXITCODE -ne 0) { Write-Error "downloading $($asset.name) from $($rel.tag_name) failed (gh exit $LASTEXITCODE)"; exit 1 }
             foreach ($f in @($asset.name, "$($asset.name).sha256", "$($asset.name).sha256.sig")) {
               if (-not (Test-Path "fw\$f")) { Write-Error "$($rel.tag_name) lacks $f"; exit 1 }
             }
@@ -640,13 +647,19 @@ jobs:
               $files += $name, "$name.sha256.sig"
             }
             gh release upload $tag @files --clobber
+            # Checked at once: later successful commands would reset
+            # $LASTEXITCODE, and the release would advertise a firewall its
+            # self-update cannot fetch.
+            if ($LASTEXITCODE -ne 0) { Write-Error "uploading the firewall zips failed (gh exit $LASTEXITCODE)"; exit 1 }
             $note = "On-device firewall (Windows MSI): ${{ steps.firewall.outputs.version }} (build ${{ steps.firewall.outputs.build }}), from ${{ steps.firewall.outputs.tag }}. MSIs installed with INSTALLONDEVICEFIREWALL=1 carry it; self-update brings it to hosts that run the firewall."
           } else {
             $note = "On-device firewall (Windows MSI): not included (no Windows firewall release was published when this release was built). MSI hosts set to run the firewall report on_device_firewall_bundle_missing until a release carries it."
           }
           $body = gh release view $tag --json body --jq .body
+          if ($LASTEXITCODE -ne 0) { Write-Error "reading the release notes failed (gh exit $LASTEXITCODE)"; exit 1 }
           Set-Content -Path release-notes.md -Value ($body + "`n`n" + $note) -Encoding utf8
           gh release edit $tag --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { Write-Error "updating the release notes failed (gh exit $LASTEXITCODE)"; exit 1 }
 
       - name: Attest MSI build provenance
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
