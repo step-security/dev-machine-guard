@@ -1068,7 +1068,7 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 // releases carry the firewall the previous one did.
 func (t *tick) stageFirewall(ctx context.Context, v updatestate.Version, a Asset, staging string, files map[string]string) error {
 	dst := filepath.Join(staging, updatestate.FirewallZipFile)
-	cur := filepath.Join(filepath.Dir(t.d.SelfExe), updatestate.FirewallZipFile)
+	cur := filepath.Join(t.confirmedDir(), updatestate.FirewallZipFile)
 	if sum, err := updatestate.FileSHA256(cur); err == nil && sum == a.Checksum {
 		if err := copyStagedFile(cur, dst); err != nil {
 			return err
@@ -1076,7 +1076,7 @@ func (t *tick) stageFirewall(ctx context.Context, v updatestate.Version, a Asset
 		if got, err := updatestate.FileSHA256(dst); err != nil || got != a.Checksum {
 			return fmt.Errorf("%w: copy of %s does not match its checksum", ErrVerify, cur)
 		}
-		t.d.Logf("self-update: on-device firewall zip of %s unchanged; copied from the running version", v)
+		t.d.Logf("self-update: on-device firewall zip of %s unchanged; copied from the confirmed version", v)
 	} else if err := t.d.Client.Download(ctx, v, a, staging); err != nil {
 		return err
 	}
@@ -1098,13 +1098,29 @@ func (t *tick) stageFirewall(ctx context.Context, v updatestate.Version, a Asset
 	return checkpoint("S4.downloaded:" + a.File)
 }
 
-// carryFirewall copies the running version's firewall files into staging
+// confirmedDir is versions\<confirmed version> of the loaded state (current,
+// or previous while current is on probation; updatestate.ConfirmedVersion),
+// "" when there is none. The firewall files are carried from there, never
+// from the running updater's own dir: the bootstrap runs the seed's updater
+// after repeated failures, and the seed has no manifest to carry from.
+func (t *tick) confirmedDir() string {
+	v, err := updatestate.ParseVersion(t.st.ConfirmedVersion())
+	if err != nil {
+		return ""
+	}
+	return t.L.VersionDir(v)
+}
+
+// carryFirewall copies the confirmed version's firewall files into staging
 // when the target release carries none (a release built while no firewall
 // release was published), so the firewall step does not fall back to the
-// seed's older zip and downgrade the firewall. Only files the running
+// seed's older zip and downgrade the firewall. Only files the confirmed
 // version's manifest lists, and that still match it, are carried.
 func (t *tick) carryFirewall(staging string, files map[string]string) error {
-	cur := filepath.Dir(t.d.SelfExe)
+	cur := t.confirmedDir()
+	if cur == "" {
+		return nil
+	}
 	cm, err := updatestate.ReadManifest(cur)
 	if err != nil || cm.Files[updatestate.FirewallZipFile] == "" {
 		return nil
@@ -1124,12 +1140,12 @@ func (t *tick) carryFirewall(staging string, files map[string]string) error {
 				_ = os.Remove(filepath.Join(staging, n))
 				delete(files, n)
 			}
-			t.d.Logf("self-update: the running version's %s does not match its manifest; not carrying the firewall forward", name)
+			t.d.Logf("self-update: the confirmed version's %s does not match its manifest; not carrying the firewall forward", name)
 			return nil
 		}
 		files[name] = want
 	}
-	t.d.Logf("self-update: the target release carries no on-device firewall; carried the running version's forward")
+	t.d.Logf("self-update: the target release carries no on-device firewall; carried the confirmed version's forward")
 	return nil
 }
 

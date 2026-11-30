@@ -74,7 +74,7 @@ func newFirewallManager(layout updatestate.Layout, selfExe string, hc *http.Clie
 		WantInstall: config.InstallOnDeviceFirewall != nil && *config.InstallOnDeviceFirewall,
 		ConfigPath:  filepath.Join(layout.DataRoot, "config.json"),
 		StateDir:    layout.StateDir(),
-		BundleDirs:  bundleDirs(layout, selfExe),
+		BundleDirs:  bundleDirs(layout),
 		SelfExe:     selfExe,
 		Sys:         firewall.NewSystem(executor.NewReal()),
 		Report: func(ctx context.Context, msg string) error {
@@ -109,14 +109,20 @@ func startFirewallSoon(exec executor.Executor, log *progress.Logger) {
 }
 
 // bundleDirs are where the firewall step looks for the bundled firewall zip:
-// the running version's dir (self-update puts each release's zip there),
-// then the MSI's seed (the zip the MSI carried).
-func bundleDirs(layout updatestate.Layout, selfExe string) []string {
-	dirs := []string{filepath.Dir(selfExe)}
+// the confirmed version's dir (current, or previous while current is on
+// probation: updatestate.ConfirmedVersion, the bootstrap's own pick rule),
+// then the MSI's seed as a last resort. Never the running updater's own dir:
+// the bootstrap runs the previous or the seed's updater during probation or
+// after repeated updater failures, and installing from that dir would
+// downgrade the firewall. A confirmed dir that is otherwise damaged keeps
+// serving its zip: the zip is verified on its own (signature, sha256).
+func bundleDirs(layout updatestate.Layout) []string {
+	var dirs []string
+	if d := layout.ConfirmedVersionDir(); d != "" {
+		dirs = append(dirs, d)
+	}
 	if v, ok := layout.FindSeed(); ok {
-		if d := layout.SeedDir(v); !strings.EqualFold(filepath.Clean(d), filepath.Clean(dirs[0])) {
-			dirs = append(dirs, d)
-		}
+		dirs = append(dirs, layout.SeedDir(v))
 	}
 	return dirs
 }

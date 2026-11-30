@@ -153,3 +153,22 @@ func TestLoadPointers_FrozenContractIgnoresOtherFields(t *testing.T) {
 		}
 	}
 }
+
+// ConfirmedVersion is the bootstrap's updater pick: current, or previous
+// while current is on probation.
+func TestConfirmedVersion(t *testing.T) {
+	for _, tc := range []struct{ cur, prev, probation, want string }{
+		{"1.22.0", "1.21.0", "", "1.22.0"},
+		{"1.22.0", "1.21.0", "1.22.0", "1.21.0"},
+		{"1.22.0", "1.21.0", "1.21.0", "1.22.0"}, // a stale probation entry for another version
+		{"1.22.0", "", "1.22.0", ""},
+	} {
+		if got := ConfirmedVersion(tc.cur, tc.prev, tc.probation); got != tc.want {
+			t.Errorf("ConfirmedVersion(%q, %q, %q) = %q, want %q", tc.cur, tc.prev, tc.probation, got, tc.want)
+		}
+	}
+	st := &State{Current: "1.22.0", Previous: "1.21.0", Probation: &Probation{Version: "1.22.0"}}
+	if got := st.ConfirmedVersion(); got != "1.21.0" {
+		t.Errorf("State.ConfirmedVersion = %q", got)
+	}
+}

@@ -159,3 +159,36 @@ func TestStageFirewallCarriedForward(t *testing.T) {
 		t.Error("carried the firewall on a host that does not run it")
 	}
 }
+
+// When the bootstrap runs the seed's updater (after repeated failures of
+// current's), a release without a firewall zip still carries the confirmed
+// version's zip forward: the seed has no manifest to carry from, and its zip
+// is older.
+func TestStageFirewallCarriedFromConfirmedNotUpdater(t *testing.T) {
+	e := newEnv(t)
+	e.installVersion("1.19.0")
+	cur := e.L.VersionDir(mustV("1.19.0"))
+	m, err := updatestate.ReadManifest(cur)
+	must(t, err)
+	for name, body := range map[string]string{
+		updatestate.FirewallZipFile: "confirmed zip", updatestate.FirewallSumFile: "sum", updatestate.FirewallSigFile: "sig",
+	} {
+		must(t, os.WriteFile(filepath.Join(cur, name), []byte(body), 0o644))
+		m.Files[name] = sum([]byte(body))
+	}
+	must(t, updatestate.WriteManifest(cur, *m))
+	// The seed (the running updater) carries an older zip and no manifest.
+	seed := e.L.SeedDir(mustV("1.19.0"))
+	must(t, os.WriteFile(filepath.Join(seed, updatestate.FirewallZipFile), []byte("older seed zip"), 0o644))
+	e.writeState(baseState("1.19.0", ""))
+	d := e.deps()
+	d.SelfExe = filepath.Join(seed, updatestate.AgentFile)
+	d.Client.Firewall = true
+	if code := Run(t.Context(), d); code != ExitOK {
+		t.Fatalf("tick = %d", code)
+	}
+	got, err := os.ReadFile(filepath.Join(e.L.VersionDir(mustV("1.20.0")), updatestate.FirewallZipFile))
+	if err != nil || string(got) != "confirmed zip" {
+		t.Fatalf("zip %q %v, want the confirmed version's", got, err)
+	}
+}

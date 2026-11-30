@@ -427,10 +427,7 @@ func (b *Bootstrap) Update() int {
 	var primary *updatestate.RunChoice
 	reason := updatestate.LoadReason(p != nil, corrupt, err)
 	if p != nil {
-		pick := p.Current
-		if p.Probation != "" && p.Probation == p.Current {
-			pick = p.Previous
-		}
+		pick := p.ConfirmedVersion()
 		if pick == "" {
 			reason = ReasonNoUpdater
 		} else if v, why := b.Layout.CheckVersionDir(pick); why != "" {

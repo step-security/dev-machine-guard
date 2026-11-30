@@ -180,26 +180,104 @@ func TestFirewallStepAllowed(t *testing.T) {
 	}
 }
 
-// The firewall zip is looked up in the running version's dir, then the
-// MSI's seed; a seed run looks only in the seed.
+// The firewall zip is looked up in the confirmed version's dir (current, or
+// previous while current is on probation), then the seed, whatever updater
+// the bootstrap happens to run: during probation it runs previous, after
+// three updater failures the seed, and a damaged current dir still serves
+// its (separately verified) zip.
 func TestFirewallBundleDirs(t *testing.T) {
-	root := t.TempDir()
-	l := updatestate.Layout{InstallRoot: root, DataRoot: t.TempDir()}
+	newLayout := func(t *testing.T, st *updatestate.State) updatestate.Layout {
+		t.Helper()
+		l := updatestate.Layout{InstallRoot: t.TempDir(), DataRoot: t.TempDir()}
+		seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+		if err := os.MkdirAll(seed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
+			if err := os.WriteFile(filepath.Join(seed, f), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st != nil {
+			if err := os.MkdirAll(l.StateDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := updatestate.Save(l.StateFile(), st); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return l
+	}
+	state := func(cur, prev, probation string, failures int) *updatestate.State {
+		st := &updatestate.State{Schema: updatestate.SchemaVersion, Current: cur, Previous: prev}
+		if probation != "" {
+			st.Probation = &updatestate.Probation{Version: probation}
+		}
+		if failures > 0 {
+			st.Updater = updatestate.Updater{Version: cur, ConsecutiveFailures: failures}
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name    string
+		st      *updatestate.State
+		updater string // the version whose updater the bootstrap runs, or "seed"
+		want    string // the first dir: a version, or "seed"
+	}{
+		{"confirmed current", state("1.22.0", "1.21.0", "", 0), "1.22.0", "1.22.0"},
+		{"current on probation: previous", state("1.22.0", "1.21.0", "1.22.0", 0), "1.21.0", "1.21.0"},
+		{"seed updater after three failures: still the confirmed current", state("1.22.0", "1.21.0", "", 3), "seed", "1.22.0"},
+		{"no state: the seed only", nil, "seed", "seed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLayout(t, tc.st)
+			selfExe := filepath.Join(l.SeedDir(mustParseVersion(t, "1.20.0")), updatestate.AgentFile)
+			if tc.updater != "seed" {
+				selfExe = filepath.Join(l.VersionDir(mustParseVersion(t, tc.updater)), updatestate.AgentFile)
+			}
+			got := newFirewallManager(l, selfExe, nil, func() string { return "" }, func(string, ...any) {}).BundleDirs
+			seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+			want := []string{seed}
+			if tc.want != "seed" {
+				want = []string{l.VersionDir(mustParseVersion(t, tc.want)), seed}
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Errorf("bundleDirs = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// End to end through the firewall step's lookup: a damaged confirmed dir
+// (its agent deleted, so the bootstrap runs the seed's updater) still serves
+// its newer zip; nothing falls back to the seed's older one.
+func TestFirewallBundleDirsDamagedCurrent(t *testing.T) {
+	l := updatestate.Layout{InstallRoot: t.TempDir(), DataRoot: t.TempDir()}
 	seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
-	if err := os.MkdirAll(seed, 0o755); err != nil {
-		t.Fatal(err)
+	cur := l.VersionDir(mustParseVersion(t, "1.22.0"))
+	for _, d := range []string{seed, cur} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, updatestate.FirewallZipFile), []byte(d), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
 		if err := os.WriteFile(filepath.Join(seed, f), []byte("x"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	running := filepath.Join(l.VersionDir(mustParseVersion(t, "1.21.0")), updatestate.AgentFile)
-	if got := bundleDirs(l, running); len(got) != 2 || got[0] != filepath.Dir(running) || got[1] != seed {
-		t.Errorf("versions run: %v", got)
+	// versions\1.22.0 has no agent (damaged); the seed's updater runs.
+	if err := os.MkdirAll(l.StateDir(), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got := bundleDirs(l, filepath.Join(seed, updatestate.AgentFile)); len(got) != 1 || got[0] != seed {
-		t.Errorf("seed run: %v", got)
+	if err := updatestate.Save(l.StateFile(), &updatestate.State{Schema: updatestate.SchemaVersion, Current: "1.22.0", Previous: "1.21.0"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newFirewallManager(l, filepath.Join(seed, updatestate.AgentFile), nil, func() string { return "" }, func(string, ...any) {})
+	if len(m.BundleDirs) == 0 || m.BundleDirs[0] != cur {
+		t.Fatalf("BundleDirs = %v, want %s first", m.BundleDirs, cur)
 	}
 }
 
