@@ -288,3 +288,52 @@ func TestUninstall_LeftoverDirs(t *testing.T) {
 		}
 	}
 }
+
+// The service is current only when its command line runs exactly the
+// installed exe with `run` and exactly ConfigPath as --config: a neighbour
+// such as .exe.old or config.json.backup is not a match.
+func TestServiceCurrent_ExactCommandLine(t *testing.T) {
+	h := newHarness(t, testEndpoint)
+	exe, cfg := h.m.exe(), h.m.ConfigPath
+	for _, tc := range []struct {
+		name, cmd string
+		want      bool
+	}{
+		{"exact", `"` + exe + `" run --config "` + cfg + `"`, true},
+		{"equals form", `"` + exe + `" run --config="` + cfg + `"`, true},
+		{"extra run flag", `"` + exe + `" run --policy-interval 300 --config "` + cfg + `"`, true},
+		{"case differs", `"` + strings.ToUpper(exe) + `" run --config "` + strings.ToUpper(cfg) + `"`, true},
+		{"other exe", `"` + exe + `.old" run --config "` + cfg + `"`, false},
+		{"other config", `"` + exe + `" run --config "` + cfg + `.backup"`, false},
+		{"config in another flag", `"` + exe + `" run --log "` + cfg + `" --config "` + cfg + `x"`, false},
+		{"no config", `"` + exe + `" run`, false},
+		{"not run", `"` + exe + `" status --config "` + cfg + `"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.svc.exists, h.svc.running, h.svc.binPath = true, true, tc.cmd
+			if got := h.m.serviceCurrent(); got != tc.want {
+				t.Errorf("serviceCurrent(%s) = %v, want %v", tc.cmd, got, tc.want)
+			}
+		})
+	}
+}
+
+// splitCommandLine follows the Windows rules syscall.EscapeArg writes for.
+func TestSplitCommandLine(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{`"C:\Program Files\a.exe" run --config "C:\Program Data\c.json"`, []string{`C:\Program Files\a.exe`, "run", "--config", `C:\Program Data\c.json`}},
+		{`C:\a.exe run`, []string{`C:\a.exe`, "run"}},
+		{`"C:\a.exe" "C:\dir\\" x`, []string{`C:\a.exe`, `C:\dir\`, "x"}},
+		{`"C:\a.exe" a\"b "c\\\"d"`, []string{`C:\a.exe`, `a"b`, `c\"d`}},
+		{`"C:\a.exe"   a\\b  `, []string{`C:\a.exe`, `a\\b`}},
+		{``, nil},
+	} {
+		got := splitCommandLine(tc.in)
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") || len(got) != len(tc.want) {
+			t.Errorf("splitCommandLine(%s) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

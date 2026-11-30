@@ -201,17 +201,35 @@ func (m *Manager) runExe(ctx context.Context, exe string, args ...string) (out s
 	return out, code, err
 }
 
-// serviceCurrent reports the service running the installed exe with
-// --config ConfigPath. A config path that moved needs `install` again.
+// serviceCurrent reports the service running exactly the installed exe as
+// `<exe> run ... --config <ConfigPath>`, comparing the parsed program and
+// --config value, not substrings (an .exe.old or a config.json.backup is not
+// a match). A config path that moved needs `install` again.
 func (m *Manager) serviceCurrent() bool {
 	st, err := m.Sys.Service.Status()
 	if err != nil || !st.Exists || !st.Running {
 		return false
 	}
-	cmd := strings.ToLower(st.BinaryPath)
-	return strings.Contains(cmd, strings.ToLower(m.exe())) &&
-		strings.Contains(cmd, "--config") &&
-		strings.Contains(cmd, strings.ToLower(m.ConfigPath))
+	args := splitCommandLine(st.BinaryPath)
+	if len(args) < 2 || !samePath(args[0], m.exe()) || args[1] != "run" {
+		return false
+	}
+	config := ""
+	for i := 2; i < len(args); i++ {
+		switch {
+		case args[i] == "--config" && i+1 < len(args):
+			config = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--config="):
+			config = strings.TrimPrefix(args[i], "--config=")
+		}
+	}
+	return config != "" && samePath(config, m.ConfigPath)
+}
+
+// samePath compares two Windows paths, case-insensitively, after cleaning.
+func samePath(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 // stopAndWait stops the service and waits until it has stopped and no
