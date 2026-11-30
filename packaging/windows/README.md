@@ -175,6 +175,15 @@ removal go through the console.
   your `update_mirror_url`) and verified the same way; the next update tick
   upgrades the firewall from it. Hosts without the firewall never download
   it. With `AUTOUPDATE=0`, the firewall changes only with a new MSI.
+- **Turning it on for a host that has already self-updated.** A DMG version
+  that self-update staged while the firewall was off carries no firewall
+  zip, and is not given one later. Until the next DMG release is staged
+  (with the zip), such a host installs the firewall the MSI carries, from
+  `seed\<MSI version>\`. That is the firewall baked into the MSI you
+  deployed, possibly older than the one in the DMG version the host runs.
+  To start with the newest firewall, turn it on by deploying the **current**
+  MSI with `INSTALLONDEVICEFIREWALL=1` (an upgrade, or a repair of the
+  current MSI), not an older MSI.
 - **The API.** The agent still asks the API (`latest-firewall`) on each
   update tick, for a removal requested in the console; that call downloads
   nothing.

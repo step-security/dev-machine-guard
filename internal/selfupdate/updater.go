@@ -809,6 +809,8 @@ func (t *tick) update(ctx context.Context, probationClosed bool) int {
 		t.d.Logf("self-update: target %s is quarantined (%s)", target, t.st.Quarantine[target].Reason)
 		return t.finish(ctx, ExitOK)
 	case target == st.Current && currentValid:
+		// A current version without the firewall zip (staged while the
+		// firewall was off) is not given one here; see stage().
 		return t.finish(ctx, ExitOK)
 	}
 
@@ -970,6 +972,13 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 	dir := t.L.VersionDir(v)
 	if _, err := os.Lstat(dir); err == nil {
 		if updatestate.VerifyVersionDir(dir, v) == nil {
+			// Reused as staged, even when it was staged while the firewall
+			// was off and so has no firewall zip that Client.Firewall now
+			// asks for: the firewall step then installs the seed's zip
+			// until a later release is staged with one (documented in
+			// packaging/windows/README.md). Follow-up: fetch just the
+			// missing zip into the existing version (verified against the
+			// release's signed checksum, manifest rewritten atomically).
 			t.d.Logf("self-update: reusing staged %s", v)
 			return "", nil
 		}
