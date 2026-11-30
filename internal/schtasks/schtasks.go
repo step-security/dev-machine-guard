@@ -175,9 +175,11 @@ func RunNow(exec executor.Executor, log *progress.Logger) error {
 // MSI's install action uses it on a host installed with
 // INSTALLONDEVICEFIREWALL=1, so the firewall starts within minutes rather
 // than at the next hourly tick. Like RunNow it returns once the scheduler
-// accepted the request.
+// accepted the request. It is bounded (runUpdateNowTimeout): it runs from
+// the MSI's deferred install action, which an unresponsive Task Scheduler
+// must not hold up; the hourly tick installs the firewall then.
 func RunUpdateNow(exec executor.Executor, log *progress.Logger) error {
-	_, stderr, exitCode, err := exec.Run(context.Background(), "schtasks", "/run", "/tn", updateTaskName)
+	_, stderr, exitCode, err := exec.RunWithTimeout(context.Background(), runUpdateNowTimeout, "schtasks", "/run", "/tn", updateTaskName)
 	log.Debug("schtasks /run %q: exit_code=%d err=%v", updateTaskName, exitCode, err)
 	if err != nil {
 		return fmt.Errorf("failed to trigger the update task: %w", err)
@@ -187,6 +189,9 @@ func RunUpdateNow(exec executor.Executor, log *progress.Logger) error {
 	}
 	return nil
 }
+
+// runUpdateNowTimeout bounds RunUpdateNow's schtasks call.
+const runUpdateNowTimeout = 30 * time.Second
 
 // ReconcileTaskSettings re-applies the scan tasks' settings to whatever is
 // registered now: power and retry settings, the execution limit and, on a
