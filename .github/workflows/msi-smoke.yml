@@ -767,7 +767,7 @@ jobs:
           $rel = $env:RELEASED_MSI_VERSION
           $next2 = $env:MSI_NEXT2_VERSION
           $sig = Get-AuthenticodeSignature dist\released.msi
-          Check ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'StepSecurity') "released MSI Authenticode: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          Check ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match '^CN="?Step Security, Inc\.') "released MSI Authenticode: $($sig.Status) $($sig.SignerCertificate.Subject)"
           Remove-Item "$data\config.json" -Force -ErrorAction SilentlyContinue
           $code = Msi @("/i", "dist\released.msi", "/qn", "CUSTOMERID=ci-smoke", "APIENDPOINT=https://api.invalid.example", "APIKEY=ci-test-fake-api-key", "AUTOUPDATE=0") "dist\dmg-released.log"
           Check ($code -eq 0) "released $rel install exit 0 ($code)"
