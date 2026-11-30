@@ -1064,9 +1064,7 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 		return EventStageFailed, err
 	}
 	if t.d.Client.Firewall && m.Files[updatestate.FirewallZipFile] == "" {
-		if err := t.carryFirewall(staging, m.Files); err != nil {
-			return EventStageFailed, err
-		}
+		t.carryFirewall(staging, m.Files)
 	}
 	for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
 		if err := t.d.VerifyPublisher(filepath.Join(staging, f)); err != nil {
@@ -1154,18 +1152,20 @@ func (t *tick) confirmedDir() string {
 }
 
 // carryFirewall copies the confirmed version's firewall files into staging
-// when the target release carries none (a release built while no firewall
-// release was published), so the firewall step does not fall back to the
-// seed's older zip and downgrade the firewall. Only files the confirmed
-// version's manifest lists, and that still match it, are carried.
-func (t *tick) carryFirewall(staging string, files map[string]string) error {
+// when the target's own zip is not staged (a release built while no firewall
+// release was published, or one whose zip failed to stage), so the firewall
+// step does not fall back to the seed's older zip and downgrade the
+// firewall. Only files the confirmed version's manifest lists, and that are
+// still there and match it, are carried; otherwise nothing is, and the
+// firewall step falls back to the seed. It never fails the stage.
+func (t *tick) carryFirewall(staging string, files map[string]string) {
 	cur := t.confirmedDir()
 	if cur == "" {
-		return nil
+		return
 	}
 	cm, err := updatestate.ReadManifest(cur)
 	if err != nil || cm.Files[updatestate.FirewallZipFile] == "" {
-		return nil
+		return
 	}
 	for _, name := range updatestate.OptionalVersionFiles {
 		want := cm.Files[name]
@@ -1173,22 +1173,24 @@ func (t *tick) carryFirewall(staging string, files map[string]string) error {
 			continue
 		}
 		dst := filepath.Join(staging, name)
-		if err := copyStagedFile(filepath.Join(cur, name), dst); err != nil {
-			return err
+		err := copyStagedFile(filepath.Join(cur, name), dst)
+		if err == nil {
+			var got string
+			if got, err = updatestate.FileSHA256(dst); err == nil && got != want {
+				err = errors.New("does not match its manifest")
+			}
 		}
-		if got, err := updatestate.FileSHA256(dst); err != nil || got != want {
-			_ = os.Remove(dst)
+		if err != nil {
 			for _, n := range updatestate.OptionalVersionFiles {
 				_ = os.Remove(filepath.Join(staging, n))
 				delete(files, n)
 			}
-			t.d.Logf("self-update: the confirmed version's %s does not match its manifest; not carrying the firewall forward", name)
-			return nil
+			t.d.Logf("self-update: not carrying the confirmed version's on-device firewall forward: %s: %v", name, err)
+			return
 		}
 		files[name] = want
 	}
-	t.d.Logf("self-update: the target release carries no on-device firewall; carried the confirmed version's forward")
-	return nil
+	t.d.Logf("self-update: the target's on-device firewall zip is not staged; carried the confirmed version's forward")
 }
 
 // copyStagedFile copies src to a new file dst.

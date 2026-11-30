@@ -288,3 +288,51 @@ func TestFirewallZipLossKeepsAgentVersionValid(t *testing.T) {
 		}
 	})
 }
+
+// A confirmed version whose manifest lists firewall files that are gone (an
+// AV quarantine, INSTALLONDEVICEFIREWALL=0 on a seed-staged version) has
+// nothing to carry: the agent stages and updates without any firewall
+// files, and the firewall step falls back to the seed.
+func TestStageFirewallCarryMissingFile(t *testing.T) {
+	for _, gone := range updatestate.OptionalVersionFiles {
+		t.Run(gone, func(t *testing.T) {
+			e := newEnv(t)
+			e.installVersion("1.19.0")
+			cur := e.L.VersionDir(mustV("1.19.0"))
+			m, err := updatestate.ReadManifest(cur)
+			must(t, err)
+			for _, name := range updatestate.OptionalVersionFiles {
+				body := []byte("confirmed " + name)
+				m.Files[name] = sum(body)
+				if name != gone {
+					must(t, os.WriteFile(filepath.Join(cur, name), body, 0o644))
+				}
+			}
+			must(t, updatestate.WriteManifest(cur, *m))
+			e.writeState(baseState("1.19.0", ""))
+			d := e.deps()
+			d.Client.Firewall = true
+			for i := 0; i < 3; i++ {
+				if code := Run(t.Context(), d); code != ExitOK {
+					t.Fatalf("tick %d = %d", i, code)
+				}
+			}
+			if st := e.state(); st.Current != "1.20.0" {
+				t.Fatalf("current = %q, want the agent updated to 1.20.0", st.Current)
+			}
+			for _, ev := range e.events() {
+				if ev != EventOK {
+					t.Errorf("event %s", ev)
+				}
+			}
+			dir := e.L.VersionDir(mustV("1.20.0"))
+			nm, err := updatestate.ReadManifest(dir)
+			must(t, err)
+			for _, name := range updatestate.OptionalVersionFiles {
+				if _, err := os.Stat(filepath.Join(dir, name)); err == nil || nm.Files[name] != "" {
+					t.Errorf("%s carried although %s was gone", name, gone)
+				}
+			}
+		})
+	}
+}
