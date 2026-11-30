@@ -440,3 +440,39 @@ func TestUninstall_WaitsForRunningTick(t *testing.T) {
 		t.Error("the lock is not held after Uninstall returned")
 	}
 }
+
+// The confirmed version's zip gone (B1: it no longer invalidates the agent
+// version): the seed's is used. The confirmed version's zip damaged: the
+// failure is reported and nothing is installed from it or from the seed
+// (an older seed zip would downgrade the firewall); the step returns, it
+// never fails the tick.
+func TestReconcile_ConfirmedZipMissingOrDamaged(t *testing.T) {
+	t.Run("missing: the seed's", func(t *testing.T) {
+		h := newHarness(t, testEndpoint)
+		h.m.WantInstall = true
+		h.bundle(1, "0.1.0", "41", false)
+		must(t, os.MkdirAll(h.bundleDirs[0], 0o755)) // the confirmed dir, without its zip
+		if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+			t.Fatalf("Reconcile = %s, reports %q", got, h.reports)
+		}
+		if v := h.installedVersion(); v != "0.1.0 (41)" {
+			t.Errorf("installed %q", v)
+		}
+	})
+	t.Run("damaged: reported, nothing installed", func(t *testing.T) {
+		h := newHarness(t, testEndpoint)
+		h.m.WantInstall = true
+		h.installed("0.2.0", "42")
+		h.bundle(1, "0.1.0", "41", false)
+		z := makeZip(t, map[string][]byte{fwpath.ExeName: exeContent("0.3.0", "43", false)})
+		h.bundleFiles(0, z, sha(z), testSigned)
+		must(t, os.WriteFile(filepath.Join(h.bundleDirs[0], "stepsecurity-ondevice-firewall.zip"), []byte("damaged"), 0o644))
+		if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
+			t.Fatalf("Reconcile = %s", got)
+		}
+		h.wantReports(CodeChecksumMismatch)
+		if v := h.installedVersion(); v != "0.2.0 (42)" || !h.svc.running {
+			t.Errorf("installed %q, running %v: the firewall was touched", v, h.svc.running)
+		}
+	})
+}

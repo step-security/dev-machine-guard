@@ -59,17 +59,22 @@ func TestCopySeedVersionOptionalFirewallFiles(t *testing.T) {
 		if err := VerifyVersionDir(dir, v); err != nil {
 			t.Fatal(err)
 		}
+		// The firewall files never decide the agent version's validity: a
+		// changed or missing zip (an AV quarantine, INSTALLONDEVICEFIREWALL=0)
+		// leaves the version valid; the firewall step verifies the zip itself.
 		if err := os.WriteFile(filepath.Join(dir, FirewallZipFile), []byte("tampered"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := VerifyVersionDir(dir, v); err == nil {
-			t.Error("a changed firewall zip verified")
+		if err := VerifyVersionDir(dir, v); err != nil {
+			t.Errorf("a changed firewall zip made the version invalid: %v", err)
 		}
-		if err := os.Remove(filepath.Join(dir, FirewallZipFile)); err != nil {
-			t.Fatal(err)
+		for _, f := range OptionalVersionFiles {
+			if err := os.Remove(filepath.Join(dir, f)); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := VerifyVersionDir(dir, v); err == nil {
-			t.Error("a listed firewall zip that is missing verified")
+		if err := VerifyVersionDir(dir, v); err != nil {
+			t.Errorf("missing firewall files made the version invalid: %v", err)
 		}
 		// The required files alone still make the dir complete.
 		if err := VersionDirComplete(dir); err != nil {

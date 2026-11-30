@@ -37,8 +37,8 @@ const (
 )
 
 // OptionalVersionFiles may be in a version directory. When present they are
-// in its manifest and verified like VersionFiles; their absence never makes
-// a version incomplete.
+// listed in its manifest, but they never decide whether the version is
+// valid (VerifyVersionDir ignores them); their readers verify them.
 var OptionalVersionFiles = []string{FirewallZipFile, FirewallSumFile, FirewallSigFile}
 
 // maxManifestSize bounds what ReadManifest reads.
@@ -121,20 +121,13 @@ func VerifyVersionDir(dir string, v Version) error {
 			return fmt.Errorf("updatestate: %s in %s does not match its manifest hash", name, dir)
 		}
 	}
-	// An optional file the manifest lists must be there and match.
-	for _, name := range OptionalVersionFiles {
-		want := m.Files[name]
-		if want == "" {
-			continue
-		}
-		got, err := FileSHA256(filepath.Join(dir, name))
-		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrIncomplete, name, err)
-		}
-		if got != want {
-			return fmt.Errorf("updatestate: %s in %s does not match its manifest hash", name, dir)
-		}
-	}
+	// OptionalVersionFiles (the on-device firewall zip and its sidecars) are
+	// deliberately not checked: a missing or changed firewall file (an AV
+	// quarantining the zip, INSTALLONDEVICEFIREWALL=0 removing the seed's)
+	// must never make the agent version invalid, roll back a version on
+	// probation or send the bootstrap to the seed. Whoever reads them
+	// verifies them: the firewall step (release-key signature, sha256,
+	// Authenticode) and the updater's carry-forward (manifest hash).
 	return nil
 }
 

@@ -192,3 +192,52 @@ func TestStageFirewallCarriedFromConfirmedNotUpdater(t *testing.T) {
 		t.Fatalf("zip %q %v, want the confirmed version's", got, err)
 	}
 }
+
+// A version whose manifest lists the firewall zip stays a valid agent
+// version when the zip is gone (an AV quarantine, INSTALLONDEVICEFIREWALL=0):
+// on probation it is not rolled back, and as current it is not "invalid".
+func TestFirewallZipLossKeepsAgentVersionValid(t *testing.T) {
+	listZip := func(e *env, v string) {
+		dir := e.L.VersionDir(mustV(v))
+		m, err := updatestate.ReadManifest(dir)
+		must(t, err)
+		m.Files[updatestate.FirewallZipFile] = sum([]byte("zip"))
+		must(t, updatestate.WriteManifest(dir, *m)) // listed, but the file is gone
+	}
+
+	t.Run("on probation", func(t *testing.T) {
+		e := newEnv(t)
+		e.installVersion("1.19.0")
+		e.installVersion("1.20.0")
+		listZip(e, "1.20.0")
+		st := baseState("1.20.0", "1.19.0")
+		st.Probation = &updatestate.Probation{Version: "1.20.0", Since: e.now}
+		e.writeState(st)
+		d := e.deps()
+		d.Client.Firewall = true
+		if code := Run(t.Context(), d); code != ExitOK {
+			t.Fatalf("tick = %d", code)
+		}
+		if got := e.state(); got.Current != "1.20.0" || got.Probation == nil {
+			t.Fatalf("a healthy version on probation was rolled back: current %s, quarantine %v", got.Current, got.Quarantine)
+		}
+	})
+
+	t.Run("current", func(t *testing.T) {
+		e := newEnv(t)
+		e.installVersion("1.20.0")
+		listZip(e, "1.20.0")
+		e.writeState(baseState("1.20.0", ""))
+		d := e.deps()
+		d.Client.Firewall = true
+		if code := Run(t.Context(), d); code != ExitOK {
+			t.Fatalf("tick = %d, want ok (no invalid_current)", code)
+		}
+		for _, ev := range e.events() {
+			t.Errorf("event %s: the current version was treated as invalid", ev)
+		}
+		if n := e.api.githubHits["stepsecurity-dev-machine-guard-1.20.0-windows_amd64.exe"]; n != 0 {
+			t.Errorf("the current version was restaged (%d agent downloads)", n)
+		}
+	})
+}
