@@ -50,6 +50,20 @@ var ideDefinitions = []ideSpec{
 		VersionFlag: "--version",
 	},
 	{
+		AppName: "VSCodium", IDEType: "vscodium", Vendor: "VSCodium",
+		AppPath: "/Applications/VSCodium.app", BinaryPath: "Contents/Resources/app/bin/codium",
+		WinPaths: []string{`%PROGRAMFILES%\VSCodium`, `%LOCALAPPDATA%\Programs\VSCodium`}, WinBinary: `bin\codium.cmd`,
+		LinuxPaths: []string{
+			"/usr/share/codium",
+			"/snap/codium/current/usr/share/codium",
+			"/opt/vscodium",
+			"/opt/vscodium-bin",
+			"/var/lib/flatpak/app/com.vscodium.codium/current/active/files/share/codium",
+			"~/.local/share/flatpak/app/com.vscodium.codium/current/active/files/share/codium",
+		}, LinuxBinary: "codium",
+		VersionFlag: "--version",
+	},
+	{
 		AppName: "Cursor", IDEType: "cursor", Vendor: "Cursor",
 		AppPath: "/Applications/Cursor.app", BinaryPath: "Contents/Resources/app/bin/cursor",
 		// Use the .cmd console wrapper, not Cursor.exe (GUI binary that briefly opens a window)
@@ -307,7 +321,7 @@ func (d *IDEDetector) resolveDarwinAppPath(spec ideSpec) (string, bool) {
 // is a last-ditch fallback for bundles missing both package.json and the
 // plist key. Mirrors resolveWindowsVersionFromDir's package.json fast-path.
 func (d *IDEDetector) resolveDarwinVersion(ctx context.Context, spec ideSpec, appPath string) string {
-	// 1. package.json — covers Electron IDEs (VS Code, Cursor, Windsurf, Antigravity, and any future Electron-based IDE).
+	// 1. package.json — covers Electron IDEs (VS Code, VSCodium, Cursor, Windsurf, Antigravity, and any future Electron-based IDE).
 	if v := readJSONVersion(d.exec, filepath.Join(appPath, "Contents", "Resources", "app", "package.json")); v != "unknown" {
 		return v
 	}
@@ -321,7 +335,7 @@ func (d *IDEDetector) resolveDarwinVersion(ctx context.Context, spec ideSpec, ap
 		return v
 	}
 	// 4. Last-resort binary exec. Every IDE's BinaryPath is a CLI shim
-	//    (VS Code/Cursor/Windsurf/Antigravity → Contents/Resources/app/bin/<name>),
+	//    (VS Code/VSCodium/Cursor/Windsurf/Antigravity → Contents/Resources/app/bin/<name>),
 	//    never a Contents/MacOS/<App> GUI binary, so even this fallback can't
 	//    flash a window. In practice it's rarely reached: package.json (Electron
 	//    forks) or Info.plist (everything else) resolves first. Zed reaches here
@@ -512,7 +526,7 @@ func (d *IDEDetector) resolveWindowsVersion(ctx context.Context, spec ideSpec, i
 // resolveWindowsVersionFromDir tries package.json, the binary,
 // product-info.json, and .eclipseproduct in that order. The
 // package.json fast-path covers VS Code-derived Electron IDEs (VS
-// Code, Cursor, Windsurf, Antigravity) so we don't shell out to the
+// Code, VSCodium, Cursor, Windsurf, Antigravity) so we don't shell out to the
 // bin\*.cmd shim — that shim spawns cmd.exe, which flashes a console
 // under Task Scheduler. JetBrains and Zed have no package.json at
 // that path and fall through unchanged. Registry lookup is the

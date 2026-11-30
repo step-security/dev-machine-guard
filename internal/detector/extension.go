@@ -21,6 +21,7 @@ var extensionDirs = []ideExtensionSpec{
 	{"Cursor", "cursor", "~/.cursor/extensions"},
 	{"Windsurf", "windsurf", "~/.windsurf/extensions"},
 	{"Antigravity", "antigravity", "~/.antigravity/extensions"},
+	{"VSCodium", "vscodium", "~/.vscode-oss/extensions"},
 }
 
 // ExtensionDetector collects IDE extensions.
