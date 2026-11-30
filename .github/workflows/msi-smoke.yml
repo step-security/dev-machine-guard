@@ -564,6 +564,16 @@ jobs:
           Check ((Test-Path "$(SeedZip $ver).sha256") -and (Test-Path "$(SeedZip $ver).sha256.sig")) "its .sha256 and .sha256.sig are beside it"
           Check ((Remembered) -eq '1') "the choice is remembered (got '$(Remembered)')"
 
+          # A value configure rejects changes nothing: the config stays on, and
+          # the zip and the remembered choice stay too.
+          $code = Msi @("/i", $env:INSTALLED_MSI, "/qn", "REINSTALL=ALL", "REINSTALLMODE=omus", "INSTALLONDEVICEFIREWALL=maybe") "dist\dmg-fw-maybe.log"
+          Check ($code -eq 0) "reinstall with INSTALLONDEVICEFIREWALL=maybe exit 0 ($code)"
+          Check ((FirewallSetting) -eq $true) "INSTALLONDEVICEFIREWALL=maybe left install_on_device_firewall true (got $(FirewallSetting))"
+          Check (Test-Path (SeedZip $ver)) "INSTALLONDEVICEFIREWALL=maybe kept the firewall zip"
+          Check ((Remembered) -eq '1') "INSTALLONDEVICEFIREWALL=maybe kept the remembered choice"
+          $warned = Select-String -Path "dist\dmg-fw-maybe.log" -Pattern 'install-on-device-firewall must be true or false' -SimpleMatch -Quiet
+          Check $warned "INSTALLONDEVICEFIREWALL=maybe: configure's rejection is in the MSI log"
+
           # A repair without the property (SCCM's /fa) keeps it.
           $code = Msi @("/fa", $env:INSTALLED_MSI, "/qn") "dist\dmg-fw-repair.log"
           Check ($code -eq 0) "msiexec /fa exit 0 ($code)"
