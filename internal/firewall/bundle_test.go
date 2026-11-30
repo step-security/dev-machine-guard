@@ -239,12 +239,12 @@ func TestReconcile_RemovalResidueRetried(t *testing.T) {
 	h := newHarness(t, testEndpoint)
 	h.installed("0.1.0", "41")
 	h.api.latest = func() (int, any) { return 200, map[string]any{"action": "uninstall"} }
-	// A file the removal cannot delete: the data dir's parent is read-only.
+	// A file the removal cannot delete (see blockRemoval per OS).
 	stuck := filepath.Join(h.m.DataDir, "logs")
 	must(t, os.MkdirAll(stuck, 0o755))
-	must(t, os.WriteFile(filepath.Join(stuck, "fw.log"), []byte("x"), 0o644))
-	must(t, os.Chmod(h.m.DataDir, 0o555))
-	t.Cleanup(func() { _ = os.Chmod(h.m.DataDir, 0o755) })
+	logFile := filepath.Join(stuck, "fw.log")
+	must(t, os.WriteFile(logFile, []byte("x"), 0o644))
+	release := blockRemoval(t, logFile, h.m.DataDir)
 
 	if got := h.m.Reconcile(context.Background()); got != OutcomeFailed {
 		t.Fatalf("first removal = %s", got)
@@ -265,7 +265,7 @@ func TestReconcile_RemovalResidueRetried(t *testing.T) {
 		}
 	}
 	// Once the leftover can go, the removal completes.
-	must(t, os.Chmod(h.m.DataDir, 0o755))
+	release()
 	if got := h.m.Reconcile(context.Background()); got != OutcomeRemoved {
 		t.Fatalf("third tick = %s", got)
 	}
