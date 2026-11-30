@@ -39,8 +39,12 @@ func (windowsOwnerReader) ownerUIDGID(*os.File) (uint32, uint32, bool, error) {
 	return 0, 0, false, nil
 }
 
+// applySecureMetadata sets the owner-only DACL and makes the target user the
+// owner. It asks for WRITE_OWNER only when the owner differs: an object the
+// target's own token creates is already theirs, and a parent that grants the
+// user only Modify gives new children no WRITE_OWNER.
 func applySecureMetadata(h *Home, f *os.File, _ os.FileMode, directory bool) error {
-	return setSecureDACL(h, f, directory, true)
+	return setSecureDACL(h, f, directory, checkSecurePlatformOwner(h, f) != nil)
 }
 
 // repairSecureMetadata rewrites only the DACL of an object whose owner is

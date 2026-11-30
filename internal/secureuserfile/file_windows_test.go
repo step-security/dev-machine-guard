@@ -326,7 +326,7 @@ func requireOwnerAssignmentDenied(t *testing.T, h *Home, path string, directory 
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := applySecureMetadata(h, f, FileMode, directory); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+	if err := setSecureDACL(h, f, directory, true); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("owner-assigning metadata on Modify-only %q = %v, want access denied", path, err)
 	}
 }
@@ -354,7 +354,7 @@ func TestSecureUserFile_RepairWithoutOwnershipRights(t *testing.T) {
 	if f, err := os.Open(probe); err != nil {
 		t.Fatal(err)
 	} else {
-		err = applySecureMetadata(h, f, FileMode, false)
+		err = setSecureDACL(h, f, false, true)
 		_ = f.Close()
 		if err == nil {
 			t.Skip("this token can assign ownership without WRITE_OWNER; run as a standard user")
@@ -424,6 +424,35 @@ func TestSecureUserFile_RepairWithoutOwnershipRights(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "absent.json")); !os.IsNotExist(err) {
 		t.Fatalf("absent file created: %v", err)
+	}
+
+	// A kept shared parent can grant the user only Modify too. Files created
+	// under it are already the user's, so creating them needs no ownership rights.
+	m2 := filepath.Join(home, ".m2")
+	if err := os.Mkdir(m2, ParentMode); err != nil {
+		t.Fatal(err)
+	}
+	setModifyOnlyACL(t, h, m2, true)
+	parentBefore := windowsSecurityDescriptor(t, m2)
+	sharedLock := openSecureTestFile(t, h, filepath.Join(".m2", ".stepsecurity-java-maven.lock"))
+	sharedLock.SharedWithOtherWriters()
+	if lock, err := sharedLock.OpenLock(); err != nil {
+		t.Fatalf("OpenLock under Modify-only shared parent: %v", err)
+	} else {
+		_ = lock.Close()
+	}
+	settings := openSecureTestFile(t, h, filepath.Join(".m2", "settings.xml"))
+	settings.SharedWithOtherWriters()
+	if err := settings.Commit([]byte("<settings/>\n"), FileMode); err != nil {
+		t.Fatalf("Commit under Modify-only shared parent: %v", err)
+	}
+	for _, name := range []string{".stepsecurity-java-maven.lock", "settings.xml"} {
+		path := filepath.Join(m2, name)
+		requireSecurePath(t, h, path, FileMode)
+		assertWindowsOwner(t, path, targetSID)
+	}
+	if after := windowsSecurityDescriptor(t, m2); after != parentBefore {
+		t.Fatalf("shared parent descriptor changed: %s -> %s", parentBefore, after)
 	}
 }
 
