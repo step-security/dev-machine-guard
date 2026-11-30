@@ -125,7 +125,7 @@ func (m *Manager) stageBundle(ctx context.Context, zip, key string) (exe, dir st
 		m.fail(ctx, CodeMktempFailed, key, msg)
 		return "", dir, false
 	}
-	sum, err := fileSHA256(staged)
+	sum, err := updatestate.FileSHA256(staged)
 	if err != nil || sum != key {
 		msg := fmt.Sprintf("%s changed while it was staged", zip)
 		m.Logf("firewall: %s", msg)
@@ -224,7 +224,7 @@ func (m *Manager) stage(ctx context.Context, rel release) (exe, dir string, ok b
 		m.fail(ctx, CodeDownloadFailed, rel.key(), msg)
 		return "", dir, false
 	}
-	if got, err := fileSHA256(zipPath); err != nil || got != rel.Checksum {
+	if got, err := updatestate.FileSHA256(zipPath); err != nil || got != rel.Checksum {
 		msg := fmt.Sprintf("On-device firewall %s checksum mismatch (source: %s)", rel.Version, source)
 		m.Logf("firewall: %s (expected %s, got %s)", msg, rel.Checksum, got)
 		m.fail(ctx, CodeChecksumMismatch, rel.key(), msg)
@@ -311,19 +311,6 @@ func (m *Manager) fetchTo(ctx context.Context, u, dst string) error {
 		return errors.New("the package exceeds the size limit")
 	}
 	return closeErr
-}
-
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path) // #nosec G304 -- inside our private staging dir
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // unpackExe extracts the package's one entry, the firewall exe at the zip's
