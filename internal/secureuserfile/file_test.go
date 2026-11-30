@@ -590,3 +590,154 @@ func TestSecureUserFile_RemoveAndRestoreSnapshot(t *testing.T) {
 		t.Fatalf("restored file = %q, %v, want original", got, err)
 	}
 }
+
+// editingMetadataReader simulates another writer editing the leaf in place
+// between this writer's commit and its first metadata check.
+type editingMetadataReader struct {
+	metadataReader
+	path   string
+	edited *bool
+}
+
+func (r editingMetadataReader) secure(f *os.File, h *Home, want os.FileMode) (bool, error) {
+	if *r.edited {
+		return r.metadataReader.secure(f, h, want)
+	}
+	*r.edited = true
+	return false, os.WriteFile(r.path, []byte("later edit"), 0o600)
+}
+
+func TestSecureUserFile_SharedRollbackKeepsLaterEdit(t *testing.T) {
+	tests := []struct {
+		name       string
+		shared     bool
+		want       string
+		unverified bool
+	}{
+		{"baseline restores snapshot", false, "original", false},
+		{"shared keeps later edit", true, "later edit", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "config")
+			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f := openSecureTestFile(t, newSecureTestHome(t, home), "config")
+			if tc.shared {
+				f.SharedWithOtherWriters()
+			}
+			f.home.metadata = editingMetadataReader{metadataReader: f.home.metadata, path: path, edited: new(bool)}
+			err := f.Commit([]byte("managed"), FileMode)
+			if err == nil || errors.Is(err, ErrWriteUnverified) != tc.unverified {
+				t.Fatalf("Commit error = %v, want unverified=%v", err, tc.unverified)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+				t.Fatalf("file = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSecureUserFile_SharedRestoreSnapshotRefusesInPlaceEdit(t *testing.T) {
+	tests := []struct {
+		name    string
+		shared  bool
+		edit    bool
+		want    string
+		wantErr bool
+	}{
+		{"baseline restores over in-place edit", false, true, "original", false},
+		{"shared keeps in-place edit", true, true, "later edit", true},
+		{"shared restores an untouched commit", true, false, "original", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "config")
+			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f := openSecureTestFile(t, newSecureTestHome(t, home), "config")
+			if tc.shared {
+				f.SharedWithOtherWriters()
+			}
+			if err := f.Commit([]byte("managed"), FileMode); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if tc.edit {
+				if err := os.WriteFile(path, []byte("later edit"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.RestoreSnapshot(); (err != nil) != tc.wantErr {
+				t.Fatalf("RestoreSnapshot error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+				t.Fatalf("file = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSecureUserFile_PurgeTempsAndHasScratch(t *testing.T) {
+	home := t.TempDir()
+	f := openSecureTestFile(t, newSecureTestHome(t, home), "config")
+	if found, err := f.HasScratch(); err != nil || found {
+		t.Fatalf("HasScratch on clean home = %v, %v, want false", found, err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, name), []byte("token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := "config.dmg-tmp-0123456789abcdef"
+	kept := []string{"config.dmg-tmp-collision", "config.dmg-tmp-ABCDEF0123456789", "other.dmg-tmp-0123456789abcdef", "config.dmg-backup.bak"}
+	write(stale)
+	for _, name := range kept {
+		write(name)
+	}
+	if err := os.Mkdir(filepath.Join(home, "config.dmg-tmp-fedcba9876543210"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := f.HasScratch(); err != nil || !found {
+		t.Fatalf("HasScratch = %v, %v, want true", found, err)
+	}
+	if err := f.PurgeTemps(); err != nil {
+		t.Fatalf("PurgeTemps: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, stale)); !os.IsNotExist(err) {
+		t.Fatalf("stale temp remains: %v", err)
+	}
+	for _, name := range append(kept, "config.dmg-tmp-fedcba9876543210") {
+		if _, err := os.Lstat(filepath.Join(home, name)); err != nil {
+			t.Fatalf("%s removed: %v", name, err)
+		}
+	}
+	if found, err := f.HasScratch(); err != nil || !found {
+		t.Fatalf("HasScratch with backup = %v, %v, want true", found, err)
+	}
+}
+
+func TestSecureUserFile_SharedFilePurgesOnlyGeneratedBackups(t *testing.T) {
+	home := t.TempDir()
+	f := openSecureTestFile(t, newSecureTestHome(t, home), "config")
+	f.SharedWithOtherWriters()
+	generated, user := "config.dmg-0123456789abcdef.bak", "config.dmg-mine.bak"
+	for _, name := range []string{generated, user} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.PurgeBackups(); err != nil {
+		t.Fatalf("PurgeBackups: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, generated)); !os.IsNotExist(err) {
+		t.Fatalf("generated backup remains: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, user)); err != nil {
+		t.Fatalf("user file removed: %v", err)
+	}
+}

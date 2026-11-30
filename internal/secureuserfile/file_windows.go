@@ -168,19 +168,90 @@ func (windowsOwnerReader) secure(f *os.File, h *Home, _ os.FileMode) (bool, erro
 	return seenTarget && seenSystem, nil
 }
 
-func checkSecurePlatformOwner(h *Home, f *os.File) error {
+// parentTraverseRights is what a grant on the parent may hold for another
+// account when no child inherits it: passing through, never listing, reading
+// or writing.
+const parentTraverseRights = windows.FILE_TRAVERSE | windows.SYNCHRONIZE | windows.FILE_READ_ATTRIBUTES
+
+// checkExistingParent refuses a parent whose DACL could let anyone but the
+// target user, SYSTEM, Administrators or the creator-owner open a new child:
+// a new file inherits that DACL until its own is set, and it already holds
+// the content by then. A traverse-only grant for this directory alone reaches
+// no child. Deny entries only narrow access.
+func checkExistingParent(h *Home, f *os.File) error {
 	handle, err := reopenSecurityHandle(f, windows.READ_CONTROL)
 	if err != nil {
-		return fmt.Errorf("secure user file: reopen for owner check: %w", err)
+		return fmt.Errorf("secure user file: reopen for parent ACL check: %w", err)
+	}
+	defer windows.CloseHandle(handle)
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("secure user file: read parent ACL: %w", err)
+	}
+	acl, _, err := descriptor.DACL()
+	if err != nil {
+		return fmt.Errorf("secure user file: parse parent ACL: %w", err)
+	}
+	unsafeParent := fmt.Errorf("secure user file: parent grants access beyond the target user: %w", ErrTargetUnusable)
+	if acl == nil {
+		return unsafeParent
+	}
+	target, err := windows.StringToSid(h.targetUser.Uid)
+	if err != nil {
+		return fmt.Errorf("secure user file: target SID: %w", err)
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return fmt.Errorf("secure user file: read parent ACL entry: %w", err)
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
+			continue
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+		default:
+			return unsafeParent
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		traverseOnly := ace.Header.AceFlags&(windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) == 0 &&
+			ace.Mask&^parentTraverseRights == 0
+		trusted := sid.Equals(target) || sid.IsWellKnown(windows.WinLocalSystemSid) ||
+			sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) || sid.IsWellKnown(windows.WinCreatorOwnerSid)
+		if !traverseOnly && !trusted {
+			return unsafeParent
+		}
+	}
+	return nil
+}
+
+func objectOwner(f *os.File) (*windows.SID, error) {
+	handle, err := reopenSecurityHandle(f, windows.READ_CONTROL)
+	if err != nil {
+		return nil, fmt.Errorf("secure user file: reopen for owner check: %w", err)
 	}
 	defer windows.CloseHandle(handle)
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("secure user file: read owner: %w", err)
+		return nil, fmt.Errorf("secure user file: read owner: %w", err)
 	}
 	owner, _, err := descriptor.Owner()
 	if err != nil {
-		return fmt.Errorf("secure user file: parse owner: %w", err)
+		return nil, fmt.Errorf("secure user file: parse owner: %w", err)
+	}
+	return owner, nil
+}
+
+// ownedByAdministrators reports whether f belongs to BUILTIN\Administrators,
+// the default owner of what an elevated administrator token creates.
+func ownedByAdministrators(f *os.File) bool {
+	owner, err := objectOwner(f)
+	return err == nil && owner != nil && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+}
+
+func checkSecurePlatformOwner(h *Home, f *os.File) error {
+	owner, err := objectOwner(f)
+	if err != nil {
+		return err
 	}
 	target, err := windows.StringToSid(h.targetUser.Uid)
 	if err != nil {

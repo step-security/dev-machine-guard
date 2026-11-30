@@ -1,0 +1,10 @@
+<settings>
+  <profiles>
+    <profile>
+      <id>p</id>
+      <properties>
+        <x><![CDATA[<!ENTITY e "v">]]></x>
+      </properties>
+    </profile>
+  </profiles>
+</settings>
