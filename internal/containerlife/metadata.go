@@ -16,9 +16,9 @@ func validateMetadata(m model.ContainerMetadata) error {
 		return errors.New("workspace name must be at most 128 bytes without control characters")
 	}
 	switch m.Environment {
-	case "", "docker", "devcontainer", "codespaces":
+	case "", "docker", "devcontainer", "codespaces", "microvm":
 	default:
-		return errors.New("environment must be docker, devcontainer or codespaces")
+		return errors.New("environment must be docker, devcontainer, codespaces or microvm")
 	}
 	if m.RepositoryURL != "" {
 		u, err := url.Parse(m.RepositoryURL)

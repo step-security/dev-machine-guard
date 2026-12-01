@@ -72,8 +72,9 @@ stepsecurity-dev-machine-guard container start
 
 - `--workspace-name`: a friendly label, up to 128 UTF-8 bytes, without control characters.
 - `--repository-url`: an HTTPS URL without credentials, query parameters, or fragments.
-- `--environment`: a display label: `docker`, `devcontainer`, or `codespaces`.
-  The label does not configure startup or shutdown integration for that environment.
+- `--environment`: a display label: `docker`, `devcontainer`, `codespaces`, or `microvm`.
+  Use `microvm` for MicroVM guests. As for the other values, the label does not
+  configure startup or shutdown integration for that environment.
 
 Omitting a flag keeps its configured value; passing an empty value clears it.
 Updates appear after the next DMG lifecycle start. Running setup does not interrupt

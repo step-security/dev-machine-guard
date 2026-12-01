@@ -126,7 +126,7 @@ func Run(args []string) error {
 	output := fs.String("output", "", "script output directory")
 	workspace := fs.String("workspace-name", "", "workspace label (setup only)")
 	repository := fs.String("repository-url", "", "HTTPS repository URL (setup only)")
-	environment := fs.String("environment", "", "docker, devcontainer or codespaces (setup only)")
+	environment := fs.String("environment", "", "docker, devcontainer, codespaces or microvm (setup only)")
 	if err = fs.Parse(args[1:]); err != nil {
 		return err
 	}
