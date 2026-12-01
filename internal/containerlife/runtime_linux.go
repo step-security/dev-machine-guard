@@ -48,13 +48,36 @@ type runtime struct {
 	heartbeatEvery  time.Duration // zero means 30s
 	saveFailed      bool
 	staleGeneration int64
-	staleCount      int
+	staleAt         []time.Time // clone evidence inside the window, oldest first
 }
 
-// staleLimit is how many stale rejections in one generation mark the identity as cloned.
-const staleLimit = 3
+const (
+	// staleLimit is how many rejections that show a competing writer mark the
+	// identity as cloned, when they fall inside staleWindow heartbeat intervals.
+	staleLimit  = 3
+	staleWindow = 10
+)
 
-var errStaleEvent = errors.New("lifecycle event rejected as stale")
+// staleRejection is a heartbeat or stop that the backend refused, with what it
+// held at the time. The backend answers accepted:false with its current row,
+// so the rejection says who moved the lifecycle past us.
+type staleRejection struct {
+	generation, sequence int64 // what this worker sent
+	current              model.ContainerLifecycle
+}
+
+func (e *staleRejection) Error() string {
+	return fmt.Sprintf("lifecycle event rejected as stale (sent generation %d sequence %d, backend holds generation %d sequence %d status %q)", e.generation, e.sequence, e.current.Generation, e.current.Sequence, e.current.Status)
+}
+
+// competingWriter reports whether the rejection is evidence of a second live
+// worker: the same generation, already moved past the sequence we sent, and
+// still active. A rejection that echoes our own sequence is a retry whose first
+// attempt landed with its response lost, so it proves nothing. A newer
+// generation, a stopped run or an offline one are not counted here either.
+func (e *staleRejection) competingWriter() bool {
+	return e.current.Status == "active" && e.current.Generation == e.generation && e.current.Sequence > e.sequence
+}
 
 func Run(args []string) error {
 	if len(args) == 0 {
@@ -309,7 +332,7 @@ func (r *runtime) event(kind string) error {
 			return fmt.Errorf("lifecycle stop was not acknowledged")
 		}
 		if result.Accepted != nil && !*result.Accepted {
-			return errStaleEvent
+			return &staleRejection{generation: req.Generation, sequence: req.Sequence, current: result.Lifecycle}
 		}
 		return nil
 	}
@@ -460,7 +483,8 @@ func (r *runtime) run() (runErr error) {
 			r.saveRunning()
 			if err = r.event("heartbeat"); err != nil {
 				r.logError("container heartbeat: %v", err)
-				if errors.Is(err, errStaleEvent) && r.countStale() >= staleLimit {
+				var stale *staleRejection
+				if errors.As(err, &stale) && stale.competingWriter() && r.countStale(time.Now()) >= staleLimit {
 					r.reenroll()
 				}
 			}
@@ -517,13 +541,21 @@ func (r *runtime) sendStart() {
 	r.saveResult(err)
 }
 
-// countStale counts a stale rejection in the current generation.
-func (r *runtime) countStale() int {
+// countStale records one piece of clone evidence in the current generation and
+// returns how many fall inside the window. Older evidence is dropped, so rare
+// rejections spread over days never add up.
+func (r *runtime) countStale(at time.Time) int {
 	if r.staleGeneration != r.state.Generation {
-		r.staleGeneration, r.staleCount = r.state.Generation, 0
+		r.staleGeneration, r.staleAt = r.state.Generation, nil
 	}
-	r.staleCount++
-	return r.staleCount
+	kept := r.staleAt[:0]
+	for _, t := range r.staleAt {
+		if at.Sub(t) <= staleWindow*r.heartbeatPeriod() {
+			kept = append(kept, t)
+		}
+	}
+	r.staleAt = append(kept, at)
+	return len(r.staleAt)
 }
 
 // reenroll replaces the identity of a worker whose state was cloned: another
@@ -531,12 +563,12 @@ func (r *runtime) countStale() int {
 // rejecting this one as stale. A scan already running keeps the old device ID
 // and finishes or fails on its own; the next scan reads the new one.
 func (r *runtime) reenroll() {
-	r.logError("container identity looks cloned: %d stale lifecycle rejections in generation %d, discarding device %s and start %s to enrol as a new device", r.staleCount, r.state.Generation, r.state.DeviceID, r.state.StartID)
+	r.logError("container identity looks cloned: %d stale lifecycle rejections showing another writer in generation %d within %d heartbeat intervals, discarding device %s and start %s to enrol as a new device", len(r.staleAt), r.state.Generation, staleWindow, r.state.DeviceID, r.state.StartID)
 	r.idMu.Lock()
 	r.state.DeviceID = newDeviceID()
 	r.idMu.Unlock()
 	r.newRun()
-	r.staleCount = 0
+	r.staleAt = nil
 	r.saveRunning()
 	r.sendStart()
 }
