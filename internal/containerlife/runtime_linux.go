@@ -42,7 +42,19 @@ type runtime struct {
 	client      *http.Client
 	metadata    *model.ContainerMetadata
 	logMu       sync.Mutex
+	// idMu guards state.DeviceID between the worker loop, the only writer, and the scan goroutine.
+	idMu sync.RWMutex
+	// Worker loop bookkeeping. Only the loop goroutine touches these.
+	heartbeatEvery  time.Duration // zero means 30s
+	saveFailed      bool
+	staleGeneration int64
+	staleCount      int
 }
+
+// staleLimit is how many stale rejections in one generation mark the identity as cloned.
+const staleLimit = 3
+
+var errStaleEvent = errors.New("lifecycle event rejected as stale")
 
 func Run(args []string) error {
 	if len(args) == 0 {
@@ -211,7 +223,7 @@ func (r *runtime) setup() error {
 		return fmt.Errorf("configure DMG or provide DMG_CUSTOMER_ID, DMG_API_ENDPOINT and DMG_API_KEY")
 	}
 	if r.state.DeviceID == "" {
-		r.state.DeviceID = "container-" + uuid.NewString()
+		r.state.DeviceID = newDeviceID()
 	}
 	cfg.DeviceID = r.state.DeviceID
 	cfg.InstallDir = r.dir
@@ -297,7 +309,7 @@ func (r *runtime) event(kind string) error {
 			return fmt.Errorf("lifecycle stop was not acknowledged")
 		}
 		if result.Accepted != nil && !*result.Accepted {
-			return fmt.Errorf("lifecycle event rejected as stale")
+			return errStaleEvent
 		}
 		return nil
 	}
@@ -325,10 +337,7 @@ func (r *runtime) run() (runErr error) {
 		return err
 	}
 	if r.state.StartID == "" || r.state.Stopped || r.state.Generation > 0 {
-		r.state.StartID = uuid.NewString()
-		r.state.Generation = 0
-		r.state.Sequence = 0
-		r.state.Stopped = false
+		r.newRun()
 		if err = r.save(); err != nil {
 			return err
 		}
@@ -412,7 +421,7 @@ func (r *runtime) run() (runErr error) {
 			interval = time.Duration(h * float64(time.Hour))
 		}
 		for {
-			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, map[string]string{"STEPSEC_DEVICE_ID": r.state.DeviceID}, r.binary, "send-telemetry", "--config", r.configPath())
+			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, map[string]string{"STEPSEC_DEVICE_ID": r.deviceID()}, r.binary, "send-telemetry", "--config", r.configPath())
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}
@@ -424,7 +433,7 @@ func (r *runtime) run() (runErr error) {
 		}
 	}()
 	defer func() { cancel(); <-scanDone }()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(r.heartbeatPeriod())
 	defer ticker.Stop()
 	for {
 		select {
@@ -433,11 +442,8 @@ func (r *runtime) run() (runErr error) {
 			<-scanDone
 			r.state.Sequence++
 			r.state.Stopped = true
-			err = r.save()
-			if err == nil {
-				err = r.event("stop")
-			}
-			if err != nil {
+			r.saveRunning()
+			if err = r.event("stop"); err != nil {
 				_, _ = fmt.Fprintln(c, err)
 			} else {
 				_, _ = fmt.Fprintln(c, "ok")
@@ -445,13 +451,92 @@ func (r *runtime) run() (runErr error) {
 			_ = c.Close()
 			return err
 		case <-ticker.C:
-			r.state.Sequence++
-			if err = r.save(); err != nil {
-				return err
+			if r.state.Generation == 0 {
+				// A re-enrolment whose start did not land: retry it before any heartbeat.
+				r.sendStart()
+				continue
 			}
+			r.state.Sequence++
+			r.saveRunning()
 			if err = r.event("heartbeat"); err != nil {
 				r.logError("container heartbeat: %v", err)
+				if errors.Is(err, errStaleEvent) && r.countStale() >= staleLimit {
+					r.reenroll()
+				}
 			}
 		}
 	}
+}
+
+func newDeviceID() string { return "container-" + uuid.NewString() }
+
+// deviceID is safe to call from the scan goroutine while the worker loop may re-enrol.
+func (r *runtime) deviceID() string {
+	r.idMu.RLock()
+	defer r.idMu.RUnlock()
+	return r.state.DeviceID
+}
+
+// newRun gives the worker a fresh start ID and an unstarted lifecycle.
+func (r *runtime) newRun() {
+	r.state.StartID = uuid.NewString()
+	r.state.Generation = 0
+	r.state.Sequence = 0
+	r.state.Stopped = false
+}
+
+func (r *runtime) heartbeatPeriod() time.Duration {
+	if r.heartbeatEvery > 0 {
+		return r.heartbeatEvery
+	}
+	return 30 * time.Second
+}
+
+// saveRunning saves state from the running loop. A full or read-only state
+// directory must not end the worker: it carries on from memory and logs once
+// per failure streak.
+func (r *runtime) saveRunning() { r.saveResult(r.save()) }
+
+func (r *runtime) saveResult(err error) {
+	if err != nil && !r.saveFailed {
+		r.logError("container state save failed, continuing from memory: %v", err)
+	}
+	r.saveFailed = err != nil
+}
+
+// sendStart sends a start from the running loop. Unlike the first start it
+// never ends the worker: Generation stays 0 until the backend acknowledges,
+// and the loop retries on its next tick.
+func (r *runtime) sendStart() {
+	err := r.event("start")
+	if err != nil && r.state.Generation == 0 {
+		r.logError("container start: %v", err)
+		return
+	}
+	// Acknowledged: event has already stored the generation, so any error is that save.
+	r.saveResult(err)
+}
+
+// countStale counts a stale rejection in the current generation.
+func (r *runtime) countStale() int {
+	if r.staleGeneration != r.state.Generation {
+		r.staleGeneration, r.staleCount = r.state.Generation, 0
+	}
+	r.staleCount++
+	return r.staleCount
+}
+
+// reenroll replaces the identity of a worker whose state was cloned: another
+// live worker holds the same device ID and start ID, so the backend keeps
+// rejecting this one as stale. A scan already running keeps the old device ID
+// and finishes or fails on its own; the next scan reads the new one.
+func (r *runtime) reenroll() {
+	r.logError("container identity looks cloned: %d stale lifecycle rejections in generation %d, discarding device %s and start %s to enrol as a new device", r.staleCount, r.state.Generation, r.state.DeviceID, r.state.StartID)
+	r.idMu.Lock()
+	r.state.DeviceID = newDeviceID()
+	r.idMu.Unlock()
+	r.newRun()
+	r.staleCount = 0
+	r.saveRunning()
+	r.sendStart()
 }
