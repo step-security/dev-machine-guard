@@ -65,7 +65,7 @@ func signalName(sig os.Signal) string {
 // as such. Without a valid file the signal the scan received is the reason.
 func signalReason(sig os.Signal) string {
 	if path := os.Getenv(model.EnvContainerStopReasonFile); path != "" && containerStartID() != "" {
-		if b, err := os.ReadFile(path); err == nil {
+		if b, err := os.ReadFile(path); err == nil { // #nosec G304 G703 -- path set by the container worker that started this scan; only a fixed set of reasons is accepted
 			reason := strings.TrimSpace(string(b))
 			if reason == model.StopReasonCommand || (strings.HasPrefix(reason, model.StopReasonSignalPrefix) && len(reason) > len(model.StopReasonSignalPrefix) && len(reason) <= 32) {
 				return reason

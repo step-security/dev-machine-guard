@@ -64,7 +64,7 @@ func runCommand(cmd *exec.Cmd) error { return cmd.Run() }
 func (r *Real) RunWithTimeoutEnvGraceful(ctx context.Context, timeout time.Duration, env map[string]string, stop <-chan struct{}, grace time.Duration, name string, args ...string) (string, string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204 -- argv from the caller, as in RunWithTimeoutEnv; no shell
 	if len(env) > 0 {
 		cmd.Env = os.Environ()
 		for key, value := range env {
