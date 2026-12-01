@@ -56,6 +56,10 @@ type runtime struct {
 	// runStarted records that the backend accepted the current run's start.
 	// No scan is launched before it, so a scan always knows the capability.
 	runStarted bool
+	// startAccepted wakes the scan loop when a start is accepted, so a scan under
+	// a re-enrolled identity does not wait for the next scan interval. One slot,
+	// sent without blocking; made by run before the first start.
+	startAccepted chan struct{}
 	// Worker loop bookkeeping. Only the loop goroutine touches these.
 	heartbeatEvery  time.Duration // zero means 30s
 	saveFailed      bool
@@ -363,6 +367,10 @@ func (r *runtime) send(kind, reason string) error {
 			r.partialUploads = slices.Contains(result.Capabilities, model.CapabilityPartialUploads)
 			r.runStarted = true
 			r.idMu.Unlock()
+			select {
+			case r.startAccepted <- struct{}{}:
+			default:
+			}
 			return r.save()
 		}
 		if kind == "stop" && result.Lifecycle.Status == "stopped" && result.Lifecycle.Generation == r.state.Generation && result.Lifecycle.Sequence == r.state.Sequence {
@@ -472,6 +480,7 @@ func (r *runtime) run() (runErr error) {
 	if r.metadata, err = readMetadata(r.dir); err != nil {
 		return err
 	}
+	r.startAccepted = make(chan struct{}, 1)
 	if r.state.StartID == "" || r.state.Stopped || r.state.Generation > 0 {
 		r.newRun()
 		if err = r.save(); err != nil {
@@ -606,12 +615,8 @@ func (r *runtime) run() (runErr error) {
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}
-			select {
-			case <-ctx.Done():
+			if !r.waitForNextScan(ctx, flush, interval, lastStartID) {
 				return
-			case <-flush:
-				return
-			case <-time.After(interval):
 			}
 		}
 	}()
@@ -647,6 +652,32 @@ func (r *runtime) run() (runErr error) {
 				if errors.As(err, &stale) && stale.competingWriter() && r.countStale(time.Now()) >= staleLimit {
 					r.reenroll()
 				}
+			}
+		}
+	}
+}
+
+// waitForNextScan blocks until the next scan is due: the scan interval has
+// passed, or a start was accepted for an identity other than the one the last
+// scan ran under (a re-enrolment, see reenroll), which has no inventory yet. It
+// reports false when the worker is shutting down. It runs only between scans,
+// so a scan under the old identity has finished or failed on its own first.
+func (r *runtime) waitForNextScan(ctx context.Context, flush <-chan struct{}, interval time.Duration, lastStartID string) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-flush:
+			return false
+		case <-timer.C:
+			return true
+		case <-r.startAccepted:
+			// The worker's own first start leaves a signal behind: ignore it
+			// unless the accepted start is a new one.
+			if id := r.scanIdentity(); id.started && id.startID != lastStartID {
+				return true
 			}
 		}
 	}
@@ -749,7 +780,8 @@ func (r *runtime) countStale(at time.Time) int {
 // rejecting this one as stale. A scan already running keeps the old identity
 // and finishes or fails on its own; the next scan reads the new device ID and
 // start ID together, counts as the first scan of the new run, and takes the
-// capability from the new start once it is accepted.
+// capability from the new start once it is accepted. That acceptance wakes the
+// scan loop, so the new device does not wait for the next scan interval.
 func (r *runtime) reenroll() {
 	r.logError("container identity looks cloned: %d stale lifecycle rejections showing another writer in generation %d within %d heartbeat intervals, discarding device %s and start %s to enrol as a new device", len(r.staleAt), r.state.Generation, staleWindow, r.state.DeviceID, r.state.StartID)
 	r.idMu.Lock()
