@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
@@ -41,7 +43,7 @@ func TestStartCapabilitySetsScanEnv(t *testing.T) {
 			if err := r.event("start"); err != nil {
 				t.Fatal(err)
 			}
-			env := r.scanEnv(true)
+			env := scanEnv(r.scanIdentity(), true)
 			if env["STEPSEC_DEVICE_ID"] != r.state.DeviceID {
 				t.Errorf("device id %q, want %q", env["STEPSEC_DEVICE_ID"], r.state.DeviceID)
 			}
@@ -55,7 +57,7 @@ func TestStartCapabilitySetsScanEnv(t *testing.T) {
 			if first, ok := env[model.EnvContainerFirstScan]; !ok || first != "1" {
 				t.Errorf("first scan = %q (set %v), want 1", first, ok)
 			}
-			if first, ok := r.scanEnv(false)[model.EnvContainerFirstScan]; !ok || first != "" {
+			if first, ok := scanEnv(r.scanIdentity(), false)[model.EnvContainerFirstScan]; !ok || first != "" {
 				t.Errorf("later scan: first scan = %q (set %v), want set and empty", first, ok)
 			}
 		})
@@ -142,5 +144,126 @@ func TestScanChildReceivesRunEnv(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestReenrolledScanIsFirstScanOfNewRun clones a worker's identity mid-run. The
+// old run's backend has no partial_uploads capability, the new device's start
+// returns it. Every scan after the re-enrolment must carry the new device ID
+// and the new start ID together, the first of them must count as a first scan
+// (the new device has no inventory), and the capability must come from the
+// new start.
+func TestReenrolledScanIsFirstScanOfNewRun(t *testing.T) {
+	scanLog := filepath.Join(t.TempDir(), "scans")
+	t.Setenv("DMG_TEST_SCAN_LOG", scanLog)
+	rec := &recorder{}
+	var original atomic.Value
+	r := reviewRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		var e model.ContainerLifecycleEvent
+		_ = json.NewDecoder(req.Body).Decode(&e)
+		rec.add(e)
+		if e.Event == "start" && original.Load() == nil {
+			original.Store(e.DeviceID)
+		}
+		if e.Event == "heartbeat" && e.DeviceID == original.Load().(string) {
+			replyStale(w, competingWriter(e))
+			return
+		}
+		var capabilities []string
+		if e.Event == "start" && e.DeviceID != original.Load().(string) {
+			capabilities = []string{model.CapabilityPartialUploads}
+		}
+		accepted := true
+		_ = json.NewEncoder(w).Encode(model.ContainerLifecycleResponse{Accepted: &accepted, Lifecycle: model.ContainerLifecycle{Generation: 1}, Capabilities: capabilities})
+	})
+	r.binary = filepath.Join(r.dir, "scan")
+	script := "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$STEPSEC_DEVICE_ID\" \"$STEPSEC_CONTAINER_START_ID\" \"$STEPSEC_CONTAINER_PARTIAL_UPLOADS\" \"$STEPSEC_CONTAINER_FIRST_SCAN\" >> \"$DMG_TEST_SCAN_LOG\"\n"
+	if err := os.WriteFile(r.binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	setScanFrequency(t, r, "0.00005") // every 180 ms
+	lines := func() [][]string {
+		b, _ := os.ReadFile(scanLog)
+		var out [][]string
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if f := strings.Split(line, "|"); len(f) == 4 {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	newStart := func() (device, start string) {
+		for _, e := range rec.snapshot() {
+			if e.Event == "start" && e.DeviceID != original.Load() {
+				device, start = e.DeviceID, e.StartID
+			}
+		}
+		return device, start
+	}
+	w := startWorker(t, r)
+	waitFor(t, "two scans under the new identity", func() bool {
+		device, _ := newStart()
+		n := 0
+		for _, l := range lines() {
+			if device != "" && l[0] == device {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	if err := w.stop(); err != nil {
+		t.Fatal(err)
+	}
+	device, start := newStart()
+	var oldStart string
+	for _, e := range rec.snapshot() {
+		if e.Event == "start" && e.DeviceID == original.Load() {
+			oldStart = e.StartID
+		}
+	}
+	seenNew := 0
+	for i, l := range lines() {
+		switch l[0] {
+		case original.Load():
+			if seenNew > 0 {
+				t.Fatalf("scan %d used the discarded device after the new one: %v", i, l)
+			}
+			if l[1] != oldStart || l[2] != "" || l[3] != map[bool]string{true: "1", false: ""}[i == 0] {
+				t.Errorf("scan %d under the old run: %v (old start %s)", i, l, oldStart)
+			}
+		case device:
+			if l[1] != start || start == oldStart {
+				t.Errorf("scan %d: device %s with start %q, want new start %q", i, l[0], l[1], start)
+			}
+			if l[2] != "1" {
+				t.Errorf("scan %d: partial uploads %q, want the new start's capability", i, l[2])
+			}
+			wantFirst := map[bool]string{true: "1", false: ""}[seenNew == 0]
+			if l[3] != wantFirst {
+				t.Errorf("scan %d (#%d under the new identity): first scan %q, want %q", i, seenNew, l[3], wantFirst)
+			}
+			seenNew++
+		default:
+			t.Fatalf("scan %d used unknown device: %v", i, l)
+		}
+	}
+}
+
+func setScanFrequency(t *testing.T, r *runtime, hours string) {
+	t.Helper()
+	var cfg config.ConfigFile
+	b, err := os.ReadFile(r.configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ScanFrequencyHours = hours
+	if b, err = json.Marshal(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(r.configPath(), b, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
