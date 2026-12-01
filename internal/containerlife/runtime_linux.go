@@ -63,6 +63,7 @@ const (
 // so the rejection says who moved the lifecycle past us.
 type staleRejection struct {
 	generation, sequence int64 // what this worker sent
+	retry                bool  // answered a retry of the same request, not its first attempt
 	current              model.ContainerLifecycle
 }
 
@@ -71,12 +72,29 @@ func (e *staleRejection) Error() string {
 }
 
 // competingWriter reports whether the rejection is evidence of a second live
-// worker: the same generation, already moved past the sequence we sent, and
-// still active. A rejection that echoes our own sequence is a retry whose first
-// attempt landed with its response lost, so it proves nothing. A newer
-// generation, a stopped run or an offline one are not counted here either.
+// worker. The backend must hold an active run that has moved past us:
+//   - a newer generation: a newcomer sharing our device ID started, and our own
+//     retries cannot produce that;
+//   - the same generation with a sequence beyond the one we sent;
+//   - the same generation with the very sequence we sent, but only on the first
+//     attempt. A retry whose first attempt landed with its response lost is
+//     answered with our own sequence, so equality proves nothing there. Every
+//     tick sends a new sequence, so on a first attempt it cannot be our echo.
+//
+// A stopped or offline run is not counted.
 func (e *staleRejection) competingWriter() bool {
-	return e.current.Status == "active" && e.current.Generation == e.generation && e.current.Sequence > e.sequence
+	if e.current.Status != "active" {
+		return false
+	}
+	switch {
+	case e.current.Generation > e.generation:
+		return true
+	case e.current.Generation == e.generation && e.retry:
+		return e.current.Sequence > e.sequence
+	case e.current.Generation == e.generation:
+		return e.current.Sequence >= e.sequence
+	}
+	return false
 }
 
 func Run(args []string) error {
@@ -332,7 +350,7 @@ func (r *runtime) event(kind string) error {
 			return fmt.Errorf("lifecycle stop was not acknowledged")
 		}
 		if result.Accepted != nil && !*result.Accepted {
-			return &staleRejection{generation: req.Generation, sequence: req.Sequence, current: result.Lifecycle}
+			return &staleRejection{generation: req.Generation, sequence: req.Sequence, retry: attempt > 0, current: result.Lifecycle}
 		}
 		return nil
 	}

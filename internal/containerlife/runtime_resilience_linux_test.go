@@ -45,6 +45,21 @@ func (c *recorder) count(kind string) (n int) {
 	return n
 }
 
+// ticks counts distinct heartbeats: a retry of the same request is one tick.
+func (c *recorder) ticks() int {
+	type tick struct {
+		device   string
+		sequence int64
+	}
+	seen := map[tick]bool{}
+	for _, e := range c.snapshot() {
+		if e.Event == "heartbeat" {
+			seen[tick{e.DeviceID, e.Sequence}] = true
+		}
+	}
+	return len(seen)
+}
+
 func reply(w http.ResponseWriter, accepted bool) {
 	_ = json.NewEncoder(w).Encode(model.ContainerLifecycleResponse{Accepted: &accepted, Lifecycle: model.ContainerLifecycle{Generation: 1}})
 }
@@ -165,12 +180,14 @@ func TestHeartbeatSurvivesStateSaveFailure(t *testing.T) {
 
 func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 	// The pattern is what the backend answers to the first heartbeats of the
-	// original identity; later heartbeats are accepted.
-	//   x  rejected, a competing writer moved the same generation past our sequence
-	//   e  rejected, the backend holds exactly the sequence we sent (our own retry landed)
-	//   g  rejected, the backend holds a newer generation
-	//   s  rejected, the run is stopped
-	//   o  rejected, the run is offline
+	// original identity, one character per tick; later ticks are accepted.
+	//   x  rejected on the first attempt: a competing writer moved the same generation past our sequence
+	//   q  rejected on the first attempt: the backend holds exactly the sequence we sent
+	//   e  our own retry: the first attempt lands and fails with a 503, the retry is answered
+	//      accepted:false with the sequence we just wrote
+	//   g  rejected: the backend holds a newer active generation
+	//   s  rejected: the run is stopped
+	//   o  rejected: the run is offline
 	//   .  accepted
 	for _, tc := range []struct {
 		name    string
@@ -185,7 +202,12 @@ func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 		{"own retry echoes are never evidence", "eeeeeeeeeeee", false},
 		{"echoes do not count but do not reset either", "xexex", true},
 		{"echoes and two writers", "xeexee", false},
-		{"newer generation is not counted", "gggg", false},
+		{"equal sequence on a first attempt is evidence", "qqq", true},
+		{"two equal sequences on first attempts", "qq", false},
+		{"first attempts count while retries do not", "qeqeqe", true},
+		{"newer active generation is evidence", "ggg", true},
+		{"two newer generations", "gg", false},
+		{"every kind of evidence adds up", "xgq", true},
 		{"stopped run is not counted", "ssss", false},
 		{"offline run is not counted", "oooo", false},
 		{"evidence older than the window is dropped", "xx" + strings.Repeat(".", 18) + "x", false},
@@ -196,6 +218,7 @@ func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 			var mu sync.Mutex
 			var original string
 			seen := 0
+			echoing := map[int64]bool{}
 			r := reviewRuntime(t, func(w http.ResponseWriter, req *http.Request) {
 				var e model.ContainerLifecycleEvent
 				_ = json.NewDecoder(req.Body).Decode(&e)
@@ -209,6 +232,11 @@ func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 					reply(w, true)
 					return
 				}
+				if echoing[e.Sequence] {
+					// The retry of an 'e' tick.
+					replyStale(w, model.ContainerLifecycle{Status: "active", Generation: e.Generation, Sequence: e.Sequence})
+					return
+				}
 				kind := byte('.')
 				if seen < len(tc.pattern) {
 					kind = tc.pattern[seen]
@@ -217,8 +245,11 @@ func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 				switch kind {
 				case 'x':
 					replyStale(w, competingWriter(e))
-				case 'e':
+				case 'q':
 					replyStale(w, model.ContainerLifecycle{Status: "active", Generation: e.Generation, Sequence: e.Sequence})
+				case 'e':
+					echoing[e.Sequence] = true
+					w.WriteHeader(http.StatusServiceUnavailable) // written, but the worker never sees the answer
 				case 'g':
 					replyStale(w, model.ContainerLifecycle{Status: "active", Generation: e.Generation + 1, Sequence: e.Sequence + 1})
 				case 's':
@@ -230,7 +261,7 @@ func TestStaleRejectionCountsAndReenrolment(t *testing.T) {
 				}
 			})
 			w := startWorker(t, r)
-			waitFor(t, "heartbeats", func() bool { return rec.count("heartbeat") >= len(tc.pattern)+4 })
+			waitFor(t, "heartbeats", func() bool { return rec.ticks() >= len(tc.pattern)+4 })
 			if err := w.stop(); err != nil {
 				t.Fatal(err)
 			}
@@ -287,6 +318,84 @@ func TestOwnRetryEchoNeverReenrols(t *testing.T) {
 	}
 	if rec.count("start") != 1 || strings.Contains(logText(r), "cloned") {
 		t.Fatalf("own retry treated as a clone: %d starts\n%s", rec.count("start"), logText(r))
+	}
+}
+
+// Two workers that copied one state send the same device ID, generation and
+// sequence on every tick, in step with each other. The backend records the
+// first and answers the second, on its first attempt, with the very sequence it
+// sent. At least one of them must notice, they must end up with different
+// device IDs, and neither may re-enrol twice.
+func TestSamePhaseClonesSeparate(t *testing.T) {
+	var mu sync.Mutex
+	rows := map[string]*model.ContainerLifecycle{}
+	rec := &recorder{}
+	a := reviewRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+		var e model.ContainerLifecycleEvent
+		_ = json.NewDecoder(req.Body).Decode(&e)
+		rec.add(e)
+		mu.Lock()
+		defer mu.Unlock()
+		row := rows[e.DeviceID]
+		accepted := true
+		switch {
+		case e.Event == "start":
+			// A copy of a running process never sends a second start, so a
+			// start for a known device joins its run instead of opening a new one.
+			if row == nil {
+				row = &model.ContainerLifecycle{Status: "active", Generation: 1}
+				rows[e.DeviceID] = row
+			}
+		case e.Event == "heartbeat" && row != nil && row.Status == "active" && e.Generation == row.Generation && e.Sequence > row.Sequence:
+			row.Sequence = e.Sequence
+		case e.Event == "heartbeat" && row != nil:
+			accepted = false
+		default:
+			reply(w, true)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(model.ContainerLifecycleResponse{Accepted: &accepted, Lifecycle: *row})
+	})
+	b := &runtime{dir: t.TempDir(), client: a.client, binary: a.binary}
+	for _, name := range []string{"state.json", "config.json"} {
+		content, err := os.ReadFile(filepath.Join(a.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(b.dir, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := a.state.DeviceID
+	wa, wb := startWorker(t, a), startWorker(t, b)
+	waitFor(t, "a worker to notice the clone", func() bool {
+		return strings.Contains(logText(a)+logText(b), "looks cloned")
+	})
+	// Let both run on under whatever identities they now hold.
+	after := rec.ticks() + 20
+	waitFor(t, "heartbeats after the clone was noticed", func() bool { return rec.ticks() >= after })
+	if err := wa.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.stop(); err != nil {
+		t.Fatal(err)
+	}
+	noticed := 0
+	for name, r := range map[string]*runtime{"a": a, "b": b} {
+		n := strings.Count(logText(r), "looks cloned")
+		if n > 1 {
+			t.Errorf("worker %s re-enrolled %d times:\n%s", name, n, logText(r))
+		}
+		noticed += n
+	}
+	if noticed < 1 {
+		t.Fatal("no worker re-enrolled")
+	}
+	if a.state.DeviceID == b.state.DeviceID {
+		t.Fatalf("both workers still use device %s", a.state.DeviceID)
+	}
+	if a.state.DeviceID == original && b.state.DeviceID == original {
+		t.Fatal("neither worker left the shared identity")
 	}
 }
 
@@ -522,26 +631,36 @@ func TestCountStaleWindowAndGeneration(t *testing.T) {
 	}
 }
 
-func TestCompetingWriterNeedsSameGenerationAndAheadSequence(t *testing.T) {
-	sent := func(c model.ContainerLifecycle) *staleRejection {
-		return &staleRejection{generation: 4, sequence: 10, current: c}
+func TestCompetingWriterRule(t *testing.T) {
+	active := func(generation, sequence int64) model.ContainerLifecycle {
+		return model.ContainerLifecycle{Status: "active", Generation: generation, Sequence: sequence}
 	}
+	// Every case is judged for a heartbeat that sent generation 4, sequence 10.
 	for _, tc := range []struct {
-		name    string
-		current model.ContainerLifecycle
-		want    bool
+		name         string
+		current      model.ContainerLifecycle
+		first, retry bool // is it clone evidence on a first attempt, on a retry
 	}{
-		{"sequence ahead", model.ContainerLifecycle{Status: "active", Generation: 4, Sequence: 11}, true},
-		{"our own retry", model.ContainerLifecycle{Status: "active", Generation: 4, Sequence: 10}, false},
-		{"behind us", model.ContainerLifecycle{Status: "active", Generation: 4, Sequence: 9}, false},
-		{"newer generation", model.ContainerLifecycle{Status: "active", Generation: 5, Sequence: 99}, false},
-		{"older generation", model.ContainerLifecycle{Status: "active", Generation: 3, Sequence: 99}, false},
-		{"stopped", model.ContainerLifecycle{Status: "stopped", Generation: 4, Sequence: 11}, false},
-		{"offline", model.ContainerLifecycle{Status: "offline", Generation: 4, Sequence: 11}, false},
-		{"no lifecycle in the response", model.ContainerLifecycle{}, false},
+		{"sequence ahead", active(4, 11), true, true},
+		{"our own sequence", active(4, 10), true, false},
+		{"behind us", active(4, 9), false, false},
+		{"newer generation", active(5, 1), true, true},
+		{"older generation", active(3, 99), false, false},
+		{"newer generation but stopped", model.ContainerLifecycle{Status: "stopped", Generation: 5, Sequence: 1}, false, false},
+		{"newer generation but offline", model.ContainerLifecycle{Status: "offline", Generation: 5, Sequence: 1}, false, false},
+		{"stopped", model.ContainerLifecycle{Status: "stopped", Generation: 4, Sequence: 11}, false, false},
+		{"offline", model.ContainerLifecycle{Status: "offline", Generation: 4, Sequence: 11}, false, false},
+		{"no lifecycle in the response", model.ContainerLifecycle{}, false, false},
 	} {
-		if got := sent(tc.current).competingWriter(); got != tc.want {
-			t.Errorf("%s: competingWriter = %t, want %t", tc.name, got, tc.want)
+		for _, retry := range []bool{false, true} {
+			want := tc.first
+			if retry {
+				want = tc.retry
+			}
+			rejection := &staleRejection{generation: 4, sequence: 10, retry: retry, current: tc.current}
+			if got := rejection.competingWriter(); got != want {
+				t.Errorf("%s (retry=%t): competingWriter = %t, want %t", tc.name, retry, got, want)
+			}
 		}
 	}
 }
