@@ -99,6 +99,18 @@ type Payload struct {
 	// streamed via the run-status endpoint during the run.
 	StatusInfo *RunStatusInfo `json:"status_info,omitempty"`
 
+	// Container run fields. All are omitted on a host scan, so its payload is
+	// unchanged. StartID links the upload to the container worker's run.
+	// Partial marks a checkpoint upload; CompletedSections (scan phase names
+	// that finished) and PartialReason ("checkpoint", "signal:<NAME>",
+	// "stop_command" or "scan_deadline") are read only when Partial is true.
+	// CheckpointSeq starts at 1 and grows per upload within one execution.
+	StartID           string   `json:"start_id,omitempty"`
+	Partial           bool     `json:"partial,omitempty"`
+	CompletedSections []string `json:"completed_sections,omitempty"`
+	PartialReason     string   `json:"partial_reason,omitempty"`
+	CheckpointSeq     int      `json:"checkpoint_seq,omitempty"`
+
 	IDEExtensions        []model.Extension        `json:"ide_extensions"`
 	IDEInstallations     []model.IDE              `json:"ide_installations"`
 	NodePkgManagers      []model.PkgManager       `json:"node_package_managers"`
@@ -1466,6 +1478,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 
 		InvocationMethod: invocationMethod,
 		StatusInfo:       &finalStatusInfo,
+		StartID:          containerStartID(),
 
 		IDEExtensions:        extensions,
 		IDEInstallations:     ides,

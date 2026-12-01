@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,10 @@ type runtime struct {
 	client      *http.Client
 	metadata    *model.ContainerMetadata
 	logMu       sync.Mutex
+	// partialUploads records whether the last accepted start response
+	// returned model.CapabilityPartialUploads. Not persisted: every worker
+	// start asks the backend again.
+	partialUploads bool
 }
 
 func Run(args []string) error {
@@ -288,6 +293,7 @@ func (r *runtime) event(kind string) error {
 				return fmt.Errorf("invalid lifecycle generation")
 			}
 			r.state.Generation = result.Lifecycle.Generation
+			r.partialUploads = slices.Contains(result.Capabilities, model.CapabilityPartialUploads)
 			return r.save()
 		}
 		if kind == "stop" && result.Lifecycle.Status == "stopped" && result.Lifecycle.Generation == r.state.Generation && result.Lifecycle.Sequence == r.state.Sequence {
@@ -302,6 +308,22 @@ func (r *runtime) event(kind string) error {
 		return nil
 	}
 	return err
+}
+
+// scanEnv is the environment the scan child runs with: the pinned device
+// identity, the run's start_id, and the partial-upload flag. The flag is set
+// to "" when the backend did not offer the capability so that a value
+// inherited from the container's own environment cannot enable it.
+func (r *runtime) scanEnv() map[string]string {
+	partial := ""
+	if r.partialUploads {
+		partial = "1"
+	}
+	return map[string]string{
+		"STEPSEC_DEVICE_ID":              r.state.DeviceID,
+		model.EnvContainerStartID:        r.state.StartID,
+		model.EnvContainerPartialUploads: partial,
+	}
 }
 func (r *runtime) run() (runErr error) {
 	f, err := r.acquire("runtime.lock")
@@ -412,7 +434,7 @@ func (r *runtime) run() (runErr error) {
 			interval = time.Duration(h * float64(time.Hour))
 		}
 		for {
-			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, map[string]string{"STEPSEC_DEVICE_ID": r.state.DeviceID}, r.binary, "send-telemetry", "--config", r.configPath())
+			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, r.scanEnv(), r.binary, "send-telemetry", "--config", r.configPath())
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}
