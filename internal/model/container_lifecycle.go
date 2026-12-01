@@ -41,7 +41,7 @@ type ContainerLifecycleResponse struct {
 // and upload-on-signal for the scans of that run.
 const CapabilityPartialUploads = "partial_uploads"
 
-// Environment the container worker sets for its scan child. Neither is set
+// Environment the container worker sets for its scan child. None is set
 // outside container mode.
 const (
 	// EnvContainerStartID carries the worker's start_id, which links the
@@ -50,4 +50,7 @@ const (
 	// EnvContainerPartialUploads is "1" only when the backend returned
 	// CapabilityPartialUploads for the run.
 	EnvContainerPartialUploads = "STEPSEC_CONTAINER_PARTIAL_UPLOADS"
+	// EnvContainerFirstScan is "1" on the first scan child of a worker run
+	// and "" on later ones. Checkpoint uploads happen only on the first scan.
+	EnvContainerFirstScan = "STEPSEC_CONTAINER_FIRST_SCAN"
 )

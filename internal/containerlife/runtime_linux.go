@@ -311,18 +311,23 @@ func (r *runtime) event(kind string) error {
 }
 
 // scanEnv is the environment the scan child runs with: the pinned device
-// identity, the run's start_id, and the partial-upload flag. The flag is set
-// to "" when the backend did not offer the capability so that a value
-// inherited from the container's own environment cannot enable it.
-func (r *runtime) scanEnv() map[string]string {
+// identity, the run's start_id, the partial-upload flag and the first-scan
+// flag. Each flag is set to "" when off so that a value inherited from the
+// container's own environment cannot turn it on.
+func (r *runtime) scanEnv(firstScan bool) map[string]string {
 	partial := ""
 	if r.partialUploads {
 		partial = "1"
+	}
+	first := ""
+	if firstScan {
+		first = "1"
 	}
 	return map[string]string{
 		"STEPSEC_DEVICE_ID":              r.state.DeviceID,
 		model.EnvContainerStartID:        r.state.StartID,
 		model.EnvContainerPartialUploads: partial,
+		model.EnvContainerFirstScan:      first,
 	}
 }
 func (r *runtime) run() (runErr error) {
@@ -433,8 +438,10 @@ func (r *runtime) run() (runErr error) {
 		if h, e := strconv.ParseFloat(r.cfg.ScanFrequencyHours, 64); e == nil && h > 0 {
 			interval = time.Duration(h * float64(time.Hour))
 		}
-		for {
-			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, r.scanEnv(), r.binary, "send-telemetry", "--config", r.configPath())
+		// Only the run's first scan may send checkpoints; later scans of a
+		// long-lived run upload once.
+		for firstScan := true; ; firstScan = false {
+			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, r.scanEnv(firstScan), r.binary, "send-telemetry", "--config", r.configPath())
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}

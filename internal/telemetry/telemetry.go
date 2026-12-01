@@ -627,11 +627,67 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		endPhase(wslCtx, wslCancel, tracker, log, "wsl_scan")
 	}
 
+	// Checkpoint uploads: only on the first scan of a container run whose
+	// backend accepts partial uploads, and never in the local-dump dev mode.
+	// cp stays nil otherwise, and every cp call below is then a no-op.
+	var cp *checkpointer
+	if checkpointsAllowed() && cfg.TelemetryOutFile == "" {
+		cpIdentity, cpIdentitySource := payloadIdentity(dev, wslGuest)
+		cp = &checkpointer{
+			log:     log,
+			now:     time.Now,
+			start:   startTime,
+			cadence: checkpointCadenceFromEnv(),
+			header: func(p *Payload) {
+				statusInfo := tracker.Snapshot()
+				now := time.Now()
+				p.CustomerID = config.CustomerID
+				p.DeviceIDSource = cpIdentitySource
+				p.DeviceIDTemplate = dev.DeviceIDTemplate
+				p.DeviceTag = dev.DeviceTag
+				p.Virtualization = dev.Virtualization
+				p.WSL = dev.WSL
+				p.WSLGuest = wslGuest
+				p.AgentVersion = buildinfo.Version
+				p.CollectedAt = now.Unix()
+				p.InvocationMethod = invocationMethod
+				p.StatusInfo = &statusInfo
+				p.StartID = containerStartID()
+				capture.Sync()
+				p.ExecutionLogs = &ExecutionLogs{
+					OutputBase64: capture.SnapshotBase64(),
+					StartTime:    startTime.Unix(),
+					EndTime:      now.Unix(),
+					AgentVersion: buildinfo.Version,
+				}
+				p.applyDevice(dev, deviceID, cpIdentity)
+			},
+			upload: func(ctx context.Context, p *Payload) error {
+				ingest, err := uploadToS3(ctx, log, p, executionID, nil, capture)
+				if err == nil && ingest == ingestRejected {
+					log.Warn("checkpoint %d: backend rejected the payload", p.CheckpointSeq)
+				}
+				return err
+			},
+		}
+		log.Debug("checkpoints armed: first after %s, then every %s, at most %d",
+			cp.cadence.firstAfter, cp.cadence.interval, cp.cadence.max)
+	}
+
 	// Delta requires this run's backend opt-in; there are no local overrides.
+	// A scan that may send checkpoints sends full snapshots instead (see
+	// checkpoint.go). A full checkpoint can replace the backend inventory the
+	// delta baseline points at, so the baseline is invalidated before any
+	// upload, as the final full upload below does for every legacy run.
 	var scanState *state.State
 	var scanStatePath string
 	var scanStateFullSync bool
-	if cfg.DeltaScanEnabled {
+	if cp != nil {
+		log.Debug("scan-state: checkpoints on, using full-snapshot uploads for this scan")
+		if err := state.Invalidate(paths.ScanStateFile()); err != nil {
+			log.Warn("scan-state: could not invalidate before checkpoint uploads (%v), proceeding", err)
+		}
+	} else if cfg.DeltaScanEnabled {
 		scanStatePath = paths.ScanStateFile()
 		if scanStatePath != "" {
 			loaded, loadErr := state.Load(scanStatePath, buildinfo.Version)
@@ -751,6 +807,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ide_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.IDEInstallations = ides }, "ide_scan")
 
 	// Collect extensions
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "extension_scan")
@@ -772,6 +829,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "extension_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.IDEExtensions = extensions }, "extension_scan")
 
 	// Detect AI tools — CLI + general agents + frameworks roll up into one
 	// phase since they're all quick discovery passes against the same user
@@ -817,6 +875,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	allAI := append(append(cliTools, agents...), frameworks...)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ai_tools_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.AIAgents = allAI }, "ai_tools_scan")
 
 	// MCP configs
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "mcp_config_scan")
@@ -837,6 +896,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "mcp_config_scan")
 	postPhase()
+	// mcp_config_scan is not checkpointed yet: agent_plugins_scan removes the
+	// configs a plugin owns, so its section is final only after that phase.
 
 	// Malicious-file detection (enterprise only). Rules live only in the
 	// backend: fetched at run start, evaluated against searchDirs. On any
@@ -879,6 +940,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			fmt.Fprintln(os.Stderr)
 			endPhase(phaseCtx, phaseCancel, tracker, log, "malicious_file_scan")
 			postPhase()
+			cp.complete(ctx, func(p *Payload) { p.RuleScan = ruleScan }, "malicious_file_scan")
 		}
 	}
 
@@ -919,6 +981,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "brew_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.BrewPkgManager, p.BrewScans = brewPkgMgr, orEmpty(brewScans)
+			p.BrewFormulae, p.BrewCasks = brewFormulae, brewCasks
+		}, "brew_scan")
 	} else {
 		log.Progress("Homebrew scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -981,6 +1047,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "python_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.PythonPkgManagers = orEmpty(pythonPkgManagers)
+			p.PythonGlobalPackages = orEmpty(pythonGlobalPkgs)
+			p.PythonProjects = orEmpty(pythonProjects)
+		}, "python_scan")
 	} else {
 		log.Progress("Python scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1066,6 +1137,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "syspkg_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.SystemPackageScans = orEmpty(systemPackageScans) }, "syspkg_scan")
 	} else if exec.GOOS() == model.PlatformWindows {
 		phaseCtx, phaseCancel = startPhase(ctx, tracker, "syspkg_scan")
 		log.Progress("Detecting system packages...")
@@ -1076,6 +1148,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "syspkg_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.SystemPackageScans = orEmpty(systemPackageScans) }, "syspkg_scan")
 	} else {
 		// No phase here: the phase list is part of the payload, and a Mac
 		// without Nix must upload what it did before.
@@ -1106,6 +1179,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "runtime_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.RuntimeScan = runtimeScan }, "runtime_scan")
 	} else {
 		log.Progress("Runtime inventory is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1178,6 +1252,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "node_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.NodePkgManagers = pkgManagers
+			p.NodeGlobalPackages = orEmpty(globalPkgs)
+			p.NodeProjects = orEmpty(nodeProjects)
+		}, "node_scan")
 	} else {
 		log.Progress("Node.js package scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1216,6 +1295,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_skills_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.AgentSkills, p.AgentSkillScan = agentSkills, agentSkillScan }, "agent_skills_scan")
 
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "agent_plugins_scan")
 	log.Progress("Collecting agent plugins...")
@@ -1227,6 +1307,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_plugins_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) {
+		p.MCPConfigs = mcpConfigs
+		p.AgentPlugins = skillsResult.Plugins
+	}, "mcp_config_scan", "agent_plugins_scan")
 
 	// Credential-location inventory — where this machine's developer tools keep
 	// credentials, and how well guarded each location is. Exact paths and bounded
@@ -1248,6 +1332,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 				WithProjects(skillsResult.CredentialCandidates).
 				WithKeyFragments(cfg.CredentialKeyFragments).Detect(phaseCtx)
 		}, postPhase)
+	if !cfg.CredentialScanningDisabled {
+		cp.complete(ctx, func(p *Payload) { p.CredentialScan = credentialScan }, "credentials_scan")
+	}
 
 	// Browser extension inventory — which extensions are installed in this
 	// machine's browsers, whether they are enabled and why not, where they came
@@ -1271,6 +1358,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "browser_extensions_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.BrowserExtensionScan = browserExtensionScan }, "browser_extensions_scan")
 
 	// Go modules and configuration, read statically: no go command, shell or
 	// network. The raw executor is deliberate: UserAwareExecutor.Getenv sources
@@ -1284,6 +1372,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "go_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.GoInventory, p.GoConfigAudit = goInventory, goConfigAudit }, "go_scan")
 
 	// Rust packages and Cargo configuration, read statically the same way: no
 	// cargo, rustc or git command, shell or network, and the raw executor.
@@ -1295,6 +1384,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "cargo_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.CargoInventory, p.CargoConfigAudit = cargoInventory, cargoConfigAudit }, "cargo_scan")
 
 	// Composer metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "composer_scan")
@@ -1303,6 +1393,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  PHP: %d projects, %d package facts (inventory %s, config %s)", len(composerInventory.Projects), len(composerInventory.Packages), composerInventory.Status, composerConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "composer_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.ComposerInventory, p.ComposerConfigAudit = composerInventory, composerConfigAudit }, "composer_scan")
 
 	// NuGet metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "nuget_scan")
@@ -1311,6 +1402,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  .NET: %d projects, %d package facts (inventory %s, config %s)", len(nugetInventory.Projects), len(nugetInventory.Packages), nugetInventory.Status, nugetConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "nuget_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.NuGetInventory, p.NuGetConfigAudit = nugetInventory, nugetConfigAudit }, "nuget_scan")
 
 	// Ruby metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "ruby_scan")
@@ -1319,6 +1411,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Ruby: %d projects, %d package facts (inventory %s, config %s)", len(rubyInventory.Projects), len(rubyInventory.Packages), rubyInventory.Status, rubyConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ruby_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.RubyInventory, p.RubyConfigAudit = rubyInventory, rubyConfigAudit }, "ruby_scan")
 
 	// Conda metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "conda_scan")
@@ -1327,6 +1420,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Conda: %d projects, %d package facts (inventory %s, config %s)", len(condaInventory.Projects), len(condaInventory.Packages), condaInventory.Status, condaConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "conda_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.CondaInventory, p.CondaConfigAudit = condaInventory, condaConfigAudit }, "conda_scan")
 
 	// Maven and Gradle metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "maven_scan")
@@ -1335,6 +1429,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Java/JVM: %d projects, %d package facts (inventory %s, maven config %s, gradle config %s)", len(mavenInventory.Projects), len(mavenInventory.Packages), mavenInventory.Status, mavenConfigAudit.Status, gradleConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "maven_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) {
+		p.MavenInventory, p.MavenConfigAudit, p.GradleConfigAudit = mavenInventory, mavenConfigAudit, gradleConfigAudit
+	}, "maven_scan")
 
 	// SwiftPM and Xcode metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "swift_scan")
@@ -1343,6 +1440,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Swift: %d projects, %d package facts (inventory %s, config %s)", len(swiftInventory.Projects), len(swiftInventory.Packages), swiftInventory.Status, swiftConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "swift_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.SwiftInventory, p.SwiftConfigAudit = swiftInventory, swiftConfigAudit }, "swift_scan")
 
 	// npm + pip configuration audits — surface-only inventory of every
 	// .npmrc and pip.conf on the host, plus the merged effective views
@@ -1455,10 +1553,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// machine id) while serial_number stays the machine identity, so a rebuilt
 	// virtual desktop that keeps its configured identity still reports the
 	// hardware change.
-	deviceIdentity, identitySource := dev.SerialNumber, dev.DeviceIDSource
+	deviceIdentity, identitySource := payloadIdentity(dev, wslGuest)
 	if wslGuest != nil {
-		deviceIdentity = wslguest.DeviceID(wslGuest.HostDeviceID, wslGuest.DistroID)
-		identitySource = "wsl_guest"
 		log.Progress("WSL guest: distro %s on host %s — device id %s",
 			wslGuest.DistroID, wslGuest.HostDeviceID, deviceIdentity)
 	}
@@ -1479,6 +1575,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		InvocationMethod: invocationMethod,
 		StatusInfo:       &finalStatusInfo,
 		StartID:          containerStartID(),
+		CheckpointSeq:    cp.finalSeq(),
 
 		IDEExtensions:        extensions,
 		IDEInstallations:     ides,
@@ -1655,6 +1752,16 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// os.Stderr on return, after the phase-post worker has drained this snapshot.
 	postPhaseFinal()
 	return nil
+}
+
+// payloadIdentity is the serial_number and device_id_source the payload
+// carries. A run inside a WSL distro identifies itself by its host + distro
+// pair; otherwise it is the machine identity and the resolved source.
+func payloadIdentity(dev model.Device, wslGuest *model.WSLGuest) (identity, source string) {
+	if wslGuest != nil {
+		return wslguest.DeviceID(wslGuest.HostDeviceID, wslGuest.DistroID), "wsl_guest"
+	}
+	return dev.SerialNumber, dev.DeviceIDSource
 }
 
 // recordNix remembers whether this upload found Nix, in delta and

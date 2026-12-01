@@ -1,0 +1,265 @@
+package telemetry
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/step-security/dev-machine-guard/internal/cli"
+	"github.com/step-security/dev-machine-guard/internal/device"
+	"github.com/step-security/dev-machine-guard/internal/executor"
+	"github.com/step-security/dev-machine-guard/internal/lock"
+	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/progress"
+	"github.com/step-security/dev-machine-guard/internal/rungate"
+)
+
+// uploadBackend is a fake backend plus S3 that records every payload PUT, in
+// order, and can refuse the PUT of chosen checkpoints.
+type uploadBackend struct {
+	mu       sync.Mutex
+	payloads []map[string]json.RawMessage
+	// failSeq makes the S3 PUT of a partial upload with this checkpoint_seq
+	// fail on every attempt. 0 fails nothing.
+	failSeq int
+}
+
+func (b *uploadBackend) start(t *testing.T) {
+	t.Helper()
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			t.Errorf("PUT body is not gzip: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var p map[string]json.RawMessage
+		if err := json.NewDecoder(zr).Decode(&p); err != nil {
+			t.Errorf("PUT body is not a payload: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		b.mu.Lock()
+		fail := b.failSeq != 0 && string(p["partial"]) == "true" && string(p["checkpoint_seq"]) == jsonInt(b.failSeq)
+		if !fail {
+			b.payloads = append(b.payloads, p)
+		}
+		b.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("x-amz-request-id", "TESTREQID000000")
+		w.Header().Set("x-amz-id-2", "test-id-2")
+	}))
+	t.Cleanup(s3.Close)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/telemetry/upload-url"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"upload_url": s3.URL + "/put", "s3_key": "k"})
+		case strings.HasSuffix(r.URL.Path, "/telemetry/process-uploaded"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "processed"})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	withTestConfig(t, backend.URL)
+}
+
+func jsonInt(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+func (b *uploadBackend) uploads() []map[string]json.RawMessage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.payloads)
+}
+
+// runContainerScan drives the production scan against a mock Linux machine
+// with the given container environment, uploading to the fake backend.
+func runContainerScan(t *testing.T, startID, partialUploads, firstScan string) error {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("STEPSECURITY_HOME", dir)
+	t.Setenv("STEPSEC_MAX_SCAN_DURATION", "30s")
+	t.Setenv(model.EnvContainerStartID, startID)
+	t.Setenv(model.EnvContainerPartialUploads, partialUploads)
+	t.Setenv(model.EnvContainerFirstScan, firstScan)
+	// Every boundary is due, so the cap decides how many go.
+	t.Setenv(envCheckpointFirstAfter, "0")
+	t.Setenv(envCheckpointInterval, "0")
+	t.Cleanup(rungate.SetStatePathForTest(filepath.Join(dir, "last-run.json")))
+	device.ResetIDCache()
+	t.Cleanup(device.ResetIDCache)
+	t.Cleanup(lock.SetTargetForTest(filepath.Join(dir, "scanner.lock")))
+	m := executor.NewMock()
+	m.SetGOOS(model.PlatformLinux)
+	m.SetUsername("test-user")
+	m.SetHomeDir(dir)
+	m.SetFile("/sys/class/dmi/id/product_serial", []byte("HW-123"))
+	off := false
+	cfg := &cli.Config{SearchDirs: []string{dir}, EnableNPMScan: &off, EnableBrewScan: &off, EnablePythonScan: &off, DeltaScanEnabled: true}
+	return Run(m, progress.NewNoop(), cfg)
+}
+
+func sectionsOf(t *testing.T, p map[string]json.RawMessage) []string {
+	t.Helper()
+	var s []string
+	if raw, ok := p["completed_sections"]; ok {
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+// The first scan of a container run with the capability sends up to 4
+// cumulative checkpoints, then the final upload with the next seq.
+func TestRun_FirstContainerScanSendsCheckpoints(t *testing.T) {
+	withFastBackoff(t)
+	b := &uploadBackend{}
+	b.start(t)
+	if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ups := b.uploads()
+	if len(ups) != defaultCheckpointMax+1 {
+		t.Fatalf("got %d uploads, want %d checkpoints and the final", len(ups), defaultCheckpointMax)
+	}
+	var prev []string
+	for i, p := range ups {
+		if got := string(p["checkpoint_seq"]); got != jsonInt(i+1) {
+			t.Errorf("upload %d: checkpoint_seq %s, want %d", i, got, i+1)
+		}
+		if got := string(p["start_id"]); got != `"`+testStartID+`"` {
+			t.Errorf("upload %d: start_id %s", i, got)
+		}
+		// Delta is off for a checkpointing scan: every upload is a full snapshot.
+		if _, ok := p["payload_schema_version"]; ok {
+			t.Errorf("upload %d is a delta payload", i)
+		}
+		if string(p["device_id"]) == `""` || string(p["customer_id"]) != `"test-customer"` {
+			t.Errorf("upload %d: identity device_id=%s customer_id=%s", i, p["device_id"], p["customer_id"])
+		}
+		final := i == len(ups)-1
+		if final {
+			for _, key := range []string{"partial", "completed_sections", "partial_reason"} {
+				if _, ok := p[key]; ok {
+					t.Errorf("final upload carries %s", key)
+				}
+			}
+			continue
+		}
+		if string(p["partial"]) != "true" || string(p["partial_reason"]) != `"checkpoint"` {
+			t.Errorf("checkpoint %d: partial=%s reason=%s", i, p["partial"], p["partial_reason"])
+		}
+		sections := sectionsOf(t, p)
+		if len(sections) <= len(prev) || !slices.Equal(sections[:len(prev)], prev) {
+			t.Errorf("checkpoint %d sections %v do not extend %v", i, sections, prev)
+		}
+		prev = sections
+		// Cumulative content: every completed section is sent, and holds what
+		// the final upload holds for it. On this mock machine the detectors
+		// find nothing, so a section may be null, as in the final upload.
+		for _, section := range sections {
+			key := map[string]string{
+				"ide_scan": "ide_installations", "extension_scan": "ide_extensions",
+				"ai_tools_scan": "ai_agents", "syspkg_scan": "system_package_scans",
+			}[section]
+			if key == "" {
+				continue
+			}
+			if raw, ok := p[key]; !ok || string(raw) != string(ups[len(ups)-1][key]) {
+				t.Errorf("checkpoint %d lists %s: %s = %s, final has %s", i, section, key, raw, ups[len(ups)-1][key])
+			}
+		}
+		// A section that has not finished is not sent.
+		if !slices.Contains(sections, "go_scan") {
+			if _, ok := p["go_inventory"]; ok {
+				t.Errorf("checkpoint %d carries go_inventory before go_scan finished", i)
+			}
+		}
+		if _, ok := p["execution_logs"]; !ok {
+			t.Errorf("checkpoint %d has no execution_logs", i)
+		}
+	}
+	if want := []string{"ide_scan", "extension_scan", "ai_tools_scan", "syspkg_scan"}; !slices.Equal(prev, want) {
+		t.Errorf("last checkpoint sections %v, want %v", prev, want)
+	}
+}
+
+// Later scans, host scans and scans without the capability upload once, with
+// no checkpoint field, exactly as before.
+func TestRun_NoCheckpointsOutsideFirstContainerScan(t *testing.T) {
+	for _, tc := range []struct {
+		name, startID, partial, first string
+	}{
+		{"later scan of the run", testStartID, "1", ""},
+		{"host scan", "", "", ""},
+		{"host scan with stray flags", "", "1", "1"},
+		{"container without the capability", testStartID, "", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastBackoff(t)
+			b := &uploadBackend{}
+			b.start(t)
+			if err := runContainerScan(t, tc.startID, tc.partial, tc.first); err != nil {
+				t.Fatal(err)
+			}
+			ups := b.uploads()
+			if len(ups) != 1 {
+				t.Fatalf("got %d uploads, want 1", len(ups))
+			}
+			for _, key := range []string{"partial", "completed_sections", "partial_reason", "checkpoint_seq"} {
+				if _, ok := ups[0][key]; ok {
+					t.Errorf("upload carries %s", key)
+				}
+			}
+			// The delta protocol is untouched: this run's backend opt-in still
+			// produces a delta payload.
+			if _, ok := ups[0]["payload_schema_version"]; !ok {
+				t.Error("delta-enabled scan lost payload_schema_version")
+			}
+		})
+	}
+}
+
+// A checkpoint whose upload fails does not fail the scan, and the final
+// upload is complete and carries the next seq.
+func TestRun_FailedCheckpointDoesNotFailTheScan(t *testing.T) {
+	withFastBackoff(t)
+	b := &uploadBackend{failSeq: 1}
+	b.start(t)
+	if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+		t.Fatalf("scan failed after a failed checkpoint: %v", err)
+	}
+	ups := b.uploads()
+	if len(ups) != defaultCheckpointMax {
+		t.Fatalf("got %d stored uploads, want %d (checkpoint 1 refused)", len(ups), defaultCheckpointMax)
+	}
+	for i, p := range ups {
+		if got := string(p["checkpoint_seq"]); got != jsonInt(i+2) {
+			t.Errorf("upload %d: checkpoint_seq %s, want %d", i, got, i+2)
+		}
+	}
+	final := ups[len(ups)-1]
+	if _, ok := final["partial"]; ok {
+		t.Error("final upload is partial")
+	}
+	for _, key := range []string{"ide_installations", "ide_extensions", "ai_agents", "mcp_configs", "system_package_scans", "go_inventory", "swift_inventory", "npmrc_audit"} {
+		if _, ok := final[key]; !ok {
+			t.Errorf("final upload lacks %s", key)
+		}
+	}
+}

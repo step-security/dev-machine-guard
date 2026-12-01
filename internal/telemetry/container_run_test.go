@@ -214,10 +214,11 @@ func TestRun_PayloadCarriesStartIDInContainerMode(t *testing.T) {
 				if got := string(raw["start_id"]); got != `"`+tc.startID+`"` {
 					t.Errorf("payload start_id = %s, want %q", got, tc.startID)
 				}
-				// No partial upload is sent yet: only start_id is new.
+				// The local dump never checkpoints (and this is not marked as
+				// the run's first scan): only start_id is new.
 				for _, key := range containerRunKeys[1:] {
 					if _, ok := raw[key]; ok {
-						t.Errorf("final payload carries %s before checkpoints exist", key)
+						t.Errorf("local dump carries %s", key)
 					}
 				}
 			}
