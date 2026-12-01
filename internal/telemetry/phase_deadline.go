@@ -121,4 +121,7 @@ func endPhase(phaseCtx context.Context, cancel context.CancelFunc,
 		log.Progress("system slept about %s during phase %s; reported durations exclude sleep",
 			(time.Duration(pc.SleptMs) * time.Millisecond).Round(time.Second), name)
 	}
+	if afterPhaseHook != nil {
+		afterPhaseHook(name)
+	}
 }

@@ -53,4 +53,20 @@ const (
 	// EnvContainerFirstScan is "1" on the first scan child of a worker run
 	// and "" on later ones. Checkpoint uploads happen only on the first scan.
 	EnvContainerFirstScan = "STEPSEC_CONTAINER_FIRST_SCAN"
+	// EnvContainerFlushBudget is how long a signalled scan has to upload
+	// what it collected before the worker kills it (Go duration). The worker
+	// reads it from its own environment, defaulting to 5s, and passes the
+	// value it uses to the scan child.
+	EnvContainerFlushBudget = "STEPSEC_CONTAINER_FLUSH_BUDGET"
+	// EnvContainerStopReasonFile names a file the worker writes the stop
+	// reason ("stop_command" or "signal:<NAME>") to before it sends SIGTERM
+	// to the scan child, so the child's partial upload carries the worker's
+	// reason rather than only the signal it received itself.
+	EnvContainerStopReasonFile = "STEPSEC_CONTAINER_STOP_REASON_FILE"
+)
+
+// Stop reasons carried by the lifecycle stop event and by partial_reason.
+const (
+	StopReasonCommand      = "stop_command"
+	StopReasonSignalPrefix = "signal:"
 )

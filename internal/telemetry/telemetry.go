@@ -11,11 +11,9 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/bgpriority"
@@ -229,6 +227,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		defer cancelDeadline()
 		log.Debug("scan deadline armed: %s", d)
 	}
+	// cancelScan stops the scan body when a signal flush takes over (see
+	// signal_flush.go). The final upload roots on runCtx and is unaffected.
+	ctx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
 
 	startTime := time.Now()
 
@@ -401,16 +403,72 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// still records a failure row and fires the Slack alert before exit.
 	// Go's default signal disposition terminates the process without running
 	// defers, which would silently drop the signal — we intercept it here.
+	//
+	// A container scan whose run has the partial_uploads capability first
+	// uploads what it collected (flushCP is set once the scan knows that);
+	// see signal_flush.go. Every other scan uploads nothing, as before.
+	var flushCP atomic.Pointer[checkpointer]
+	var flushInvalidatesDelta, flushing atomic.Bool
+	flushDone := make(chan struct{}) // closed only when exitProcess returns (tests)
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	stopSignals := notifySignals(sigCh)
 	sigHandlerDone := make(chan struct{})
+	// flushOnSignal uploads the collected sections within the flush budget,
+	// then reports the run cancelled. It returns false when the final
+	// upload was already under way and finished within the budget: the scan
+	// then ends normally.
+	flushOnSignal := func(fcp *checkpointer, sig os.Signal) bool {
+		reason := signalReason(sig)
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), flushBudget())
+		defer cancelFlush()
+		// Close the checkpointer before cancelling, so a phase cut short by
+		// the cancel is never listed as complete.
+		p := fcp.flush(reason)
+		if p != nil {
+			flushing.Store(true)
+		}
+		cancelScan()
+		if p == nil {
+			fmt.Fprintf(os.Stderr, "\n[cancel] received %s during the final upload, waiting for it\n", signalName(sig))
+			select {
+			case <-sigHandlerDone:
+				return false
+			case <-flushCtx.Done():
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "\n[cancel] received %s, uploading %d completed section(s) (%s) before exit\n",
+				signalName(sig), len(p.CompletedSections), reason)
+			if flushInvalidatesDelta.Load() {
+				// The delta baseline must not outlive an upload it did not plan.
+				if err := state.Invalidate(paths.ScanStateFile()); err != nil {
+					log.Warn("scan-state: could not invalidate before the signal upload (%v), proceeding", err)
+				}
+			}
+			if err := fcp.upload(flushCtx, p); err != nil {
+				log.Warn("signal upload %d failed: %v", p.CheckpointSeq, err)
+			} else {
+				log.Progress("Signal upload %d done", p.CheckpointSeq)
+			}
+		}
+		if reportedFailed.CompareAndSwap(false, true) {
+			reportRunStatus(flushCtx, log, executionID, deviceID, runStatusFailed, fmt.Sprintf("%s: %s", runStatusCancelled, sig), invocationMethod)
+		}
+		return true
+	}
 	go func() {
 		select {
 		case sig := <-sigCh:
-			fmt.Fprintf(os.Stderr, "\n[cancel] received %s, reporting failure before exit\n", sig)
-			reportFailedOnce(fmt.Sprintf("%s: %s", runStatusCancelled, sig))
+			if fcp := flushCP.Load(); fcp != nil {
+				if !flushOnSignal(fcp, sig) {
+					return
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "\n[cancel] received %s, reporting failure before exit\n", sig)
+				reportFailedOnce(fmt.Sprintf("%s: %s", runStatusCancelled, sig))
+			}
 			// The OS drops the instance lock on exit.
-			os.Exit(130) // conventional exit code for SIGINT
+			exitProcess(130) // conventional exit code for SIGINT
+			close(flushDone)
 		case <-sigHandlerDone:
 			return
 		}
@@ -424,8 +482,13 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	defer func() {
 		// Stop the signal goroutine so it doesn't leak between test runs /
 		// subsequent invocations in long-running processes.
-		signal.Stop(sigCh)
+		stopSignals()
 		close(sigHandlerDone)
+		// A signal upload in flight ends the process itself; returning now
+		// could exit before it lands.
+		if flushing.Load() {
+			<-flushDone
+		}
 
 		if r := recover(); r != nil {
 			err = fmt.Errorf("%w: %v", ErrPanic, r)
@@ -629,9 +692,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 
 	// Checkpoint uploads: only on the first scan of a container run whose
 	// backend accepts partial uploads, and never in the local-dump dev mode.
-	// cp stays nil otherwise, and every cp call below is then a no-op.
+	// A later scan of such a run gets a flush-only checkpointer, which sends
+	// nothing unless a signal arrives. cp stays nil otherwise, and every cp
+	// call below is then a no-op.
 	var cp *checkpointer
-	if checkpointsAllowed() && cfg.TelemetryOutFile == "" {
+	if partialUploadsAllowed() && cfg.TelemetryOutFile == "" {
 		cpIdentity, cpIdentitySource := payloadIdentity(dev, wslGuest)
 		cp = &checkpointer{
 			log:     log,
@@ -669,9 +734,14 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 				}
 				return err
 			},
+			flushOnly: !checkpointsAllowed(),
 		}
-		log.Debug("checkpoints armed: first after %s, then every %s, at most %d",
-			cp.cadence.firstAfter, cp.cadence.interval, cp.cadence.max)
+		if cp.flushOnly {
+			log.Debug("checkpoints off for a later scan of the run; a signal uploads the completed sections")
+		} else {
+			log.Debug("checkpoints armed: first after %s, then every %s, at most %d",
+				cp.cadence.firstAfter, cp.cadence.interval, cp.cadence.max)
+		}
 	}
 
 	// Delta requires this run's backend opt-in; there are no local overrides.
@@ -682,7 +752,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	var scanState *state.State
 	var scanStatePath string
 	var scanStateFullSync bool
-	if cp != nil {
+	if cp != nil && !cp.flushOnly {
 		log.Debug("scan-state: checkpoints on, using full-snapshot uploads for this scan")
 		if err := state.Invalidate(paths.ScanStateFile()); err != nil {
 			log.Warn("scan-state: could not invalidate before checkpoint uploads (%v), proceeding", err)
@@ -702,6 +772,15 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	} else {
 		log.Debug("scan-state: using legacy full-snapshot uploads")
 	}
+	if cp != nil && scanState != nil {
+		// A delta scan lists only the node and python projects that changed
+		// since the last upload, so a signal upload, which is a full snapshot,
+		// must not carry them: the backend would take every unchanged project
+		// as removed. The other sections are complete in either mode.
+		cp.withhold("node_scan", "python_scan")
+		flushInvalidatesDelta.Store(true)
+	}
+	flushCP.Store(cp)
 
 	// Report "started" now that we have a device_id. Once the backend has
 	// it, mark the bootstrap's run record (self-update health, spec §4).
@@ -1705,6 +1784,12 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// data still ships when the scan deadline trips earlier. We still
 	// apply the per-phase telemetry_upload budget on top so the upload
 	// itself cannot wedge the agent indefinitely.
+	if !cp.claimFinal() {
+		// A signal took this scan's last upload; the signal goroutine ends
+		// the process once it lands.
+		<-flushDone
+		return errSignalFlushed
+	}
 	phaseCtx, phaseCancel = startPhase(runCtx, tracker, "telemetry_upload")
 	log.Progress("Requesting upload URL from backend...")
 	ingest, uploadErr := uploadToS3(phaseCtx, log, payload, executionID, tracker, capture)

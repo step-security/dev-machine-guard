@@ -30,6 +30,8 @@ type uploadBackend struct {
 	// failSeq makes the S3 PUT of a partial upload with this checkpoint_seq
 	// fail on every attempt. 0 fails nothing.
 	failSeq int
+	// statuses holds every run-status body posted, in order.
+	statuses []runStatusBody
 }
 
 func (b *uploadBackend) start(t *testing.T) {
@@ -68,6 +70,13 @@ func (b *uploadBackend) start(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"upload_url": s3.URL + "/put", "s3_key": "k"})
 		case strings.HasSuffix(r.URL.Path, "/telemetry/process-uploaded"):
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "processed"})
+		case strings.HasSuffix(r.URL.Path, "/telemetry/run-status"):
+			var body runStatusBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			b.mu.Lock()
+			b.statuses = append(b.statuses, body)
+			b.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
 		default:
 			w.WriteHeader(http.StatusOK)
 		}

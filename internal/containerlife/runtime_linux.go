@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -310,8 +311,14 @@ func (r *runtime) control(command string, timeout time.Duration) error {
 	}
 	return nil
 }
-func (r *runtime) event(kind string) error {
+func (r *runtime) event(kind string) error { return r.send(kind, "") }
+
+// send posts one lifecycle event. reason is sent only on a stop.
+func (r *runtime) send(kind, reason string) error {
 	req := model.ContainerLifecycleEvent{DeviceID: r.state.DeviceID, Event: kind, Generation: r.state.Generation, Sequence: r.state.Sequence}
+	if kind == "stop" {
+		req.Reason = reason
+	}
 	if kind == "start" {
 		req.StartID = r.state.StartID
 		req.Metadata = r.metadata
@@ -408,6 +415,42 @@ func scanEnv(id scanIdentity, firstScan bool) map[string]string {
 		model.EnvContainerFirstScan:      first,
 	}
 }
+
+// Flush budget (spec Behavior 3): how long a scan child gets to upload what
+// it collected after the worker is told to stop. Overridden like the
+// checkpoint cadence, from the environment, and passed on to the child.
+const (
+	defaultFlushBudget = 5 * time.Second
+	// maxFlushBudget keeps "container stop" inside its 35s control timeout:
+	// the budget, the child's exit, and a stop event with its retries.
+	maxFlushBudget = 15 * time.Second
+	// flushExitGrace is how long past the budget the worker waits for the
+	// killed child before it sends stop anyway.
+	flushExitGrace = 500 * time.Millisecond
+)
+
+// flushBudget resolves the flush budget from the environment. An
+// unparseable or non-positive value is ignored, as with the cadence.
+func flushBudget() time.Duration {
+	budget := defaultFlushBudget
+	if v := strings.TrimSpace(os.Getenv(model.EnvContainerFlushBudget)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			budget = d
+		}
+	}
+	return min(budget, maxFlushBudget)
+}
+
+func (r *runtime) stopReasonPath() string { return filepath.Join(r.dir, "stop-reason") }
+
+// signalReason is the stop reason for a signal: "signal:SIGTERM".
+func signalReason(sig os.Signal) string {
+	name := sig.String()
+	if s, ok := sig.(unix.Signal); ok {
+		name = unix.SignalName(s)
+	}
+	return model.StopReasonSignalPrefix + name
+}
 func (r *runtime) run() (runErr error) {
 	f, err := r.acquire("runtime.lock")
 	if err != nil {
@@ -438,6 +481,14 @@ func (r *runtime) run() (runErr error) {
 	if err = r.event("start"); err != nil {
 		return err
 	}
+	// From here a SIGTERM or SIGINT flushes the scan and sends stop. Taken
+	// before the control socket exists, so a worker that answers ping
+	// handles signals.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, unix.SIGTERM, unix.SIGINT)
+	defer signal.Stop(signals)
+	budget := flushBudget()
+	_ = os.Remove(r.stopReasonPath())
 	// Only the lock owner may replace a stale socket from a previous process.
 	if err = os.Remove(r.socketPath()); err != nil && !os.IsNotExist(err) {
 		return err
@@ -506,6 +557,10 @@ func (r *runtime) run() (runErr error) {
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// flush is closed when the worker is told to stop: the running scan gets
+	// SIGTERM and the flush budget to upload what it has, and no new scan
+	// starts.
+	flush := make(chan struct{})
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
@@ -525,18 +580,36 @@ func (r *runtime) run() (runErr error) {
 				select {
 				case <-ctx.Done():
 					return
+				case <-flush:
+					return
 				case <-time.After(time.Second):
 				}
 				continue
 			}
 			firstScan := id.startID != lastStartID
 			lastStartID = id.startID
-			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, scanEnv(id, firstScan), r.binary, "send-telemetry", "--config", r.configPath())
+			select {
+			case <-flush:
+				return
+			default:
+			}
+			env := scanEnv(id, firstScan)
+			env[model.EnvContainerFlushBudget] = budget.String()
+			env[model.EnvContainerStopReasonFile] = r.stopReasonPath()
+			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnvGraceful(ctx, 30*time.Minute, env, flush, budget, r.binary, "send-telemetry", "--config", r.configPath())
+			select {
+			case <-flush:
+				// Stopped by the worker: exit 130 after its upload is expected.
+				return
+			default:
+			}
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}
 			select {
 			case <-ctx.Done():
+				return
+			case <-flush:
 				return
 			case <-time.After(interval):
 			}
@@ -548,18 +621,18 @@ func (r *runtime) run() (runErr error) {
 	for {
 		select {
 		case c := <-stop:
-			cancel()
-			<-scanDone
-			r.state.Sequence++
-			r.state.Stopped = true
-			r.saveRunning()
-			if err = r.event("stop"); err != nil {
+			err = r.stop(model.StopReasonCommand, flush, scanDone, budget)
+			if err != nil {
 				_, _ = fmt.Fprintln(c, err)
 			} else {
 				_, _ = fmt.Fprintln(c, "ok")
 			}
 			_ = c.Close()
 			return err
+		case sig := <-signals:
+			reason := signalReason(sig)
+			r.logError("container worker stopping: %s", reason)
+			return r.stop(reason, flush, scanDone, budget)
 		case <-ticker.C:
 			if r.state.Generation == 0 {
 				// A re-enrolment whose start did not land: retry it before any heartbeat.
@@ -577,6 +650,29 @@ func (r *runtime) run() (runErr error) {
 			}
 		}
 	}
+}
+
+// stop ends the run: the running scan, if any, gets SIGTERM and up to the
+// flush budget to upload what it collected (the executor kills it after
+// that), then the lifecycle stop goes out with reason. The reason is written
+// for the scan child first, so its partial upload carries the same one.
+func (r *runtime) stop(reason string, flush chan struct{}, scanDone <-chan struct{}, budget time.Duration) error {
+	if err := os.WriteFile(r.stopReasonPath(), []byte(reason+"\n"), 0600); err != nil {
+		r.logError("container stop: could not record the stop reason for the scan: %v", err)
+	}
+	close(flush)
+	timer := time.NewTimer(budget + flushExitGrace)
+	select {
+	case <-scanDone:
+	case <-timer.C:
+		r.logError("container stop: the scan did not exit within the %s flush budget; sending stop without it", budget)
+	}
+	timer.Stop()
+	_ = os.Remove(r.stopReasonPath())
+	r.state.Sequence++
+	r.state.Stopped = true
+	r.saveRunning()
+	return r.send("stop", reason)
 }
 
 func newDeviceID() string { return "container-" + uuid.NewString() }

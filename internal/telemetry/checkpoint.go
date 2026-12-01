@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/model"
@@ -110,8 +111,12 @@ func checkpointDurationFromEnv(name string, def time.Duration) time.Duration {
 // checkpoint at the phase boundaries the cadence allows. It runs on the scan
 // goroutine, so a checkpoint finishes before the next phase starts and can
 // never overlap the final upload. A nil checkpointer is valid and does
-// nothing: host scans, later scans and scans without the capability hold nil,
-// so their scan and payload are unchanged.
+// nothing: host scans and scans without the capability hold nil, so their
+// scan and payload are unchanged.
+//
+// A later scan of the run holds a flush-only checkpointer: it sends no
+// checkpoints and its final upload is unchanged, but it collects the
+// finished sections so that a signal can upload them (see flush).
 type checkpointer struct {
 	log     *progress.Logger
 	now     func() time.Time
@@ -122,11 +127,34 @@ type checkpointer struct {
 	header func(*Payload)
 	// upload sends one payload; production uses uploadToS3.
 	upload func(context.Context, *Payload) error
+	// flushOnly marks a later scan of the run: no checkpoints, and the final
+	// upload carries no checkpoint_seq, as before.
+	flushOnly bool
+	// withheld names sections that are never collected, because their
+	// results in this scan are not a complete snapshot (see withhold).
+	withheld []string
 
+	// mu guards everything below between the scan goroutine and a signal
+	// flush on the signal goroutine.
+	mu       sync.Mutex
 	acc      Payload  // section fields of every completed section
 	sections []string // completed_sections, in completion order
 	sent     int      // checkpoints attempted; also the last checkpoint_seq used
 	last     time.Time
+	// closed is set once the scan's last upload is taken, by a signal flush
+	// or by the final upload, whichever comes first. Nothing is collected
+	// or checkpointed after it.
+	closed bool
+}
+
+// withhold keeps sections out of every partial upload of this scan. A delta
+// scan lists only the node and python projects that changed since the last
+// upload, so a full snapshot of them would make every unchanged project look
+// removed. Call it before the scan's first phase.
+func (c *checkpointer) withhold(sections ...string) {
+	if c != nil {
+		c.withheld = append(c.withheld, sections...)
+	}
 }
 
 // complete records finished sections and their results, then sends a
@@ -138,15 +166,27 @@ func (c *checkpointer) complete(ctx context.Context, fill func(*Payload), sectio
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	if c.closed || slices.ContainsFunc(sections, func(s string) bool { return slices.Contains(c.withheld, s) }) {
+		c.mu.Unlock()
+		return
+	}
 	fill(&c.acc)
 	c.sections = append(c.sections, sections...)
-	if c.due() {
-		c.send(ctx)
+	var p *Payload
+	// A cancelled scan (deadline, shutdown) is about to upload anyway; a
+	// checkpoint now would only delay that.
+	if c.due() && ctx.Err() == nil {
+		p = c.partialPayload(partialReasonCheckpoint)
+	}
+	c.mu.Unlock()
+	if p != nil {
+		c.send(ctx, p)
 	}
 }
 
 func (c *checkpointer) due() bool {
-	if c.sent >= c.cadence.max {
+	if c.flushOnly || c.sent >= c.cadence.max {
 		return false
 	}
 	now := c.now()
@@ -158,7 +198,7 @@ func (c *checkpointer) due() bool {
 
 // partialPayload is the accumulated payload marked partial, with the next
 // checkpoint_seq. Section slices are shared with the scan, which does not
-// modify a section after its phase has ended.
+// modify a section after its phase has ended. The caller holds mu.
 func (c *checkpointer) partialPayload(reason string) *Payload {
 	c.sent++
 	p := c.acc
@@ -170,19 +210,16 @@ func (c *checkpointer) partialPayload(reason string) *Payload {
 	return &p
 }
 
-func (c *checkpointer) send(ctx context.Context) {
-	// A cancelled scan (deadline, shutdown) is about to upload anyway; a
-	// checkpoint now would only delay that.
-	if ctx.Err() != nil {
-		return
-	}
-	p := c.partialPayload(partialReasonCheckpoint)
+// send uploads one checkpoint on the scan goroutine.
+func (c *checkpointer) send(ctx context.Context, p *Payload) {
 	c.log.Progress("Checkpoint %d: uploading %d completed section(s) (%s)...",
 		p.CheckpointSeq, len(p.CompletedSections), strings.Join(p.CompletedSections, ", "))
 	upCtx, cancel := context.WithTimeout(ctx, checkpointUploadBudget)
 	err := c.upload(upCtx, p)
 	cancel()
+	c.mu.Lock()
 	c.last = c.now()
+	c.mu.Unlock()
 	if err != nil {
 		c.log.Warn("checkpoint %d upload failed, the scan continues: %v", p.CheckpointSeq, err)
 		return
@@ -190,13 +227,45 @@ func (c *checkpointer) send(ctx context.Context) {
 	c.log.Progress("Checkpoint %d uploaded", p.CheckpointSeq)
 }
 
+// flush takes the scan's last upload for a signal: it closes the
+// checkpointer, so a phase interrupted by the signal is never listed as
+// complete, and returns what was collected, marked partial with reason and
+// the next checkpoint_seq. It returns nil when the final upload has already
+// been claimed. Call it before cancelling the scan.
+func (c *checkpointer) flush(reason string) *Payload {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	return c.partialPayload(reason)
+}
+
+// claimFinal reports whether the final upload may go: false when a signal
+// flush took the scan's last upload. A nil checkpointer always allows it.
+func (c *checkpointer) claimFinal() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.closed = true
+	return true
+}
+
 // finalSeq is the checkpoint_seq of the final upload: one past the last
 // checkpoint attempted, failed ones included, since a failed upload may still
 // have landed. 0 (omitted) when the scan sends no checkpoints.
 func (c *checkpointer) finalSeq() int {
-	if c == nil {
+	if c == nil || c.flushOnly {
 		return 0
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.sent + 1
 }
 
