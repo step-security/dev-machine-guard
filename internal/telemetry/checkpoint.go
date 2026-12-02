@@ -198,7 +198,9 @@ func (c *checkpointer) due() bool {
 
 // partialPayload is the accumulated payload marked partial, with the next
 // checkpoint_seq. Section slices are shared with the scan, which does not
-// modify a section after its phase has ended. The caller holds mu.
+// modify a section after its phase has ended; a section a later phase does
+// modify (agent skills, see agentSkillsSection) is copied when it is
+// recorded. The caller holds mu.
 func (c *checkpointer) partialPayload(reason string) *Payload {
 	c.sent++
 	p := c.acc

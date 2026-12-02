@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -286,5 +287,36 @@ func TestCheckpointCadenceFromEnv(t *testing.T) {
 				t.Errorf("cadence %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The plugins phase writes each skill's Usage in place after the skills
+// section is recorded, while a signal upload may be marshalling the
+// accumulator on another goroutine. The recorded section must be a copy: run
+// under -race, sharing the scan's array is reported as a data race.
+func TestAgentSkillsSectionIsNotSharedWithTheScan(t *testing.T) {
+	clock := &manualClock{t: time.Unix(1_700_000_000, 0)}
+	c, _ := newTestCheckpointer(clock, checkpointCadence{max: 0}, nil)
+	skills := make([]model.AgentSkill, 64)
+	for i := range skills {
+		skills[i].SkillName = "test-skill"
+	}
+	c.complete(context.Background(), func(p *Payload) { p.AgentSkills = agentSkillsSection(skills) }, "agent_skills_scan")
+
+	marshalled := make(chan error, 1)
+	go func() {
+		p := c.flush("signal:SIGTERM")
+		_, err := json.Marshal(p)
+		marshalled <- err
+	}()
+	// What associateSkillUsage does, on the scan goroutine.
+	for i := range skills {
+		skills[i].Usage = &model.SkillUsage{Availability: "available"}
+	}
+	if err := <-marshalled; err != nil {
+		t.Fatal(err)
+	}
+	if &c.acc.AgentSkills[0] == &skills[0] {
+		t.Fatal("the recorded skills section shares the scan's array")
 	}
 }

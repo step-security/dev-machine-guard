@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1381,7 +1382,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_skills_scan")
 	postPhase()
-	cp.complete(ctx, func(p *Payload) { p.AgentSkills, p.AgentSkillScan = agentSkills, agentSkillScan }, "agent_skills_scan")
+	cp.complete(ctx, func(p *Payload) {
+		p.AgentSkills, p.AgentSkillScan = agentSkillsSection(agentSkills), agentSkillScan
+	}, "agent_skills_scan")
 
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "agent_plugins_scan")
 	log.Progress("Collecting agent plugins...")
@@ -1396,6 +1399,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	cp.complete(ctx, func(p *Payload) {
 		p.MCPConfigs = mcpConfigs
 		p.AgentPlugins = skillsResult.Plugins
+		// The plugins phase set each skill's usage; uploads from here on carry it.
+		p.AgentSkills = agentSkillsSection(skillsResult.Skills)
 	}, "mcp_config_scan", "agent_plugins_scan")
 
 	// Credential-location inventory — where this machine's developer tools keep
@@ -1927,6 +1932,14 @@ func totalSystemPackagesCount(scans []model.SystemPackageScanResult) int {
 		total += s.PackagesCount
 	}
 	return total
+}
+
+// agentSkillsSection is the agent_skills_scan section as the checkpointer
+// keeps it: a copy of the skill elements. The plugins phase that follows
+// writes each skill's Usage in place (associateSkillUsage), while a signal
+// upload may be marshalling the section on another goroutine.
+func agentSkillsSection(skills []model.AgentSkill) []model.AgentSkill {
+	return slices.Clone(skills)
 }
 
 // collectProjectRoots flattens the enterprise node and python project lists
