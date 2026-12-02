@@ -164,9 +164,9 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	r := runtime{dir: abs, binary: binary, client: &http.Client{Timeout: 5 * time.Second}}
+	r := runtime{dir: abs, binary: binary, client: &http.Client{Timeout: lifecycleRequestTimeout}}
 	if args[0] == "stop" {
-		return r.control("stop", 35*time.Second)
+		return r.control("stop", controlTimeout)
 	}
 	if args[0] == "run" {
 		return r.run()
@@ -315,10 +315,16 @@ func (r *runtime) control(command string, timeout time.Duration) error {
 	}
 	return nil
 }
-func (r *runtime) event(kind string) error { return r.send(kind, "") }
+func (r *runtime) event(kind string) error { return r.eventContext(context.Background(), kind) }
 
-// send posts one lifecycle event. reason is sent only on a stop.
-func (r *runtime) send(kind, reason string) error {
+// eventContext posts one lifecycle event that ctx can abandon, with its retries.
+func (r *runtime) eventContext(ctx context.Context, kind string) error {
+	return r.send(ctx, kind, "")
+}
+
+// send posts one lifecycle event. reason is sent only on a stop. A done ctx
+// ends the request in flight and any retry still to come.
+func (r *runtime) send(ctx context.Context, kind, reason string) error {
 	req := model.ContainerLifecycleEvent{DeviceID: r.state.DeviceID, Event: kind, Generation: r.state.Generation, Sequence: r.state.Sequence}
 	if kind == "stop" {
 		req.Reason = reason
@@ -333,8 +339,11 @@ func (r *runtime) send(kind, reason string) error {
 		return err
 	}
 	url := strings.TrimRight(r.cfg.APIEndpoint, "/") + "/v1/" + r.cfg.CustomerID + "/developer-mdm-agent/container-lifecycle"
-	for attempt := 0; attempt < 3; attempt++ {
-		request, e := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+	for attempt := 0; attempt < lifecycleAttempts; attempt++ {
+		if attempt > 0 && ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		request, e := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 		if e != nil {
 			return e
 		}
@@ -424,13 +433,34 @@ func scanEnv(id scanIdentity, firstScan bool) map[string]string {
 	}
 }
 
+// Shutdown timing. "container stop" waits controlTimeout for the worker's
+// answer, and the worker holds the control connection open as long. The whole
+// shutdown runs against one deadline, controlReplyMargin before that, so the
+// answer is written before either side gives up: an in-flight heartbeat or
+// start is abandoned as soon as a stop is requested, the flush wait leaves
+// stopReportReserve for the stop event, and the stop event ends at the deadline.
+const (
+	controlTimeout          = 35 * time.Second
+	controlReplyMargin      = 2 * time.Second
+	lifecycleRequestTimeout = 5 * time.Second
+	lifecycleAttempts       = 3
+	// stopReportReserve is the longest the stop event takes with its retries.
+	stopReportReserve = lifecycleAttempts * lifecycleRequestTimeout
+)
+
+// shutdownWorstCase is the longest a stop takes once the worker loop has it:
+// the flush wait, then the stop event with every retry timing out.
+func shutdownWorstCase(budget time.Duration) time.Duration {
+	return budget + flushExitGrace + stopReportReserve
+}
+
 // Flush budget (spec Behavior 3): how long a scan child gets to upload what
 // it collected after the worker is told to stop. Overridden like the
 // checkpoint cadence, from the environment, and passed on to the child.
 const (
 	defaultFlushBudget = 5 * time.Second
-	// maxFlushBudget keeps "container stop" inside its 35s control timeout:
-	// the budget, the child's exit, and a stop event with its retries.
+	// maxFlushBudget keeps "container stop" inside controlTimeout:
+	// shutdownWorstCase(maxFlushBudget) is 30.5s, inside the 33s deadline.
 	maxFlushBudget = 15 * time.Second
 	// flushExitGrace is how long past the budget the worker waits for the
 	// killed child before it sends stop anyway.
@@ -496,6 +526,21 @@ func (r *runtime) run() (runErr error) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, unix.SIGTERM, unix.SIGINT)
 	defer signal.Stop(signals)
+	// stopRequested is done once a stop command or a signal arrives. A
+	// heartbeat or start in flight on the loop is abandoned then, so the loop
+	// reaches the stop without waiting out that request's retries.
+	stopRequested, requestStop := context.WithCancel(context.Background())
+	defer requestStop()
+	signalWake := make(chan os.Signal, 1)
+	signal.Notify(signalWake, unix.SIGTERM, unix.SIGINT)
+	defer signal.Stop(signalWake)
+	go func() {
+		select {
+		case <-signalWake:
+			requestStop()
+		case <-stopRequested.Done():
+		}
+	}()
 	budget := flushBudget()
 	_ = os.Remove(r.stopReasonPath())
 	// Only the lock owner may replace a stale socket from a previous process.
@@ -506,7 +551,13 @@ func (r *runtime) run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	stop := make(chan net.Conn)
+	// stopCommand is a "container stop" connection and the deadline its
+	// shutdown has to finish by.
+	type stopCommand struct {
+		conn     net.Conn
+		deadline time.Time
+	}
+	stop := make(chan stopCommand)
 	listenerClosing := make(chan struct{})
 	listenerDone := make(chan struct{})
 	var connectionMu sync.Mutex
@@ -540,7 +591,7 @@ func (r *runtime) run() (runErr error) {
 			}
 			activeConnection = c
 			connectionMu.Unlock()
-			deadline := time.Now().Add(35 * time.Second)
+			deadline := time.Now().Add(controlTimeout)
 			_ = c.SetDeadline(deadline)
 			var cmd string
 			_, e = fmt.Fscanln(c, &cmd)
@@ -549,9 +600,10 @@ func (r *runtime) run() (runErr error) {
 				continue
 			}
 			if cmd == "stop" {
+				requestStop()
 				timer := time.NewTimer(time.Until(deadline))
 				select {
-				case stop <- c:
+				case stop <- stopCommand{conn: c, deadline: deadline.Add(-controlReplyMargin)}:
 				case <-timer.C:
 					_ = c.Close()
 				case <-listenerClosing:
@@ -625,8 +677,9 @@ func (r *runtime) run() (runErr error) {
 	defer ticker.Stop()
 	for {
 		select {
-		case c := <-stop:
-			err = r.stop(model.StopReasonCommand, flush, scanDone, budget)
+		case cmd := <-stop:
+			c := cmd.conn
+			err = r.stop(model.StopReasonCommand, flush, scanDone, budget, cmd.deadline)
 			if err != nil {
 				_, _ = fmt.Fprintln(c, err)
 			} else {
@@ -637,20 +690,24 @@ func (r *runtime) run() (runErr error) {
 		case sig := <-signals:
 			reason := signalReason(sig)
 			r.logError("container worker stopping: %s", reason)
-			return r.stop(reason, flush, scanDone, budget)
+			return r.stop(reason, flush, scanDone, budget, time.Now().Add(controlTimeout-controlReplyMargin))
 		case <-ticker.C:
 			if r.state.Generation == 0 {
 				// A re-enrolment whose start did not land: retry it before any heartbeat.
-				r.sendStart()
+				r.sendStart(stopRequested)
 				continue
 			}
 			r.state.Sequence++
 			r.saveRunning()
-			if err = r.event("heartbeat"); err != nil {
+			if err = r.eventContext(stopRequested, "heartbeat"); err != nil {
+				if stopRequested.Err() != nil {
+					// Abandoned for a stop; the stop event follows.
+					continue
+				}
 				r.logError("container heartbeat: %v", err)
 				var stale *staleRejection
 				if errors.As(err, &stale) && stale.competingWriter() && r.countStale(time.Now()) >= staleLimit {
-					r.reenroll()
+					r.reenroll(stopRequested)
 				}
 			}
 		}
@@ -687,12 +744,16 @@ func (r *runtime) waitForNextScan(ctx context.Context, flush <-chan struct{}, in
 // flush budget to upload what it collected (the executor kills it after
 // that), then the lifecycle stop goes out with reason. The reason is written
 // for the scan child first, so its partial upload carries the same one.
-func (r *runtime) stop(reason string, flush chan struct{}, scanDone <-chan struct{}, budget time.Duration) error {
+//
+// All of it ends by deadline: the flush wait leaves stopReportReserve for the
+// stop event, and the stop event is cut off at the deadline.
+func (r *runtime) stop(reason string, flush chan struct{}, scanDone <-chan struct{}, budget time.Duration, deadline time.Time) error {
 	if err := os.WriteFile(r.stopReasonPath(), []byte(reason+"\n"), 0600); err != nil {
 		r.logError("container stop: could not record the stop reason for the scan: %v", err)
 	}
 	close(flush)
-	timer := time.NewTimer(budget + flushExitGrace)
+	wait := min(budget+flushExitGrace, max(time.Until(deadline)-stopReportReserve, 0))
+	timer := time.NewTimer(wait)
 	select {
 	case <-scanDone:
 	case <-timer.C:
@@ -703,7 +764,9 @@ func (r *runtime) stop(reason string, flush chan struct{}, scanDone <-chan struc
 	r.state.Sequence++
 	r.state.Stopped = true
 	r.saveRunning()
-	return r.send("stop", reason)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return r.send(ctx, "stop", reason)
 }
 
 func newDeviceID() string { return "container-" + uuid.NewString() }
@@ -748,10 +811,12 @@ func (r *runtime) saveResult(err error) {
 // sendStart sends a start from the running loop. Unlike the first start it
 // never ends the worker: Generation stays 0 until the backend acknowledges,
 // and the loop retries on its next tick.
-func (r *runtime) sendStart() {
-	err := r.event("start")
+func (r *runtime) sendStart(ctx context.Context) {
+	err := r.eventContext(ctx, "start")
 	if err != nil && r.state.Generation == 0 {
-		r.logError("container start: %v", err)
+		if ctx.Err() == nil {
+			r.logError("container start: %v", err)
+		}
 		return
 	}
 	// Acknowledged: event has already stored the generation, so any error is that save.
@@ -782,7 +847,7 @@ func (r *runtime) countStale(at time.Time) int {
 // start ID together, counts as the first scan of the new run, and takes the
 // capability from the new start once it is accepted. That acceptance wakes the
 // scan loop, so the new device does not wait for the next scan interval.
-func (r *runtime) reenroll() {
+func (r *runtime) reenroll(ctx context.Context) {
 	r.logError("container identity looks cloned: %d stale lifecycle rejections showing another writer in generation %d within %d heartbeat intervals, discarding device %s and start %s to enrol as a new device", len(r.staleAt), r.state.Generation, staleWindow, r.state.DeviceID, r.state.StartID)
 	r.idMu.Lock()
 	r.state.DeviceID = newDeviceID()
@@ -790,5 +855,5 @@ func (r *runtime) reenroll() {
 	r.idMu.Unlock()
 	r.staleAt = nil
 	r.saveRunning()
-	r.sendStart()
+	r.sendStart(ctx)
 }

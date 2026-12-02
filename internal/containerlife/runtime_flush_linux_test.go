@@ -3,8 +3,10 @@
 package containerlife
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -251,5 +253,91 @@ func TestFlushBudgetFromEnv(t *testing.T) {
 		if got := flushBudget(); got != want {
 			t.Errorf("%q: %s, want %s", env, got, want)
 		}
+	}
+}
+
+// The longest shutdown, at the largest flush budget the environment can ask
+// for, ends before "container stop" gives up on the worker's answer.
+func TestShutdownWorstCaseFitsControlTimeout(t *testing.T) {
+	t.Setenv(model.EnvContainerFlushBudget, "1h")
+	worst := shutdownWorstCase(flushBudget())
+	if limit := controlTimeout - controlReplyMargin; worst > limit {
+		t.Fatalf("worst-case shutdown %s exceeds the %s shutdown deadline (control timeout %s)", worst, limit, controlTimeout)
+	}
+}
+
+// A heartbeat hanging on the backend does not hold up a stop: it is abandoned
+// when the stop is requested and the stop event goes out at once.
+func TestStopAbandonsInFlightHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal // 0: container stop command
+	}{
+		{"container stop", 0},
+		{"SIGTERM", syscall.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &timedRecorder{}
+			hanging := make(chan struct{}, 1)
+			r := reviewRuntime(t, func(w http.ResponseWriter, req *http.Request) {
+				var e model.ContainerLifecycleEvent
+				body, _ := io.ReadAll(req.Body)
+				_ = json.Unmarshal(body, &e)
+				if e.Event == "heartbeat" {
+					select {
+					case hanging <- struct{}{}:
+					default:
+					}
+					<-req.Context().Done()
+					return
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				rec.handler(w, req)
+			})
+			w := startWorker(t, r)
+			select {
+			case <-hanging:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no heartbeat reached the backend")
+			}
+			sent := time.Now()
+			if tc.signal != 0 {
+				if err := syscall.Kill(os.Getpid(), tc.signal); err != nil {
+					t.Fatal(err)
+				}
+				if err := waitEnded(t, w); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := w.stop(); err != nil {
+				t.Fatal(err)
+			}
+			stops, at := rec.stops()
+			if len(stops) != 1 {
+				t.Fatalf("stop events %+v, want one", stops)
+			}
+			if took := at[0].Sub(sent); took > time.Second {
+				t.Errorf("stop arrived %s after the request; the hanging heartbeat held it up", took)
+			}
+		})
+	}
+}
+
+// The stop event is cut off at the shutdown deadline, and the flush wait
+// leaves it room, so a backend that never answers cannot hold the worker
+// past it.
+func TestStopEventEndsAtDeadline(t *testing.T) {
+	r := reviewRuntime(t, func(_ http.ResponseWriter, req *http.Request) {
+		// Read the body first: the server notices the client going away only then.
+		_, _ = io.Copy(io.Discard, req.Body)
+		<-req.Context().Done()
+	})
+	scanDone := make(chan struct{}) // a scan that never exits
+	start := time.Now()
+	err := r.stop("stop_command", make(chan struct{}), scanDone, maxFlushBudget, start.Add(300*time.Millisecond))
+	if err == nil {
+		t.Fatal("stop reported success against a backend that never answered")
+	}
+	if took := time.Since(start); took > 300*time.Millisecond+500*time.Millisecond {
+		t.Errorf("stop took %s, past its 300ms deadline", took)
 	}
 }
