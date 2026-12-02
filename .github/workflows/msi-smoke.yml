@@ -58,6 +58,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      # Get-PinnedFirewall.ps1 decides which firewall release every MSI
+      # bakes in (release.yml runs it); its tests use a stand-in gh, no
+      # network.
+      - name: Firewall pin script tests
+        shell: pwsh
+        run: ./packaging/windows/tests/Test-GetPinnedFirewall.ps1
+
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
