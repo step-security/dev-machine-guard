@@ -57,19 +57,21 @@ func (c *timedRecorder) stops() (events []model.ContainerLifecycleEvent, at []ti
 	return events, at
 }
 
-// flushScript is a fake scan child. It records its pid and the flush budget it
-// was given, then idles. On SIGTERM it records the worker's stop reason and
+// flushScript is a fake scan child. It records the flush budget it was given
+// and its pid, then idles. On SIGTERM it records the worker's stop reason and
 // exits 130, as a flushing scan does; with ignore set it ignores SIGTERM and
-// keeps running until killed.
+// keeps running until killed. The tests take the pid file as readiness, so it
+// is written last, once the trap and the budget file are in place, and renamed
+// into place so it is never read half written.
 func flushScript(ignore bool) string {
 	onTerm := `trap 'cat "$STEPSEC_CONTAINER_STOP_REASON_FILE" > "$DMG_TEST_DIR/reason"; exit 130' TERM`
 	if ignore {
 		onTerm = `trap 'echo ignored >> "$DMG_TEST_DIR/ignored"' TERM`
 	}
 	return "#!/bin/sh\n" +
-		`echo $$ > "$DMG_TEST_DIR/pid"` + "\n" +
-		`printf '%s' "$STEPSEC_CONTAINER_FLUSH_BUDGET" > "$DMG_TEST_DIR/budget"` + "\n" +
 		onTerm + "\n" +
+		`printf '%s' "$STEPSEC_CONTAINER_FLUSH_BUDGET" > "$DMG_TEST_DIR/budget"` + "\n" +
+		`echo $$ > "$DMG_TEST_DIR/pid.tmp" && mv "$DMG_TEST_DIR/pid.tmp" "$DMG_TEST_DIR/pid"` + "\n" +
 		`while :; do sleep 0.05; done` + "\n"
 }
 
