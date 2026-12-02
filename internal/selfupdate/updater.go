@@ -1225,6 +1225,14 @@ func (t *tick) checkFreeSpace() error {
 			size += fi.Size()
 		}
 	}
+	// A host that runs the firewall stages its zip too (downloaded, or
+	// copied or carried from the confirmed version); the confirmed
+	// version's is the size estimate.
+	if t.d.Client.Firewall {
+		if fi, err := os.Stat(filepath.Join(t.confirmedDir(), updatestate.FirewallZipFile)); err == nil && fi.Mode().IsRegular() {
+			size += fi.Size()
+		}
+	}
 	need := uint64(3*size) + freeSpaceMargin // #nosec G115 -- file sizes are non-negative
 	free, err := t.d.FreeBytes(t.L.VersionsDir())
 	if err != nil {

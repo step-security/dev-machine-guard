@@ -371,3 +371,38 @@ func TestLatestBinaryFirewallFieldsLenient(t *testing.T) {
 		}
 	}
 }
+
+// On a host that runs the firewall, the free-space check counts the
+// firewall zip it is about to stage (estimated from the confirmed
+// version's): free space enough for the agent's files but not the zip
+// stops the stage there, before anything is downloaded.
+func TestFreeSpaceCountsFirewallZip(t *testing.T) {
+	zip := make([]byte, 1<<20)
+	for _, fw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("firewall=%v", fw), func(t *testing.T) {
+			e := newEnv(t)
+			e.installVersion("1.19.0")
+			cur := e.L.VersionDir(mustV("1.19.0"))
+			must(t, os.WriteFile(filepath.Join(cur, updatestate.FirewallZipFile), zip, 0o644))
+			e.writeState(baseState("1.19.0", ""))
+			e.api.addFirewall("1.20.0", testArch, zip)
+			d := e.deps()
+			d.Client.Firewall = fw
+			var agent int64
+			for _, f := range updatestate.VersionFiles {
+				fi, err := os.Stat(filepath.Join(filepath.Dir(d.SelfExe), f))
+				must(t, err)
+				agent += fi.Size()
+			}
+			// Enough for 3x the agent's files and the margin, not for the zip.
+			free := uint64(3*agent) + freeSpaceMargin + uint64(len(zip))
+			d.FreeBytes = func(string) (uint64, error) { return free, nil }
+			Run(t.Context(), d)
+			if fw {
+				wantEvents(t, e.events(), EventStageFailed)
+			} else {
+				wantEvents(t, e.events(), EventOK)
+			}
+		})
+	}
+}
