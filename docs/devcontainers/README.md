@@ -156,8 +156,10 @@ If the container stops after a checkpoint and before the scan is complete, the
 console shows **Scan incomplete** for the device. The inventory then contains
 only the sections listed as completed. A section that is not listed was not
 scanned. An empty result in that section does not mean that nothing was found.
-Package manager configuration audits are not sent in checkpoints. They appear
-only after a complete scan.
+The configuration audit of an ecosystem section (Go, Cargo, Composer, NuGet,
+Ruby, Conda, Maven and Gradle, Swift) is sent in a checkpoint together with
+its section. The npm, pip, pnpm, Bun and Yarn configuration audits are not sent
+in checkpoints. They appear only after a complete scan.
 
 If the container stops before the first checkpoint, the device has no inventory
 for that run.

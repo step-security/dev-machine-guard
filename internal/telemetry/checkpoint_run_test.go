@@ -217,6 +217,61 @@ func TestRun_FirstContainerScanSendsCheckpoints(t *testing.T) {
 	}
 }
 
+// An ecosystem phase's configuration audit goes out with its section: a
+// checkpoint that lists the phase carries the audit the final upload holds.
+// The npm, pip, pnpm, bun and yarn audits belong to no phase and are sent only
+// in the final upload.
+func TestRun_CheckpointConfigAudits(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv(envCheckpointMax, "100") // a checkpoint at every boundary
+	b := &uploadBackend{}
+	b.start(t)
+	if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ups := b.uploads()
+	final := ups[len(ups)-1]
+	phaseAudits := map[string][]string{
+		"go_scan": {"go_config_audit"}, "cargo_scan": {"cargo_config_audit"},
+		"composer_scan": {"composer_config_audit"}, "nuget_scan": {"nuget_config_audit"},
+		"ruby_scan": {"ruby_config_audit"}, "conda_scan": {"conda_config_audit"},
+		"maven_scan": {"maven_config_audit", "gradle_config_audit"}, "swift_scan": {"swift_config_audit"},
+	}
+	standalone := []string{"npmrc_audit", "pip_audit", "pnpm_audit", "bun_audit", "yarn_audit"}
+	for _, key := range standalone {
+		if _, ok := final[key]; !ok {
+			t.Errorf("final upload lacks %s", key)
+		}
+	}
+	seen := map[string]bool{}
+	for i, p := range ups[:len(ups)-1] {
+		sections := sectionsOf(t, p)
+		for phase, keys := range phaseAudits {
+			listed := slices.Contains(sections, phase)
+			for _, key := range keys {
+				raw, ok := p[key]
+				switch {
+				case listed && (!ok || string(raw) != string(final[key])):
+					t.Errorf("checkpoint %d lists %s: %s = %s, final has %s", i, phase, key, raw, final[key])
+				case !listed && ok:
+					t.Errorf("checkpoint %d carries %s before %s finished", i, key, phase)
+				}
+			}
+			seen[phase] = seen[phase] || listed
+		}
+		for _, key := range standalone {
+			if _, ok := p[key]; ok {
+				t.Errorf("checkpoint %d carries %s", i, key)
+			}
+		}
+	}
+	for phase := range phaseAudits {
+		if !seen[phase] {
+			t.Errorf("no checkpoint listed %s", phase)
+		}
+	}
+}
+
 // Later scans, host scans and scans without the capability upload once, with
 // no checkpoint field, exactly as before.
 func TestRun_NoCheckpointsOutsideFirstContainerScan(t *testing.T) {
