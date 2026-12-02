@@ -286,7 +286,12 @@ func main() {
 				opts.Values["api_key"] = key
 			}
 		}
-		if cfg.NonInteractive || opts.HasAny() {
+		// Turning the on-device firewall on where there is no firewall zip
+		// to install (an MSI built without one) is dropped with a message.
+		onlyFirewall := len(opts.Values) == 1 && opts.FromFile == ""
+		if dropFirewallWithoutBundle(opts.Values, os.Stderr) && onlyFirewall {
+			// Nothing else to change.
+		} else if cfg.NonInteractive || opts.HasAny() {
 			if err := config.RunConfigureNonInteractive(opts); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				// os.Exit skips defers; drain the stderr tee so configure errors are visible.

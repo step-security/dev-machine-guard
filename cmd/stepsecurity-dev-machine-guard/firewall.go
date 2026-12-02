@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -176,7 +177,8 @@ func newFirewallManager(layout updatestate.Layout, selfExe string, hc *http.Clie
 // stage from the seed while msiexec runs, a rollback stops DMG processes
 // before restoring files (RunStopForMsiRollback), and the firewall step waits
 // (bounded) for the transaction to end before it installs. If that wait runs
-// out, the next hourly tick installs it.
+// out, the next hourly tick installs it. An install with no firewall zip to
+// install (an MSI built without one) starts nothing and says so.
 // Best-effort: a failure only means the firewall waits for that tick.
 func startFirewallSoon(exec executor.Executor, log *progress.Logger) {
 	var report func(ctx context.Context, msg string) error
@@ -194,11 +196,55 @@ func startFirewallSoon(exec executor.Executor, log *progress.Logger) {
 		return // not an MSI install: the loader owns the firewall
 	}
 	report = firewallReporter(exec, layout)
-	if err := schtasks.RunUpdateNow(exec, log); err != nil {
-		log.Warn("could not start the update task now (%v); the on-device firewall is installed on its next run", err)
+	if zip := firewallZipIn(bundleDirs(layout)); zip == "" {
+		log.Warn("install_on_device_firewall is on, but this installation has no on-device firewall to install (no %s in %s): this MSI does not include it", updatestate.FirewallZipFile, strings.Join(bundleDirs(layout), " or "))
 		return
 	}
-	log.Progress("Started the update task: the on-device firewall is installed within minutes")
+	if err := schtasks.RunUpdateNow(exec, log); err != nil {
+		log.Warn("could not start the update task now (%v); it installs the on-device firewall on its next run", err)
+		return
+	}
+	log.Progress("Started the update task: it installs the on-device firewall this MSI carries within minutes")
+}
+
+// msiLayout is ownLayout; tests replace it.
+var msiLayout = ownLayout
+
+// firewallZipIn is the first of dirs that holds the firewall zip, "" when
+// none does.
+func firewallZipIn(dirs []string) string {
+	for _, d := range dirs {
+		p := filepath.Join(d, updatestate.FirewallZipFile)
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
+}
+
+// dropFirewallWithoutBundle removes install_on_device_firewall=true from
+// configure's values on an MSI install that has no firewall zip to install
+// (the MSI was built without one: no Windows firewall release was pinned
+// for it, so INSTALLONDEVICEFIREWALL=1 is a no-op), and says why on w,
+// which lands in the MSI log when the MSI's configure action runs it. It
+// reports whether it removed it. Off an MSI layout, and for false, it does
+// nothing.
+func dropFirewallWithoutBundle(values map[string]any, w io.Writer) bool {
+	if on, _ := values["install_on_device_firewall"].(bool); !on {
+		return false
+	}
+	layout, err := msiLayout()
+	if err != nil {
+		return false
+	}
+	dirs := bundleDirs(layout)
+	if firewallZipIn(dirs) != "" {
+		return false
+	}
+	delete(values, "install_on_device_firewall")
+	_, _ = fmt.Fprintf(w, "The on-device firewall was not turned on: this installation includes no on-device firewall to install (no %s in %s). This MSI does not include the on-device firewall; install_on_device_firewall is unchanged.\n",
+		updatestate.FirewallZipFile, strings.Join(dirs, " or "))
+	return true
 }
 
 // bundleDirs are where the firewall step looks for the bundled firewall zip:

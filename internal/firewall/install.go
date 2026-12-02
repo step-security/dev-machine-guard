@@ -33,7 +33,7 @@ func (m *Manager) installRelease(ctx context.Context, rel release) Outcome {
 func (m *Manager) installBundle(ctx context.Context) Outcome {
 	zip := m.findBundle()
 	if zip == "" {
-		msg := fmt.Sprintf("install_on_device_firewall is on, but no %s is in %s; install the MSI with INSTALLONDEVICEFIREWALL=1",
+		msg := fmt.Sprintf("install_on_device_firewall is on, but no %s is in %s: the installed MSI either does not include the on-device firewall (see its release notes) or was installed without INSTALLONDEVICEFIREWALL=1; deploy an MSI that includes it, with INSTALLONDEVICEFIREWALL=1",
 			updatestate.FirewallZipFile, strings.Join(m.BundleDirs, " or "))
 		m.Logf("firewall: not installing the on-device firewall: %s", msg)
 		m.fail(ctx, CodeBundleMissing, "", msg)

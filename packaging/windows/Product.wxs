@@ -153,11 +153,25 @@
                       Type="raw"
                       Bitness="always64"/>
     </Property>
+    <?ifdef FirewallZipPath?>
     <SetProperty Id="FIREWALLSEED"
                  Value="1"
                  After="AppSearch"
                  Sequence="both"
                  Condition="INSTALLONDEVICEFIREWALL=&quot;1&quot; OR INSTALLONDEVICEFIREWALL=&quot;t&quot; OR INSTALLONDEVICEFIREWALL=&quot;T&quot; OR INSTALLONDEVICEFIREWALL=&quot;true&quot; OR INSTALLONDEVICEFIREWALL=&quot;TRUE&quot; OR INSTALLONDEVICEFIREWALL=&quot;True&quot; OR (FIREWALLREMEMBERED=&quot;1&quot; AND NOT (INSTALLONDEVICEFIREWALL=&quot;0&quot; OR INSTALLONDEVICEFIREWALL=&quot;f&quot; OR INSTALLONDEVICEFIREWALL=&quot;F&quot; OR INSTALLONDEVICEFIREWALL=&quot;false&quot; OR INSTALLONDEVICEFIREWALL=&quot;FALSE&quot; OR INSTALLONDEVICEFIREWALL=&quot;False&quot;))"/>
+    <?else?>
+    <!-- An MSI built with no firewall zip (no Windows firewall release
+         pinned): INSTALLONDEVICEFIREWALL=1 is a no-op. FIREWALLSEED is never
+         set, so no choice is remembered, and the agent's configure (run by
+         RunConfigureOnDeviceFirewall) leaves install_on_device_firewall
+         off on an install with no firewall zip. This property only puts
+         the reason in the verbose install log. -->
+    <SetProperty Id="ONDEVICEFIREWALLNOTINCLUDED"
+                 Value="This MSI does not include the on-device firewall: INSTALLONDEVICEFIREWALL is ignored, nothing is remembered and the firewall is not turned on"
+                 After="AppSearch"
+                 Sequence="both"
+                 Condition="INSTALLONDEVICEFIREWALL=&quot;1&quot; OR INSTALLONDEVICEFIREWALL=&quot;t&quot; OR INSTALLONDEVICEFIREWALL=&quot;T&quot; OR INSTALLONDEVICEFIREWALL=&quot;true&quot; OR INSTALLONDEVICEFIREWALL=&quot;TRUE&quot; OR INSTALLONDEVICEFIREWALL=&quot;True&quot;"/>
+    <?endif?>
 
     <!-- Empty disable=do-not-allow-modify in Add/Remove Programs.
          Customers manage via SCCM, not via the user-facing ARP. -->
@@ -241,7 +255,9 @@
              versions even when the binary is at the same path.
              Self-update never writes it (it writes RunningVersion), so the
              detection rule stays true and Intune never reinstalls. -->
-        <!-- The remembered firewall choice (see FIREWALLREMEMBERED). -->
+        <!-- The remembered firewall choice (see FIREWALLREMEMBERED); only
+             in an MSI that carries the firewall zip. -->
+        <?ifdef FirewallZipPath?>
         <Component Id="FirewallChoice" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
           <RegistryValue
               Root="HKLM"
@@ -251,6 +267,7 @@
               Value="1"
               KeyPath="yes"/>
         </Component>
+        <?endif?>
         <Component Id="VersionRegistry" Bitness="always64">
           <RegistryValue
               Root="HKLM"
@@ -274,8 +291,8 @@
       <ComponentRef Id="SeedLauncher"/>
       <ComponentRef Id="SeedLinuxBinary"/>
       <ComponentRef Id="VersionRegistry"/>
-      <ComponentRef Id="FirewallChoice"/>
       <?ifdef FirewallZipPath?>
+      <ComponentRef Id="FirewallChoice"/>
       <ComponentRef Id="SeedFirewallZip"/>
       <?endif?>
       <?ifdef FirewallSumPath?>

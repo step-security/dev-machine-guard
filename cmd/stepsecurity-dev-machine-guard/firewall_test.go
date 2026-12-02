@@ -134,3 +134,59 @@ func TestFirewallGuard(t *testing.T) {
 	run(func() { panic("boom") }, func(context.Context, string) error { panic("again") })
 	run(func() { panic("boom") }, nil)
 }
+
+// configure --install-on-device-firewall=true (what the MSI's
+// INSTALLONDEVICEFIREWALL=1 runs) is dropped, with a message, on an MSI
+// install that has no firewall zip to install; false, an install with the
+// zip, and a non-MSI install are left alone.
+func TestDropFirewallWithoutBundle(t *testing.T) {
+	seedWith := func(t *testing.T, zip bool) updatestate.Layout {
+		l := updatestate.Layout{InstallRoot: t.TempDir(), DataRoot: t.TempDir()}
+		seed := l.SeedDir(updatestate.Version{Major: 1, Minor: 20})
+		if err := os.MkdirAll(seed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files := []string{updatestate.AgentFile, updatestate.LauncherFile, updatestate.LinuxFile}
+		if zip {
+			files = append(files, updatestate.FirewallZipFile)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(seed, f), []byte(f), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return l
+	}
+	for _, tc := range []struct {
+		name     string
+		layout   func(t *testing.T) (updatestate.Layout, error)
+		value    any
+		wantDrop bool
+	}{
+		{"no zip, true", func(t *testing.T) (updatestate.Layout, error) { return seedWith(t, false), nil }, true, true},
+		{"no zip, false", func(t *testing.T) (updatestate.Layout, error) { return seedWith(t, false), nil }, false, false},
+		{"zip, true", func(t *testing.T) (updatestate.Layout, error) { return seedWith(t, true), nil }, true, false},
+		{"not an MSI install", func(*testing.T) (updatestate.Layout, error) {
+			return updatestate.Layout{}, errors.New("no bootstrap")
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := tc.layout(t)
+			saved := msiLayout
+			msiLayout = func() (updatestate.Layout, error) { return l, err }
+			t.Cleanup(func() { msiLayout = saved })
+			values := map[string]any{"install_on_device_firewall": tc.value, "auto_update": true}
+			var out strings.Builder
+			if got := dropFirewallWithoutBundle(values, &out); got != tc.wantDrop {
+				t.Fatalf("dropped = %v, want %v", got, tc.wantDrop)
+			}
+			_, kept := values["install_on_device_firewall"]
+			if kept == tc.wantDrop || values["auto_update"] != true {
+				t.Errorf("values %v", values)
+			}
+			if tc.wantDrop != strings.Contains(out.String(), "This MSI does not include the on-device firewall") {
+				t.Errorf("message %q", out.String())
+			}
+		})
+	}
+}

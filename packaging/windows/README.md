@@ -162,6 +162,12 @@ removal go through the console.
   a PR that changes that file (test the script with
   `pwsh packaging/windows/tests/Test-GetPinnedFirewall.ps1`). The MSI never
   installs the service itself: the agent verifies and installs it.
+- **An MSI without the firewall.** On an MSI built with no firewall pinned,
+  `INSTALLONDEVICEFIREWALL=1` is a no-op: nothing is remembered,
+  `install_on_device_firewall` is not turned on, and the verbose install
+  log says that this MSI does not include the on-device firewall. The same
+  goes for `configure --install-on-device-firewall=true` on an MSI install
+  with no firewall zip to install.
 - **When it starts.** The MSI's install action starts the SYSTEM update task
   right away on a host with the firewall turned on, and the update task's
   firewall step waits for `msiexec` to finish, then installs it: the firewall
