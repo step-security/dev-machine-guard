@@ -32,6 +32,18 @@ const defaultFlushBudget = 5 * time.Second
 // status and exit before the worker kills it.
 const flushMargin = 500 * time.Millisecond
 
+// maxFlushStatusReserve is the most of the flush budget held back for the
+// cancellation run-status report; flushStatusReserve scales it down for a
+// small budget.
+const maxFlushStatusReserve = time.Second
+
+// flushStatusReserve is the end slice of the scan's flush budget total that
+// only the cancellation run-status report may use: a quarter of it, at most
+// maxFlushStatusReserve.
+func flushStatusReserve(total time.Duration) time.Duration {
+	return min(maxFlushStatusReserve, total/4)
+}
+
 // Seams for tests. notifySignals registers c for the signals the scan
 // handles and returns the function that unregisters it; exitProcess ends
 // the process.

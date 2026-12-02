@@ -213,6 +213,38 @@ func TestSignalFlushUploadsCompletedSections(t *testing.T) {
 	}
 }
 
+// A signal upload that never completes uses up only its own share of the
+// flush budget: the cancellation is still reported, before the budget ends.
+func TestSignalFlushReportsCancelledWhenUploadHangs(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv(model.EnvContainerFlushBudget, "1s")
+	b := &uploadBackend{hangSeq: 2}
+	b.start(t)
+	h := withSignalAfterPhase(t, b, "extension_scan", syscall.SIGTERM)
+	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
+	if err := scan.run(t); !errors.Is(err, errSignalFlushed) {
+		t.Fatalf("Run = %v, want errSignalFlushed", err)
+	}
+	if took := h.exitedAt.Sub(h.sentAt); took > time.Second {
+		t.Errorf("signal to exit took %s, past the 1s budget", took)
+	}
+	if f := failedStatus(h.statusesAtExit); f == nil || f.ErrorMessage != "cancelled by user: terminated" || f.StartID != testStartID {
+		t.Errorf("failed run-status %+v, want the cancellation reported", f)
+	}
+}
+
+func TestFlushStatusReserve(t *testing.T) {
+	for total, want := range map[time.Duration]time.Duration{
+		4500 * time.Millisecond:  time.Second,
+		800 * time.Millisecond:   200 * time.Millisecond,
+		14500 * time.Millisecond: time.Second,
+	} {
+		if got := flushStatusReserve(total); got != want {
+			t.Errorf("%s: %s, want %s", total, got, want)
+		}
+	}
+}
+
 // A later scan of the run sends no checkpoints, but a signal still uploads
 // its completed sections. It runs in delta mode, where node and python list
 // only what changed, so those sections are withheld: the signal upload can

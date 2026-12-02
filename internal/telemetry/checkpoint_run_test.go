@@ -30,6 +30,9 @@ type uploadBackend struct {
 	// failSeq makes the S3 PUT of a partial upload with this checkpoint_seq
 	// fail on every attempt. 0 fails nothing.
 	failSeq int
+	// hangSeq makes the S3 PUT of a partial upload with this checkpoint_seq
+	// hang until the client gives up. 0 hangs nothing.
+	hangSeq int
 	// statuses holds every run-status body posted, in order.
 	statuses []runStatusBody
 }
@@ -52,6 +55,12 @@ func (b *uploadBackend) start(t *testing.T) {
 		}
 		b.mu.Lock()
 		fail := b.failSeq != 0 && string(p["partial"]) == "true" && string(p["checkpoint_seq"]) == jsonInt(b.failSeq)
+		hang := b.hangSeq != 0 && string(p["partial"]) == "true" && string(p["checkpoint_seq"]) == jsonInt(b.hangSeq)
+		if hang {
+			b.mu.Unlock()
+			<-r.Context().Done()
+			return
+		}
 		if !fail {
 			b.payloads = append(b.payloads, p)
 		}

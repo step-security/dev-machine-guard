@@ -419,7 +419,12 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// then ends normally.
 	flushOnSignal := func(fcp *checkpointer, sig os.Signal) bool {
 		reason := signalReason(sig)
-		flushCtx, cancelFlush := context.WithTimeout(context.Background(), flushBudget())
+		// The run-status report has its own slice at the end of the budget:
+		// the upload, or the wait for the final upload, stops short of it, so
+		// a slow upload cannot leave the cancellation unreported.
+		total := flushBudget()
+		deadline := time.Now().Add(total)
+		flushCtx, cancelFlush := context.WithDeadline(context.Background(), deadline.Add(-flushStatusReserve(total)))
 		defer cancelFlush()
 		// Close the checkpointer before cancelling, so a phase cut short by
 		// the cancel is never listed as complete.
@@ -451,7 +456,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			}
 		}
 		if reportedFailed.CompareAndSwap(false, true) {
-			reportRunStatus(flushCtx, log, executionID, deviceID, runStatusFailed, fmt.Sprintf("%s: %s", runStatusCancelled, sig), invocationMethod)
+			statusCtx, cancelStatus := context.WithDeadline(context.Background(), deadline)
+			defer cancelStatus()
+			reportRunStatus(statusCtx, log, executionID, deviceID, runStatusFailed, fmt.Sprintf("%s: %s", runStatusCancelled, sig), invocationMethod)
 		}
 		return true
 	}
