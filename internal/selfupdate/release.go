@@ -161,8 +161,23 @@ type latestBinaryResponse struct {
 	LinuxChecksum          string `json:"linux_checksum"`
 	SignedLinuxChecksum    string `json:"signed_linux_checksum"`
 	// Present only when the release carries the on-device firewall zip.
-	FirewallChecksum       string `json:"firewall_checksum"`
-	SignedFirewallChecksum string `json:"signed_firewall_checksum"`
+	// Lenient: these are read on every Windows host, firewall or not, so a
+	// value that is not a string reads as "" (no firewall in this release)
+	// instead of failing the whole check.
+	FirewallChecksum       lenientString `json:"firewall_checksum"`
+	SignedFirewallChecksum lenientString `json:"signed_firewall_checksum"`
+}
+
+// lenientString is a JSON string, or "" for any other JSON value.
+type lenientString string
+
+func (l *lenientString) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) != nil {
+		s = ""
+	}
+	*l = lenientString(s)
+	return nil
 }
 
 // ErrCheck wraps every latest-binary failure (update_check_failed).
@@ -217,10 +232,10 @@ func (c *Client) LatestFor(ctx context.Context, info CheckInfo) (*Release, error
 	// and only for a release that carries one. It is verified like the
 	// other files (VerifyAsset before the download, sha256 after), but on
 	// its own: see Release.Firewall.
-	if c.Firewall && strings.TrimSpace(win.FirewallChecksum) != "" {
+	if c.Firewall && strings.TrimSpace(string(win.FirewallChecksum)) != "" {
 		rel.Firewall = &Asset{File: updatestate.FirewallZipFile,
 			Remote:   fmt.Sprintf("%s-%s-windows_%s.zip", firewallAssetBase, vs, c.Arch),
-			Checksum: strings.ToLower(strings.TrimSpace(win.FirewallChecksum)), Signed: win.SignedFirewallChecksum}
+			Checksum: strings.ToLower(strings.TrimSpace(string(win.FirewallChecksum))), Signed: string(win.SignedFirewallChecksum)}
 	}
 	return rel, nil
 }

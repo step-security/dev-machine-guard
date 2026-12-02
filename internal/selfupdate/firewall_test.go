@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -334,5 +335,39 @@ func TestStageFirewallCarryMissingFile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// firewall_checksum and signed_firewall_checksum are read on every Windows
+// host. A value that is not a string (a number, an object, an array, null)
+// reads as "" and never fails the check: the agent still updates, on hosts
+// with and without the firewall, and no firewall zip is staged (a bad
+// checksum means no firewall in the release; a bad signature fails only
+// the zip's best-effort staging).
+func TestLatestBinaryFirewallFieldsLenient(t *testing.T) {
+	for _, field := range []string{"firewall_checksum", "signed_firewall_checksum"} {
+		for name, val := range map[string]any{"number": 42, "object": map[string]any{"a": 1}, "array": []int{1}, "null": nil, "bool": true} {
+			for _, fw := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/firewall=%v", field, name, fw), func(t *testing.T) {
+					e := newEnv(t)
+					e.installVersion("1.19.0")
+					e.writeState(baseState("1.19.0", ""))
+					e.api.addFirewall("1.20.0", testArch, []byte("zip"))
+					e.api.metaOverride = map[string]any{field: val}
+					d := e.deps()
+					d.Client.Firewall = fw
+					if code := Run(t.Context(), d); code != ExitOK {
+						t.Fatalf("tick = %d", code)
+					}
+					wantEvents(t, e.events(), EventOK)
+					if st := e.state(); st.Current != "1.20.0" {
+						t.Fatalf("current = %q", st.Current)
+					}
+					if _, err := os.Stat(filepath.Join(e.L.VersionDir(mustV("1.20.0")), updatestate.FirewallZipFile)); err == nil {
+						t.Error("staged a firewall zip from an unreadable checksum field")
+					}
+				})
+			}
+		}
 	}
 }

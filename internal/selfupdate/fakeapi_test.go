@@ -32,6 +32,7 @@ type fakeAPI struct {
 	badSig         map[string]bool   // remote asset -> signature over wrong data
 	checksumOver   map[string]string // remote asset -> served checksum override
 	notServed      map[string]bool   // remote asset -> 404 from every source
+	metaOverride   map[string]any    // windows latest-binary fields replaced (any JSON value)
 	eventStatus    int               // non-zero: run-status returns this
 	requests       []*http.Request
 	events         []map[string]any
@@ -142,7 +143,7 @@ func (f *fakeAPI) latest(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	arch, v := q.Get("arch"), f.target
-	resp := map[string]string{"version": v}
+	resp := map[string]any{"version": v}
 	switch q.Get("os") {
 	case "windows":
 		resp["checksum"], resp["signed_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-windows_%s.exe", v, arch))
@@ -160,6 +161,11 @@ func (f *fakeAPI) latest(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusBadRequest)
 		return
+	}
+	if q.Get("os") == "windows" {
+		for k, val := range f.metaOverride {
+			resp[k] = val
+		}
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
