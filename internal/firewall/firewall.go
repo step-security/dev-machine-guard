@@ -134,6 +134,11 @@ const (
 	// firewall zip (an MSI installed without INSTALLONDEVICEFIREWALL=1 whose
 	// config was turned on another way, or a release built without one).
 	CodeBundleMissing = "on_device_firewall_bundle_missing"
+	// CodeBundleFallback is new (no loader counterpart): the confirmed
+	// version's firewall zip, which its manifest lists, is gone, and the
+	// seed's zip was installed instead. The API stores any
+	// on_device_firewall_* code as the device's firewall error.
+	CodeBundleFallback = "on_device_firewall_bundle_fallback"
 )
 
 // Outcome is what one Reconcile did.
@@ -225,6 +230,12 @@ type Manager struct {
 	// Reconcile reports them, and a tick that had one does not report the
 	// firewall recovered.
 	StageFaults []StageFault
+
+	// keepError is set by a step that reported something the console must
+	// show although the step completed (the seed's zip used in place of
+	// the confirmed version's): that tick does not report the firewall
+	// recovered.
+	keepError bool
 
 	Sys System
 	// Report posts a run-status failure (message "<code>: <detail>").
@@ -346,7 +357,7 @@ func (m *Manager) Reconcile(ctx context.Context) (out Outcome) {
 		m.fail(ctx, f.Code, "", f.Msg)
 	}
 	out = m.reconcile(ctx)
-	if len(m.StageFaults) > 0 {
+	if len(m.StageFaults) > 0 || m.keepError {
 		return out
 	}
 	switch out {

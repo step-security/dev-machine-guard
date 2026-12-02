@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/fwpath"
+	"github.com/step-security/dev-machine-guard/internal/updatestate"
 )
 
 // The bundled zip installs with no download: only latest-firewall is asked
@@ -500,5 +501,64 @@ func TestReconcile_ReportsStageFaults(t *testing.T) {
 	}
 	if len(h.api.events) != 1 || h.api.events[0] != "succeeded" {
 		t.Errorf("events %v", h.api.events)
+	}
+}
+
+// When the confirmed version's manifest lists a firewall zip that is gone
+// (deleted, or a folder in its place), the step installs the seed's and
+// logs and reports which file was gone (on_device_firewall_bundle_fallback);
+// that tick does not report the firewall recovered. A version that lists no
+// zip (staged while the firewall was off) falls back with a log line only.
+func TestReconcile_SeedFallbackIsLoggedAndReported(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		listed bool
+		gone   func(t *testing.T, zip string)
+		why    string
+	}{
+		{"listed, deleted", true, func(t *testing.T, zip string) { must(t, os.Remove(zip)) }, "is missing"},
+		{"listed, a folder in its place", true, func(t *testing.T, zip string) {
+			must(t, os.Remove(zip))
+			must(t, os.Mkdir(zip, 0o755))
+		}, "is not a regular file"},
+		{"not listed", false, func(t *testing.T, zip string) { must(t, os.Remove(zip)) }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, testEndpoint)
+			h.m.WantInstall = true
+			must(t, os.WriteFile(filepath.Join(h.m.StateDir, errorReportedFile), nil, 0o600))
+			h.bundle(1, "0.1.0", "41", false)
+			h.bundle(0, "0.2.0", "42", false)
+			man := updatestate.Manifest{Version: "1.20.0", Files: map[string]string{updatestate.AgentFile: "x"}}
+			zip := filepath.Join(h.bundleDirs[0], updatestate.FirewallZipFile)
+			if tc.listed {
+				sum, err := updatestate.FileSHA256(zip)
+				must(t, err)
+				man.Files[updatestate.FirewallZipFile] = sum
+			}
+			must(t, updatestate.WriteManifest(h.bundleDirs[0], man))
+			tc.gone(t, zip)
+			if got := h.m.Reconcile(context.Background()); got != OutcomeInstalled {
+				t.Fatalf("Reconcile = %s, reports %q", got, h.reports)
+			}
+			if v := h.installedVersion(); v != "0.1.0 (41)" {
+				t.Errorf("installed %q, want the seed's 0.1.0", v)
+			}
+			logged := strings.Join(h.logs, "\n")
+			if !strings.Contains(logged, h.bundleDirs[1]) {
+				t.Errorf("no log line naming the seed's zip: %s", logged)
+			}
+			if !tc.listed {
+				h.wantReports()
+				return
+			}
+			h.wantReports(CodeBundleFallback)
+			if !strings.Contains(h.reports[0], zip+" "+tc.why) {
+				t.Errorf("report %q does not say %s %s", h.reports[0], zip, tc.why)
+			}
+			if len(h.api.events) != 0 {
+				t.Errorf("reported recovered on the tick that fell back: %v", h.api.events)
+			}
+		})
 	}
 }

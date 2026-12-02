@@ -39,6 +39,9 @@ func (m *Manager) installBundle(ctx context.Context) Outcome {
 		m.fail(ctx, CodeBundleMissing, "", msg)
 		return OutcomeFailed
 	}
+	if len(m.BundleDirs) > 1 && m.BundleDirs[0] != "" && !samePath(filepath.Dir(zip), m.BundleDirs[0]) {
+		m.noteSeedFallback(ctx, m.BundleDirs[0], zip)
+	}
 	if want, err := zipExeSHA256(zip); err == nil {
 		if got, err := updatestate.FileSHA256(m.exe()); err == nil && got == want && m.serviceCurrent() {
 			m.Logf("firewall: the on-device firewall in %s is installed and running", zip)
@@ -51,6 +54,33 @@ func (m *Manager) installBundle(ctx context.Context) Outcome {
 	return m.stageAndSwap(ctx, installed.String(), "from "+zip, key, func(ctx context.Context) (string, string, bool) {
 		return m.stageBundle(ctx, zip, key)
 	})
+}
+
+// noteSeedFallback logs that the zip comes from the seed, not from the
+// confirmed version's dir, and why. When that version's manifest lists a
+// firewall zip that is gone (deleted, quarantined, replaced by a folder), it
+// is also reported (on_device_firewall_bundle_fallback): the seed's zip may
+// be older than the confirmed version's. A version staged while the
+// firewall was off lists none: that is expected, and only logged.
+func (m *Manager) noteSeedFallback(ctx context.Context, confirmed, zip string) {
+	want := filepath.Join(confirmed, updatestate.FirewallZipFile)
+	if man, err := updatestate.ReadManifest(confirmed); err != nil || man.Files[updatestate.FirewallZipFile] == "" {
+		m.Logf("firewall: the confirmed version (%s) carries no firewall zip; installing the seed's %s", confirmed, zip)
+		return
+	}
+	why := "is missing"
+	if fi, err := os.Lstat(want); err == nil {
+		why = "is not a regular file"
+		if fi.Mode().IsRegular() {
+			why = "cannot be used"
+		}
+	} else if !os.IsNotExist(err) {
+		why = fmt.Sprintf("cannot be read (%v)", err)
+	}
+	msg := fmt.Sprintf("%s %s although its version lists it; installing the seed's %s instead", want, why, zip)
+	m.Logf("firewall: %s", msg)
+	m.keepError = true
+	m.fail(ctx, CodeBundleFallback, "", msg)
 }
 
 // findBundle is the first BundleDirs entry that holds the firewall zip.

@@ -185,7 +185,9 @@ removal go through the console.
   keeping the firewall zip of the version the host ran, and the failure is
   reported with the `on_device_firewall_*` code for it. A version whose
   firewall zip goes missing later (quarantined, or
-  `INSTALLONDEVICEFIREWALL=0`) stays a valid agent version. With
+  `INSTALLONDEVICEFIREWALL=0`) stays a valid agent version; the firewall
+  step then installs the seed's zip, and logs and reports which file was
+  gone (`on_device_firewall_bundle_fallback`). With
   `AUTOUPDATE=0`, the firewall changes only with a new MSI.
 - **Turning it on for a host that has already self-updated.** A DMG version
   that self-update staged while the firewall was off carries no firewall
