@@ -14,80 +14,70 @@ import (
 //	"@scope/pkg@npm:^1.0.0":     # berry: protocol-qualified descriptor
 //	  version: 1.2.3             #   berry: version is a bare YAML scalar
 //
-// A header sits at column 0 and ends with ':'; its body is indented. We take
-// the package name from the (first) descriptor and pair it with the entry's
-// version. Directness comes from the project's declared deps (directNames),
-// since yarn.lock itself does not record it.
+// The header describes the requested dependencies (including aliases). Berry's
+// resolution field identifies the actual package. Collect the whole entry so
+// name and version can appear in either order.
 func (d *NodeDistDetector) parseYarnLock(data []byte, directNames map[string]struct{}) []model.NodePackage {
 	var out []model.NodePackage
-	curName := ""
-	for _, raw := range strings.Split(string(data), "\n") {
+	var pkg model.NodePackage
+	flush := func() {
+		if pkg.Name != "" && pkg.Version != "" && pkg.Version != "0.0.0-use.local" {
+			out = append(out, pkg)
+		}
+	}
+
+	for raw := range strings.SplitSeq(string(data), "\n") {
 		line := strings.TrimRight(raw, "\r")
 		if line == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
-		if line[0] != ' ' && line[0] != '\t' { // header (column 0)
-			curName = ""
-			if strings.HasSuffix(line, ":") {
-				curName = yarnNameFromHeader(strings.TrimSuffix(line, ":"))
+		if line[0] != ' ' && line[0] != '\t' {
+			flush()
+			pkg = model.NodePackage{}
+			header, ok := strings.CutSuffix(line, ":")
+			if !ok || header == "__metadata" {
+				continue
+			}
+			for descriptor := range strings.SplitSeq(header, ", ") {
+				name, _ := yarnIdentAndReference(strings.Trim(descriptor, `"`))
+				if pkg.Name == "" {
+					pkg.Name = name // Classic entries have no resolution field.
+				}
+				if _, direct := directNames[name]; direct {
+					pkg.IsDirect = true
+				}
 			}
 			continue
 		}
-		// Body line. __metadata is a berry bookkeeping block, not a package.
-		if curName == "" || curName == "__metadata" {
+		// Entry fields are indented two spaces. A nested dependency may
+		// itself be named "version" or "resolution".
+		field, ok := strings.CutPrefix(line, "  ")
+		if !ok || pkg.Name == "" {
 			continue
 		}
-		version, ok := yarnVersionField(strings.TrimSpace(line))
-		if !ok {
-			continue
+		switch {
+		case strings.HasPrefix(field, "version:"), strings.HasPrefix(field, "version "):
+			value := strings.TrimPrefix(strings.TrimPrefix(field, "version"), ":")
+			pkg.Version = strings.Trim(strings.TrimSpace(value), `"`)
+		case strings.HasPrefix(field, "resolution:"):
+			value := strings.TrimSpace(strings.TrimPrefix(field, "resolution:"))
+			name, reference := yarnIdentAndReference(strings.Trim(value, `"`))
+			if name != "" && strings.HasPrefix(reference, "npm:") {
+				pkg.Name = name
+			}
 		}
-		// Skip the local workspace marker berry emits for first-party packages.
-		if version == "0.0.0-use.local" {
-			curName = ""
-			continue
-		}
-		_, direct := directNames[curName]
-		out = append(out, model.NodePackage{Name: curName, Version: version, IsDirect: direct})
-		curName = "" // one version per entry; ignore later fields in the block
 	}
+	flush()
 	return out
 }
 
-// yarnNameFromHeader extracts the package name from a yarn.lock entry header.
-// Headers may list several comma-separated descriptors and may be quoted; the
-// name is everything before the version specifier, where the boundary is the
-// first '@' after any @scope. Examples:
-//
-//	"lodash@^4.17.0, lodash@^4.17.21"  -> lodash
-//	"@scope/pkg@npm:^1.0.0"            -> @scope/pkg
-func yarnNameFromHeader(header string) string {
-	h := strings.Trim(strings.TrimSpace(header), `"`)
-	if i := strings.Index(h, ", "); i >= 0 { // first of multiple descriptors
-		h = h[:i]
+// yarnIdentAndReference splits a descriptor or locator at the first @ after
+// the package name, preserving the leading @ of a scoped name.
+func yarnIdentAndReference(value string) (name, reference string) {
+	start := 0
+	if strings.HasPrefix(value, "@") {
+		start = 1
 	}
-	h = strings.Trim(strings.TrimSpace(h), `"`)
-	searchFrom := 0
-	if strings.HasPrefix(h, "@") {
-		searchFrom = 1
-	}
-	if at := strings.IndexByte(h[searchFrom:], '@'); at >= 0 {
-		return h[:searchFrom+at]
-	}
-	return h
-}
-
-// yarnVersionField parses a body line's version field, accepting both the
-// classic quoted form (`version "4.17.21"`) and the berry bare form
-// (`version: 4.17.21`). Returns ok=false for any other body line.
-func yarnVersionField(t string) (string, bool) {
-	if !strings.HasPrefix(t, "version") {
-		return "", false
-	}
-	rest := strings.TrimSpace(t[len("version"):])
-	rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
-	rest = strings.Trim(rest, `"`)
-	if rest == "" {
-		return "", false
-	}
-	return rest, true
+	name, reference, _ = strings.Cut(value[start:], "@")
+	return value[:start] + name, reference
 }
