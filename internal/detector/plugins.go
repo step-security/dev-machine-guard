@@ -52,7 +52,10 @@ const (
 	maxComponentWalkDepth  = 6
 	maxComponentDirs       = 500
 	maxHookModules         = 8   // modules entries kept per hooks file
-	maxSessionModDirs      = 200 // newest Claude session folders inspected
+	maxModCodeFiles        = 256 // code files listed per mod
+	maxModCodeBytes        = 8 << 20
+	maxModFileReads        = 2000 // mod code files read per scan
+	maxSessionModDirs      = 200  // newest Claude session folders inspected
 	maxSessionMods         = 50
 	maxRecordedUses        = 1<<53 - 1
 )
@@ -94,6 +97,10 @@ type pluginScan struct {
 	// hashed; scriptReads counts its reads against maxScriptHashes.
 	scriptHashes map[string]hookModuleMeta
 	scriptReads  int
+	// modHashes caches the mod code files hashed; modFiles counts their reads
+	// against maxModFileReads.
+	modHashes map[string]hookModuleMeta
+	modFiles  int
 }
 
 // pluginEvidence is what the MCP reconciliation needs after the phase: the
@@ -460,12 +467,14 @@ func (s *pluginScan) snapshotRetry() func() {
 	memo, owned := maps.Clone(s.memo), maps.Clone(s.evidence.owned)
 	commands := maps.Clone(s.commands)
 	hookFiles, hookModules := maps.Clone(s.hookFiles), maps.Clone(s.hookModules)
+	modFiles, modHashes := s.modFiles, maps.Clone(s.modHashes)
 	suppressed := append([]string(nil), s.evidence.suppressed...)
 	return func() {
 		s.components, s.mcpServers, *s.definitions = components, servers, definitions
 		s.memo, s.evidence.owned = maps.Clone(memo), maps.Clone(owned)
 		s.commands = maps.Clone(commands)
 		s.hookFiles, s.hookModules = maps.Clone(hookFiles), maps.Clone(hookModules)
+		s.modFiles, s.modHashes = modFiles, maps.Clone(modHashes)
 		s.evidence.suppressed = append([]string(nil), suppressed...)
 	}
 }

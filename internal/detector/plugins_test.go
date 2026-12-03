@@ -11,6 +11,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/safepath"
 	"github.com/step-security/dev-machine-guard/internal/tcc"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -440,9 +441,14 @@ func TestClaudeLocalSourceComponents(t *testing.T) {
 			fs.addFile(filepath.Join(source, claudeCatalogRel), `{"name":"company","plugins":[{"name":"test-plugin","source":"./plugin"}]}`)
 			fs.addFile(filepath.Join(cache, claudeManifestRel), `{"name":"test-plugin"}`)
 			fs.addSkill(filepath.Join(cache, "skills/stale"), "SKILL.md", validFrontmatter("stale", "stale copy"), nil)
+			fs.addFile(filepath.Join(cache, "hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+			fs.addFile(filepath.Join(cache, "hooks/mod.mjs"), "stale")
 			if !tc.missing {
 				fs.addFile(filepath.Join(source, "plugin", claudeManifestRel), `{"name":"test-plugin"}`)
 				fs.addSkill(filepath.Join(source, "plugin/skills/current"), "SKILL.md", validFrontmatter("current", "current source"), nil)
+				fs.addFile(filepath.Join(source, "plugin/hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+				fs.addFile(filepath.Join(source, "plugin/hooks/mod.mjs"), "current")
+				fs.addFile(filepath.Join(source, "plugin/lib/util.ts"), "util")
 			}
 			fs.commit()
 			result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
@@ -460,8 +466,14 @@ func TestClaudeLocalSourceComponents(t *testing.T) {
 				}
 				return
 			}
-			if len(p.Components) != 1 || p.Components[0].Name != "current" || p.Components[0].RelativePath != "skills/current/SKILL.md" {
+			if len(p.Components) != 2 || !slices.ContainsFunc(p.Components, func(c model.PluginComponent) bool {
+				return c.Name == "current" && c.RelativePath == "skills/current/SKILL.md"
+			}) {
 				t.Fatalf("wrong source components: %+v", p.Components)
+			}
+			want := []model.ModCodeFile{{Path: "hooks/mod.mjs", SizeBytes: 7, SHA256: sha256Hex([]byte("current"))}, {Path: "lib/util.ts", SizeBytes: 4, SHA256: sha256Hex([]byte("util"))}}
+			if !slices.Equal(p.CodeFiles, want) || p.CodeFilesStatus != model.ModCodeFilesComplete {
+				t.Fatalf("code files = %+v %s, want the source folder's", p.CodeFiles, p.CodeFilesStatus)
 			}
 		})
 	}
@@ -3703,6 +3715,187 @@ func TestClaudeHookModuleProtected(t *testing.T) {
 	checkHookModules(t, home, onlyHookComponent(t, p).Modules, []wantHookModule{{"../Documents/mod.mjs", "", model.AgentScanErrUnsafePath}})
 	if definitions != 0 {
 		t.Fatal("protected module was read")
+	}
+}
+
+func TestClaudeModCodeFiles(t *testing.T) {
+	const module = "export function register() {}"
+	deep := "d1/d2/d3/d4/d5/d6"
+	many := map[string]string{}
+	var manyWant []string
+	for i := range maxModCodeFiles + 1 {
+		many[fmt.Sprintf("lib/f%03d.js", i)] = "x"
+		if i < maxModCodeFiles-1 {
+			manyWant = append(manyWant, fmt.Sprintf("lib/f%03d.js", i))
+		}
+	}
+	withCloud := maps.Clone(many)
+	withCloud["a/cloud.ts"] = "c"
+	mib := func(n int) string { return strings.Repeat("x", n<<20) }
+	tests := []struct {
+		name   string
+		files  map[string]string // plugin-relative, beside hooks/hooks.json and hooks/mod.mjs
+		links  map[string]string // plugin-relative link to a target; HOME/ is outside the plugin
+		cloud  string            // plugin-relative path the placeholder check reports
+		unread string            // plugin-relative path never read
+		fifo   string            // plugin-relative FIFO
+		spent  bool              // the scan's mod file reads are used up
+		want   []string
+		status string
+	}{
+		{name: "code files sorted with exclusions", files: map[string]string{
+			"a.js": "a", "a/b.js": "b", "src/c.TSX": "c", "src/d.cts": "d", "node_modules/dep/index.js": "dep",
+			"README.md": "r", "src/data.json": "{}", "src/js": "n", ".git/hooks/x.js": "g", "src/.git/y.js": "g",
+			".claude-plugin/types/gen.d.ts": "t", "src/.claude-plugin/types/kept.ts": "k"},
+			want:   []string{"a.js", "a/b.js", "hooks/mod.mjs", "node_modules/dep/index.js", "src/.claude-plugin/types/kept.ts", "src/c.TSX", "src/d.cts"},
+			status: model.ModCodeFilesComplete},
+		{name: "deepest folder listed", files: map[string]string{deep + "/x.js": "x"},
+			want: []string{deep + "/x.js", "hooks/mod.mjs"}, status: model.ModCodeFilesComplete},
+		{name: "folder too deep", files: map[string]string{deep + "/x.js": "x", deep + "/d7/y.js": "y"},
+			want: []string{deep + "/x.js", "hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "symlinks not followed", files: map[string]string{"src/a.ts": "a"},
+			links: map[string]string{"link.ts": "src/a.ts", "linkdir": "src", "out.ts": "HOME/outside.ts"},
+			want:  []string{"hooks/mod.mjs", "src/a.ts"}, status: model.ModCodeFilesComplete},
+		{name: "placeholder file", files: map[string]string{"cloud.ts": "c"}, cloud: "cloud.ts",
+			want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "placeholder folder", files: map[string]string{"cloudy/x.ts": "c"}, cloud: "cloudy",
+			want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "fifo named like code", fifo: "pipe.js", want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "file count", files: many, want: append([]string{"hooks/mod.mjs"}, manyWant...), status: model.ModCodeFilesLimitExceeded},
+		{name: "file count after a placeholder", files: withCloud, cloud: "a/cloud.ts",
+			want: append([]string{"hooks/mod.mjs"}, manyWant...), status: model.ModCodeFilesLimitExceeded},
+		{name: "file over 5 MiB", files: map[string]string{"big.js": strings.Repeat("x", maxJSONConfigBytes+1)}, status: model.ModCodeFilesLimitExceeded},
+		{name: "total over 8 MiB", files: map[string]string{"a.js": mib(3), "b.js": mib(3), "c.js": mib(3)}, unread: "c.js",
+			want: []string{"a.js", "b.js"}, status: model.ModCodeFilesLimitExceeded},
+		{name: "scan read budget spent", spent: true, status: model.ModCodeFilesLimitExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fifo != "" && runtime.GOOS == model.PlatformWindows {
+				t.Skip("no FIFOs on Windows")
+			}
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(home, "plugin")
+			files := map[string]string{"hooks/hooks.json": `{"modules":["./mod.mjs"]}`, "hooks/mod.mjs": module}
+			maps.Copy(files, tc.files)
+			for rel, body := range files {
+				mustWrite(t, filepath.Join(root, filepath.FromSlash(rel)), body)
+			}
+			mustWrite(t, filepath.Join(home, "outside.ts"), "o")
+			for rel, target := range tc.links {
+				if err := os.Symlink(strings.Replace(target, "HOME/", home+"/", 1), filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+					t.Skip("symlinks unavailable:", err)
+				}
+			}
+			if tc.fifo != "" {
+				if _, _, code, err := executor.NewReal().RunWithTimeout(t.Context(), 10*time.Second, "mkfifo", filepath.Join(root, tc.fifo)); err != nil || code != 0 {
+					t.Fatalf("mkfifo: %d %v", code, err)
+				}
+			}
+			definitions := 0
+			d := NewSkillsDetector(executor.NewReal())
+			cloud := filepath.Join(root, filepath.FromSlash(tc.cloud))
+			d.placeholder = func(_ os.FileInfo, p string) bool { return tc.cloud != "" && p == cloud }
+			s := &pluginScan{d: d, ctx: t.Context(), home: home, definitions: &definitions, memo: map[string]*skillScan{}, evidence: newPluginEvidence()}
+			if tc.spent {
+				s.modFiles = maxModFileReads
+			}
+			p := newPlugin("inventory-proof@example-mods", "inventory-proof", model.PluginInstallMarketplace, model.PluginScopeUser)
+			p.InstanceID, p.InstallPath = "inst_test", root
+			(&claudeAdapter{s: s, gd: s.guarded(root)}).components(p, nil, nil)
+
+			var got []string
+			for _, f := range p.CodeFiles {
+				got = append(got, f.Path)
+				if body, ok := files[f.Path]; !ok || f.SHA256 != sha256Hex([]byte(body)) || f.SizeBytes != int64(len(body)) {
+					t.Errorf("code file %+v does not match its content", f)
+				}
+			}
+			if !slices.Equal(got, tc.want) || p.CodeFileCount != len(tc.want) || p.CodeFilesStatus != tc.status {
+				t.Fatalf("code files = %v (count %d) %s, want %v %s", got, p.CodeFileCount, p.CodeFilesStatus, tc.want, tc.status)
+			}
+			var lines strings.Builder
+			for _, f := range p.CodeFiles {
+				lines.WriteString(f.SHA256 + "  " + f.Path + "\n")
+			}
+			wantDigest := ""
+			if tc.status == model.ModCodeFilesComplete {
+				wantDigest = sha256Hex([]byte(lines.String()))
+			}
+			if p.CodeFilesDigest != wantDigest {
+				t.Errorf("digest = %q, want %q", p.CodeFilesDigest, wantDigest)
+			}
+			if definitions != 1 {
+				t.Errorf("definitions = %d: code files used the definition budget", definitions)
+			}
+			for _, rel := range []string{tc.cloud, tc.unread} {
+				for key := range s.modHashes {
+					if rel != "" && strings.HasPrefix(key, filepath.Join(root, filepath.FromSlash(rel))) {
+						t.Errorf("%s was read", key)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A placeholder folder and a junction are never listed, a placeholder file is
+// never opened, and a junction named like code is not a regular file.
+func TestClaudeModCodeFilesNeverOpened(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "plugin")
+	fs.addFile(filepath.Join(root, "hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+	fs.addFile(filepath.Join(root, "hooks/mod.mjs"), "m")
+	fs.addFile(filepath.Join(root, "cloudy/x.ts"), "x")
+	fs.addFile(filepath.Join(root, "cloud.ts"), "c")
+	fs.addJunction(filepath.Join(root, "linked"), filepath.Join(root, "cloudy"))
+	fs.addJunction(filepath.Join(root, "odd.js"), filepath.Join(root, "cloudy"))
+	fs.commit()
+	dirInfo, _ := executor.MockDirEntry("odd.js", true).Info()
+	m.SetFileInfo(filepath.Join(root, "odd.js"), dirInfo)
+	traps := []string{filepath.Join(root, "cloudy"), filepath.Join(root, "cloud.ts"), filepath.Join(root, "linked")}
+	e := &trapExec{pluginMock: m, t: t, traps: traps}
+	d := NewSkillsDetector(e)
+	d.placeholder = func(_ os.FileInfo, p string) bool { return p == traps[0] || p == traps[1] }
+	definitions := 0
+	s := &pluginScan{d: d, ctx: t.Context(), home: testHome, definitions: &definitions, memo: map[string]*skillScan{}, evidence: newPluginEvidence()}
+	p := newPlugin("inventory-proof@example-mods", "inventory-proof", model.PluginInstallMarketplace, model.PluginScopeUser)
+	p.InstanceID, p.InstallPath = "inst_test", root
+	(&claudeAdapter{s: s, gd: s.guarded(root)}).components(p, nil, nil)
+	if len(p.CodeFiles) != 1 || p.CodeFiles[0].Path != "hooks/mod.mjs" || p.CodeFilesStatus != model.ModCodeFilesPartial || p.CodeFilesDigest != "" {
+		t.Fatalf("code files = %+v %s %q", p.CodeFiles, p.CodeFilesStatus, p.CodeFilesDigest)
+	}
+}
+
+func TestClaudeModCodeFilesAbsentWithoutModule(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, "plugin")
+	mustWrite(t, filepath.Join(root, "hooks/hooks.json"), `{"hooks":{}}`)
+	mustWrite(t, filepath.Join(root, "src/a.ts"), "a")
+	p, s := scanClaudeHooks(t, home, root, "", nil, "")
+	out, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.CodeFilesStatus != "" || strings.Contains(string(out), `"code_file`) || s.modFiles != 0 {
+		t.Fatalf("plugin without a module listed code files: %s", out)
+	}
+}
+
+func TestPluginRetryRestoresModCounters(t *testing.T) {
+	definitions := 0
+	s := &pluginScan{definitions: &definitions, evidence: newPluginEvidence(), modFiles: 3, modHashes: map[string]hookModuleMeta{"/a.js": {hash: "a"}}}
+	restore := s.snapshotRetry()
+	s.modFiles, s.modHashes["/b.js"] = 9, hookModuleMeta{hash: "b"}
+	restore()
+	if s.modFiles != 3 || len(s.modHashes) != 1 || s.modHashes["/a.js"].hash != "a" {
+		t.Fatalf("retry kept mod reads: %d %+v", s.modFiles, s.modHashes)
 	}
 }
 

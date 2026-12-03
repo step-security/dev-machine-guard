@@ -1928,8 +1928,8 @@ func TestReadRegistryValue_QueryOutput(t *testing.T) {
 	}
 }
 
-// trapExec fails the test when a trapped path is resolved, stat'ed or read,
-// and records the roots of every guarded reader built over it.
+// trapExec fails the test when a trapped path is resolved, stat'ed, listed or
+// read, and records the roots of every guarded reader built over it.
 type trapExec struct {
 	*pluginMock
 	t     *testing.T
@@ -1961,6 +1961,11 @@ func (e *trapExec) EvalSymlinks(p string) (string, error) {
 func (e *trapExec) ReadFile(p string) ([]byte, error) {
 	e.touch(p)
 	return e.pluginMock.ReadFile(p)
+}
+
+func (e *trapExec) ReadDir(p string) ([]os.DirEntry, error) {
+	e.touch(p)
+	return e.pluginMock.ReadDir(p)
 }
 
 func rulesSetting(t *testing.T, src model.AgentConfigSource) model.AgentConfigSetting {

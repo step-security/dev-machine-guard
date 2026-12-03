@@ -1,10 +1,26 @@
 package tcc
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"testing"
 )
+
+func TestPlaceholder_RegularFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.ts")
+	if err := os.WriteFile(p, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Placeholder(fi, p) {
+		t.Error("Placeholder(regular file) = true, want false")
+	}
+}
 
 func TestParseRemoteMounts(t *testing.T) {
 	mountinfo := `22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw

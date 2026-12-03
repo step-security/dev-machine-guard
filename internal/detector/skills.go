@@ -87,11 +87,14 @@ type SkillsDetector struct {
 	agentVersions map[string]string // model.Agent* name → already-collected version
 	configAgents  map[string]bool   // agent configuration names detected by the inventory
 	mcpAuth       *MCPAuthResolver  // sign-in status for plugin MCP servers; nil leaves it unset
+	// placeholder reports a cloud placeholder from a listing's stat, so its
+	// content is never read and a placeholder folder is never listed.
+	placeholder func(fi os.FileInfo, path string) bool
 }
 
 // NewSkillsDetector constructs a SkillsDetector.
 func NewSkillsDetector(exec executor.Executor) *SkillsDetector {
-	return &SkillsDetector{exec: exec, now: time.Now}
+	return &SkillsDetector{exec: exec, now: time.Now, placeholder: tcc.Placeholder}
 }
 
 // WithAgentVersions supplies versions from the AI CLI inventory, keyed by agent name.

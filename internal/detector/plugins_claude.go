@@ -1,9 +1,14 @@
 package detector
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1362,7 +1367,112 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 			}
 		}
 	}
+	for _, c := range p.Components {
+		if c.Kind == model.PluginComponentHook && len(c.Modules) > 0 {
+			r.codeFiles()
+			break
+		}
+	}
+}
 
+// modCodeExts are the extensions Claude Code loads a mod module or import from.
+var modCodeExts = []string{".ts", ".tsx", ".jsx", ".js", ".mjs", ".cjs", ".mts", ".cts"}
+
+// codeFiles lists every file under the plugin root named like code, with its
+// size and hash: a superset of what the hook modules can import, since Claude
+// Code loads only files inside the plugin folder. Symlinks are not followed: a
+// link inside the folder names a file listed under its real path, and Claude
+// Code refuses one that leaves it. Generated types and .git are skipped.
+func (r *pluginRootScan) codeFiles() {
+	var files []model.ModCodeFile
+	var total int64
+	partial, limited := false, false
+	visited := 0
+	var walk func(dir, rel string, depth int)
+	walk = func(dir, rel string, depth int) {
+		visited++
+		if r.s.ctx.Err() != nil || visited > maxComponentDirs {
+			partial = true
+			return
+		}
+		entries, code := r.s.listDir(r.gd, dir)
+		if code != "" {
+			partial = true
+			return
+		}
+		slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+		for _, e := range entries {
+			if limited || r.s.ctx.Err() != nil {
+				return
+			}
+			name := e.Name()
+			p, childRel := filepath.Join(dir, name), path.Join(rel, name)
+			isCode := slices.Contains(modCodeExts, strings.ToLower(path.Ext(name)))
+			switch {
+			case e.Type()&fs.ModeSymlink != 0:
+				continue
+			case e.IsDir():
+				if name == ".git" || childRel == ".claude-plugin/types" {
+					continue
+				}
+			case !isCode:
+				continue
+			}
+			// A placeholder's stat comes from the listing; listing the folder
+			// or reading the file would start a download.
+			fi, err := e.Info()
+			if err != nil || r.s.d.placeholder(fi, p) {
+				partial = true
+				continue
+			}
+			if e.IsDir() {
+				if depth == maxComponentWalkDepth {
+					partial = true
+					continue
+				}
+				walk(p, childRel, depth+1)
+				continue
+			}
+			if len(files) == maxModCodeFiles || total+fi.Size() > maxModCodeBytes {
+				limited = true
+				return
+			}
+			meta := r.s.hashFile(r.gd, p, &r.s.modHashes, &r.s.modFiles, maxModFileReads)
+			switch {
+			case meta.code == model.AgentScanErrLimitExceeded:
+				limited = true
+				return
+			case meta.status != model.AgentConfigScriptHashed:
+				partial = true
+			case total+meta.size > maxModCodeBytes:
+				limited = true
+				return
+			default:
+				total += meta.size
+				files = append(files, model.ModCodeFile{Path: childRel, SizeBytes: meta.size, SHA256: meta.hash})
+			}
+		}
+	}
+	walk(r.root, "", 0)
+	if r.s.ctx.Err() != nil {
+		partial = true
+	}
+	slices.SortFunc(files, func(a, b model.ModCodeFile) int { return strings.Compare(a.Path, b.Path) })
+	r.p.CodeFiles, r.p.CodeFileCount = files, len(files)
+	switch {
+	case limited:
+		r.p.CodeFilesStatus = model.ModCodeFilesLimitExceeded
+	case partial:
+		r.p.CodeFilesStatus = model.ModCodeFilesPartial
+	default:
+		r.p.CodeFilesStatus = model.ModCodeFilesComplete
+		var lines strings.Builder
+		for _, f := range files {
+			lines.WriteString(f.SHA256 + "  " + f.Path + "\n")
+		}
+		sum := sha256.Sum256([]byte(lines.String()))
+		r.p.CodeFilesDigest = hex.EncodeToString(sum[:])
+	}
 }
 
 // skillsUnder emits every skill directory found under dir with the plugin's
