@@ -1545,11 +1545,12 @@ func (a *configAgent) scriptPath(ref sourceRef, line commandLine) (string, bool)
 }
 
 // splitCommand splits shell text into tokens, or returns nil when the text
-// chains commands. Windows text splits on spaces and tabs with no escape
-// character, so C:\Users\a\hook.ps1 stays whole.
+// chains commands; a newline inside the text runs a second command. Windows
+// text splits on spaces and tabs with no escape character, so
+// C:\Users\a\hook.ps1 stays whole.
 func (c *configScan) splitCommand(line commandLine) []string {
-	t := line.text
-	if strings.ContainsAny(t, ";|`") || strings.Contains(t, "&&") || strings.Contains(t, "$(") {
+	t := strings.TrimSpace(line.text)
+	if strings.ContainsAny(t, ";|`\n") || strings.Contains(t, "&&") || strings.Contains(t, "$(") {
 		return nil
 	}
 	var tokens []string
@@ -1864,7 +1865,7 @@ func (c *configScan) gitRemoteURL(raw string) string {
 			return ""
 		}
 		out = sanitizeLocation(raw)
-		if strings.HasPrefix(raw, "git@") {
+		if out != "" && strings.HasPrefix(raw, "git@") {
 			out = "git@" + out
 		}
 	} else if strings.Contains(raw, "@") {

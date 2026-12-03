@@ -1391,7 +1391,11 @@ func (r *pluginRootScan) codeFiles() {
 	var walk func(dir, rel string, depth int)
 	walk = func(dir, rel string, depth int) {
 		visited++
-		if r.s.ctx.Err() != nil || visited > maxComponentDirs {
+		if visited > maxComponentDirs {
+			limited = true
+			return
+		}
+		if r.s.ctx.Err() != nil {
 			partial = true
 			return
 		}

@@ -3731,6 +3731,10 @@ func TestClaudeModCodeFiles(t *testing.T) {
 	}
 	withCloud := maps.Clone(many)
 	withCloud["a/cloud.ts"] = "c"
+	wide := map[string]string{}
+	for i := range maxComponentDirs {
+		wide[fmt.Sprintf("z%03d/notes.txt", i)] = "n"
+	}
 	mib := func(n int) string { return strings.Repeat("x", n<<20) }
 	tests := []struct {
 		name   string
@@ -3768,6 +3772,7 @@ func TestClaudeModCodeFiles(t *testing.T) {
 		{name: "total over 8 MiB", files: map[string]string{"a.js": mib(3), "b.js": mib(3), "c.js": mib(3)}, unread: "c.js",
 			want: []string{"a.js", "b.js"}, status: model.ModCodeFilesLimitExceeded},
 		{name: "scan read budget spent", spent: true, status: model.ModCodeFilesLimitExceeded},
+		{name: "folder count", files: wide, want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesLimitExceeded},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

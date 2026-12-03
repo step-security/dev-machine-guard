@@ -2204,6 +2204,7 @@ func TestAgentConfig_GitRemoteURL(t *testing.T) {
 		{"question mark in password", "https://bob:12?x@git.example.com/o/r.git", ""},
 		{"at in scp path", "git@git.example.com:o/r@v.git", ""},
 		{"password in scp form", "user:s3cretpw@git.example.com:test-org/widgets.git", ""},
+		{"scp path over the cap", "git@git.example.com:" + strings.Repeat("a", maxPathBytes), ""},
 		{"cut", long, long[:maxConfigRemoteBytes]},
 	}
 	for _, tc := range tests {
@@ -2273,6 +2274,8 @@ func TestAgentConfig_ScriptPath(t *testing.T) {
 		{"HOME", sh("$HOME/bin/check.sh"), false, testHome + "/bin/check.sh"},
 		{"braced HOME", sh("${HOME}/bin/check.sh"), false, testHome + "/bin/check.sh"},
 		{"cleaned", sh("/opt/hooks/../bin/./check.sh"), false, "/opt/bin/check.sh"},
+		{"trailing newline", sh("/opt/hooks/check.sh\n"), false, "/opt/hooks/check.sh"},
+		{"two lines", sh("/opt/a.sh\n/opt/b.sh"), false, ""},
 		{"bash", sh("bash /opt/check.sh"), false, "/opt/check.sh"},
 		{"bash by path with flags", sh("/bin/bash -eu /opt/check.sh"), false, "/opt/check.sh"},
 		{"bash inline", sh("bash -lc 'echo hi'"), false, ""},
@@ -2357,6 +2360,8 @@ func TestAgentConfig_ScriptPathWindows(t *testing.T) {
 		want      string
 	}{
 		{"drive path", hook(`C:\Users\a\hook.ps1`), false, `C:\Users\a\hook.ps1`},
+		{"trailing line break", hook("C:\\Users\\a\\hook.ps1\r\n"), false, `C:\Users\a\hook.ps1`},
+		{"two lines", hook("C:\\a.ps1\r\nC:\\b.ps1"), false, ""},
 		{"double quoted", hook(`"C:\Program Files\Corp\x.ps1" arg`), false, `C:\Program Files\Corp\x.ps1`},
 		{"single quoted in a hook", hook(`'C:\Program Files\Corp\x.ps1'`), false, `C:\Program Files\Corp\x.ps1`},
 		{"single quotes not grouped", commandLine{text: `'C:\Program Files\Corp\x.ps1'`}, false, ""},
