@@ -1,2 +1,6 @@
 # CLI golden comparisons use the exact LF bytes emitted by Go on every OS.
 internal/cli/testdata/*.golden.* text eol=lf
+
+# Maven settings corpus and Java fixtures are compared byte for byte, CRLF cases included.
+internal/devicepolicy/testdata/maven-settings/** -text
+internal/devicepolicy/testdata/java_*.json -text

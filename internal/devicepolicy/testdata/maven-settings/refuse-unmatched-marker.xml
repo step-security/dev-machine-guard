@@ -1,0 +1,10 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <!-- StepSecurity java maven dmg mirror begin -->
+    <mirror>
+      <id>corp</id>
+      <url>https://repo.corp.example/maven</url>
+      <mirrorOf>internal-repo</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

@@ -78,6 +78,12 @@ func MavenXMLEnd(dec *xml.Decoder) error {
 // MavenConfigKind is the source-ID kind for a Maven or Gradle configuration scope.
 func MavenConfigKind(manager, scope string) string { return manager + "_config_" + scope }
 
+// mavenHasDTD matches a DOCTYPE in any case, or an ENTITY, anywhere in the
+// bytes, comments and CDATA included.
+func mavenHasDTD(data []byte) bool {
+	return bytes.Contains(bytes.ToUpper(data), []byte("<!DOCTYPE")) || bytes.Contains(data, []byte("<!ENTITY"))
+}
+
 // MavenXML returns a strict decoder for bounded Maven and Gradle XML. A
 // DOCTYPE is rejected outright, so no entity or external resolution ever
 // happens. Older POMs and settings declare ISO-8859-1, which is decoded.
@@ -86,7 +92,7 @@ func MavenXML(data []byte) (*xml.Decoder, error) {
 		return nil, errors.New("invalid metadata")
 	}
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	if bytes.Contains(bytes.ToUpper(data), []byte("<!DOCTYPE")) || bytes.Contains(data, []byte("<!ENTITY")) {
+	if mavenHasDTD(data) {
 		return nil, errors.New("document type declarations are not supported")
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
@@ -791,13 +797,14 @@ func (a *MavenConfigSnapshot) parseSettings(f *model.RubyConfigFile, data []byte
 		repos = append(repos, MavenKinds(p.Repositories, p.PluginRepositories, mavenProfile(p.ID))...)
 	}
 	a.repositories(f, repos)
+	managedMirrors, managedServers := mavenManagedIndices(data)
 	for i, m := range doc.Mirrors {
 		if i >= mavenIndexLimit {
 			a.limitation(f, "record_limit")
 			break
 		}
 		prefix := "mirrors." + strconv.Itoa(i) + "."
-		a.label(f, prefix+"id", m.ID)
+		a.managedLabel(f, prefix+"id", m.ID, managedMirrors[i])
 		a.selector(f, prefix+"mirror_of", m.MirrorOf)
 		a.selector(f, prefix+"mirror_of_layouts", m.MirrorOfLayouts)
 		// A present mirror is unblocked unless it says otherwise.
@@ -831,7 +838,7 @@ func (a *MavenConfigSnapshot) parseSettings(f *model.RubyConfigFile, data []byte
 			break
 		}
 		prefix := "servers." + strconv.Itoa(i) + "."
-		a.label(f, prefix+"id", s.ID)
+		a.managedLabel(f, prefix+"id", s.ID, managedServers[i])
 		form := mavenCredential(s.Password)
 		if form == "" {
 			form = mavenCredential(s.Passphrase)
@@ -896,6 +903,41 @@ func (a *MavenConfigSnapshot) label(f *model.RubyConfigFile, key string, p *stri
 			a.limitation(f, "unsupported_format")
 		}
 	}
+}
+
+// managedLabel reports a policy-managed ID as "managed": the ID itself is an
+// opaque credential lookup key.
+func (a *MavenConfigSnapshot) managedLabel(f *model.RubyConfigFile, key string, p *string, managed bool) {
+	if managed {
+		a.setting(f, key, "managed", false)
+		return
+	}
+	a.label(f, key, p)
+}
+
+// mavenManagedIndices returns the mirror and server positions inside verified
+// ownership markers of either lane. Unmarked entries are never managed,
+// whatever their ID looks like.
+func mavenManagedIndices(data []byte) (mirrors, servers map[int]bool) {
+	mirrors, servers = map[int]bool{}, map[int]bool{}
+	// Most files hold no marker; skip the second parse for them.
+	if !MavenMentionsMarker(data) {
+		return mirrors, servers
+	}
+	layout, refusal := ScanMavenSettings(data)
+	if layout == nil || refusal != "" {
+		return mirrors, servers
+	}
+	for _, lane := range []string{MavenLaneDMG, MavenLaneMDM} {
+		mirror, server, _ := layout.Lane(lane)
+		if mirror != nil {
+			mirrors[mirror.Index] = true
+		}
+		if server != nil {
+			servers[server.Index] = true
+		}
+	}
+	return mirrors, servers
 }
 
 func (a *MavenConfigSnapshot) selector(f *model.RubyConfigFile, key string, p *string) {
@@ -1411,4 +1453,425 @@ func mavenIndexed(key string) (index, field string, ok bool) {
 		return "", "", false
 	}
 	return parts[1], parts[2], true
+}
+
+// Ownership lanes of the Maven settings elements the device policy manages:
+// DMG and the exported MDM scripts each wrap one mirror and one server in
+// their own marker comments.
+const (
+	MavenLaneDMG = "dmg"
+	MavenLaneMDM = "mdm"
+	// MavenSettingsMaxBytes bounds a settings.xml the policy reads or writes.
+	MavenSettingsMaxBytes = 1 << 20
+	mavenMaxDepth         = 128
+	mavenMarkerText       = "StepSecurity java maven"
+)
+
+var (
+	// mavenOwnedIDPattern is the shape of a managed mirror and server ID.
+	mavenOwnedIDPattern = regexp.MustCompile(`^stepsecurity-[0-9a-f]{32}$`)
+	mavenDeclEncoding   = regexp.MustCompile(`\bencoding\s*=\s*["']([^"']*)["']`)
+	mavenOwnedFields    = map[string][]string{"mirror": {"id", "url", "mirrorOf"}, "server": {"id", "username", "password"}}
+	mavenMarkerLower    = []byte(strings.ToLower(mavenMarkerText))
+	// mavenSettingsNamespaces are the namespaces Maven has given settings.xml:
+	// 1.0.0 to 1.2.0 for Maven 3, 1.3.0 and 2.0.0 for Maven 4. Maven reads a
+	// root in any namespace; this list keeps other XML out.
+	mavenSettingsNamespaces = []string{
+		"",
+		"http://maven.apache.org/SETTINGS/1.0.0",
+		"http://maven.apache.org/SETTINGS/1.1.0",
+		"http://maven.apache.org/SETTINGS/1.2.0",
+		"http://maven.apache.org/SETTINGS/1.3.0",
+		"http://maven.apache.org/SETTINGS/2.0.0",
+	}
+)
+
+// MavenMentionsMarker reports whether data holds the marker text in any letter
+// case. The scanner takes every comment that does for a marker and refuses a
+// malformed one, so data without the text holds no marker of either lane.
+func MavenMentionsMarker(data []byte) bool {
+	return bytes.Contains(bytes.ToLower(data), mavenMarkerLower)
+}
+
+// MavenMarker returns one ownership marker comment; kind is mirror or server
+// and edge is begin or end.
+func MavenMarker(lane, kind, edge string) string {
+	return "<!-- " + mavenMarkerText + " " + lane + " " + kind + " " + edge + " -->"
+}
+
+// MavenTag locates one element in the raw bytes.
+type MavenTag struct {
+	Start, StartEnd int // the start tag, or the whole element when self-closing
+	EndStart, End   int // the end tag; EndStart == End when self-closing
+	Prefix          string
+}
+
+// SelfClosing reports whether the element was written as <name/>.
+func (t MavenTag) SelfClosing() bool { return t.EndStart == t.End }
+
+// MavenElement is a mirror or server directly inside its container.
+type MavenElement struct {
+	Tag   MavenTag
+	Index int    // position among the container's mirror or server children
+	Lane  string // owning lane, "" outside markers
+	// Fields holds each direct child's trimmed text by local name, or "\x00"
+	// when the child repeats or holds elements.
+	Fields map[string]string
+}
+
+// MavenOwnedSpan is one lane's marker pair inside a container.
+type MavenOwnedSpan struct {
+	Start, End int           // begin marker start to end marker end
+	Element    *MavenElement // nil when the markers enclose no element
+}
+
+// MavenContainer is the root's mirrors or servers element.
+type MavenContainer struct {
+	Tag      MavenTag
+	Elements []*MavenElement
+	Owned    map[string]*MavenOwnedSpan // by lane
+}
+
+// MavenSettingsLayout is the byte layout of a supported settings.xml.
+type MavenSettingsLayout struct {
+	Root             MavenTag
+	Mirrors, Servers *MavenContainer
+	// Refusal is the first structural problem found once the layout is known:
+	// container, markers or span_content. Empty when there is none.
+	Refusal string
+}
+
+// Lane returns the lane's owned mirror and server, and whether its markers exist.
+func (l *MavenSettingsLayout) Lane(lane string) (mirror, server *MavenElement, present bool) {
+	m, s := l.Mirrors.span(lane), l.Servers.span(lane)
+	if m != nil {
+		mirror = m.Element
+	}
+	if s != nil {
+		server = s.Element
+	}
+	return mirror, server, m != nil || s != nil
+}
+
+func (c *MavenContainer) span(lane string) *MavenOwnedSpan {
+	if c == nil {
+		return nil
+	}
+	return c.Owned[lane]
+}
+
+// OwnedID returns the lane's managed ID, "" when no owned element carries one.
+func (l *MavenSettingsLayout) OwnedID(lane string) string {
+	mirror, server, _ := l.Lane(lane)
+	for _, e := range []*MavenElement{mirror, server} {
+		if e != nil && e.Fields["id"] != "" {
+			return e.Fields["id"]
+		}
+	}
+	return ""
+}
+
+// ScanMavenSettings maps a settings.xml into byte spans without decoding
+// anything it cannot edit in place. A nil layout comes with the reason the
+// file cannot be read at all: size, encoding, dtd, malformed, depth or root.
+// Otherwise the layout's Refusal names any structural problem in it.
+func ScanMavenSettings(raw []byte) (*MavenSettingsLayout, string) {
+	if len(raw) > MavenSettingsMaxBytes {
+		return nil, "size"
+	}
+	bom := 0
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		bom = 3
+	}
+	body := raw[bom:]
+	// utf8.Valid also rejects UTF-16 and UTF-32 byte order marks.
+	if bytes.IndexByte(body, 0) >= 0 || !utf8.Valid(body) || !mavenDeclaresUTF8(body) {
+		return nil, "encoding"
+	}
+	if mavenHasDTD(body) {
+		return nil, "dtd"
+	}
+	s := &mavenScan{raw: raw, layout: &MavenSettingsLayout{}}
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	dec.Strict = true
+	for {
+		start := bom + int(dec.InputOffset())
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, "malformed"
+		}
+		end := bom + int(dec.InputOffset())
+		var ok bool
+		switch t := tok.(type) {
+		case xml.StartElement:
+			ok = s.startElement(t, start, end)
+		case xml.EndElement:
+			s.endElement(start, end)
+			ok = true
+		case xml.CharData:
+			ok = s.charData(t)
+		case xml.Comment:
+			s.comment(string(t), start, end)
+			ok = true
+		case xml.ProcInst:
+			ok = !strings.EqualFold(t.Target, "xml") || start == bom
+			s.procInst()
+		}
+		if !ok {
+			return nil, "malformed"
+		}
+	}
+	switch {
+	case !s.rootDone:
+		return nil, "malformed"
+	case s.tooDeep:
+		return nil, "depth"
+	case s.badRoot:
+		return nil, "root"
+	}
+	for _, lane := range []string{MavenLaneDMG, MavenLaneMDM} {
+		s.checkLane(lane)
+	}
+	return s.layout, s.layout.Refusal
+}
+
+// mavenDeclaresUTF8 reports whether an XML declaration, if any, names UTF-8.
+func mavenDeclaresUTF8(body []byte) bool {
+	if len(body) < 6 || !bytes.HasPrefix(body, []byte("<?xml")) || !unicode.IsSpace(rune(body[5])) {
+		return true
+	}
+	end := bytes.Index(body, []byte("?>"))
+	if end < 0 {
+		return true
+	}
+	m := mavenDeclEncoding.FindSubmatch(body[:end])
+	return m == nil || strings.EqualFold(string(m[1]), "UTF-8")
+}
+
+type mavenFrame int
+
+const (
+	mavenFrameOther mavenFrame = iota
+	mavenFrameRoot
+	mavenFrameContainer
+	mavenFrameElement
+	mavenFrameField
+)
+
+type mavenScan struct {
+	raw              []byte
+	layout           *MavenSettingsLayout
+	stack            []mavenFrame
+	rootSpace        string
+	rootDone         bool
+	tooDeep, badRoot bool
+
+	container      *MavenContainer
+	containerSpace string
+	kind           string // mirror or server, for the open container
+	span           *MavenOwnedSpan
+	spanLane       string
+
+	element      *MavenElement
+	field        string
+	fieldText    strings.Builder
+	fieldComplex bool
+}
+
+func (s *mavenScan) refuse(code string) {
+	if s.layout.Refusal == "" {
+		s.layout.Refusal = code
+	}
+}
+
+func (s *mavenScan) top() mavenFrame {
+	if len(s.stack) == 0 {
+		return mavenFrameOther
+	}
+	return s.stack[len(s.stack)-1]
+}
+
+func (s *mavenScan) owned() bool { return s.element != nil && s.element.Lane != "" }
+
+func (s *mavenScan) startElement(t xml.StartElement, start, end int) bool {
+	depth := len(s.stack) + 1
+	if depth > mavenMaxDepth {
+		s.tooDeep = true
+	}
+	tag := MavenTag{Start: start, StartEnd: end, Prefix: mavenLexicalPrefix(s.raw[start:end])}
+	frame := mavenFrameOther
+	parent := s.top()
+	switch {
+	case depth == 1:
+		if s.rootDone {
+			return false
+		}
+		frame, s.layout.Root, s.rootSpace = mavenFrameRoot, tag, t.Name.Space
+		s.badRoot = t.Name.Local != "settings" || !slices.Contains(mavenSettingsNamespaces, t.Name.Space)
+	case parent == mavenFrameRoot && (t.Name.Local == "mirrors" || t.Name.Local == "servers"):
+		frame = mavenFrameContainer
+		slot := &s.layout.Mirrors
+		if t.Name.Local == "servers" {
+			slot = &s.layout.Servers
+		}
+		if *slot != nil || t.Name.Space != s.rootSpace {
+			s.refuse("container")
+			break
+		}
+		*slot = &MavenContainer{Tag: tag, Owned: map[string]*MavenOwnedSpan{}}
+		s.container, s.containerSpace, s.kind = *slot, t.Name.Space, strings.TrimSuffix(t.Name.Local, "s")
+	case parent == mavenFrameContainer && s.container != nil:
+		if s.span != nil && (s.span.Element != nil || t.Name.Local != s.kind || t.Name.Space != s.containerSpace) {
+			s.refuse("span_content")
+		}
+		if t.Name.Local != s.kind {
+			break
+		}
+		frame = mavenFrameElement
+		s.element = &MavenElement{Tag: tag, Index: len(s.container.Elements), Fields: map[string]string{}}
+		s.container.Elements = append(s.container.Elements, s.element)
+		if s.span != nil && s.span.Element == nil {
+			s.span.Element, s.element.Lane = s.element, s.spanLane
+			// A rewrite replaces the whole span and would drop an attribute.
+			if len(t.Attr) != 0 {
+				s.refuse("span_content")
+			}
+		}
+	case parent == mavenFrameElement:
+		frame = mavenFrameField
+		local := t.Name.Local
+		_, repeated := s.element.Fields[local]
+		if s.owned() && (repeated || len(t.Attr) != 0 || t.Name.Space != s.containerSpace || !slices.Contains(mavenOwnedFields[s.kind], local)) {
+			s.refuse("span_content")
+		}
+		s.element.Fields[local] = "\x00"
+		s.field, s.fieldComplex = local, repeated
+		s.fieldText.Reset()
+	case parent == mavenFrameField || (parent == mavenFrameOther && s.field != ""):
+		s.fieldComplex = true
+		if s.owned() {
+			s.refuse("span_content")
+		}
+	}
+	s.stack = append(s.stack, frame)
+	return true
+}
+
+func (s *mavenScan) endElement(start, end int) {
+	frame := s.top()
+	s.stack = s.stack[:len(s.stack)-1]
+	switch frame {
+	case mavenFrameRoot:
+		s.layout.Root.EndStart, s.layout.Root.End = start, end
+		s.rootDone = true
+	case mavenFrameContainer:
+		if s.container != nil {
+			s.container.Tag.EndStart, s.container.Tag.End = start, end
+			if s.span != nil {
+				s.refuse("markers")
+			}
+		}
+		s.container, s.span = nil, nil
+	case mavenFrameElement:
+		s.element.Tag.EndStart, s.element.Tag.End = start, end
+		s.element = nil
+	case mavenFrameField:
+		if !s.fieldComplex {
+			s.element.Fields[s.field] = strings.TrimSpace(s.fieldText.String())
+		}
+		s.field = ""
+	}
+}
+
+func (s *mavenScan) charData(t xml.CharData) bool {
+	text := len(bytes.TrimSpace(t)) > 0
+	switch s.top() {
+	case mavenFrameOther:
+		if len(s.stack) == 0 {
+			return !text
+		}
+	case mavenFrameField:
+		s.fieldText.Write(t)
+	case mavenFrameElement:
+		if text && s.owned() {
+			s.refuse("span_content")
+		}
+	case mavenFrameContainer:
+		if text && s.span != nil {
+			s.refuse("span_content")
+		}
+	}
+	return true
+}
+
+func (s *mavenScan) procInst() {
+	if (s.top() == mavenFrameContainer && s.span != nil) || s.owned() {
+		s.refuse("span_content")
+	}
+}
+
+func (s *mavenScan) comment(text string, start, end int) {
+	if !MavenMentionsMarker([]byte(text)) {
+		return
+	}
+	fields := strings.Fields(strings.TrimPrefix(text, " "+mavenMarkerText+" "))
+	if s.top() != mavenFrameContainer || s.container == nil || len(fields) != 3 || MavenMarker(fields[0], fields[1], fields[2]) != "<!--"+text+"-->" ||
+		(fields[0] != MavenLaneDMG && fields[0] != MavenLaneMDM) || fields[1] != s.kind {
+		s.refuse("markers")
+		return
+	}
+	lane := fields[0]
+	switch fields[2] {
+	case "begin":
+		if s.span != nil || s.container.Owned[lane] != nil {
+			s.refuse("markers")
+			return
+		}
+		s.span = &MavenOwnedSpan{Start: start}
+		s.container.Owned[lane], s.spanLane = s.span, lane
+	case "end":
+		if s.span == nil || s.spanLane != lane {
+			s.refuse("markers")
+			return
+		}
+		s.span.End, s.span = end, nil
+	default:
+		s.refuse("markers")
+	}
+}
+
+// checkLane requires a lane to have both marker pairs or neither, and its
+// owned elements to agree on one well-formed ID.
+func (s *mavenScan) checkLane(lane string) {
+	mirror, server, _ := s.layout.Lane(lane)
+	if (s.layout.Mirrors.span(lane) == nil) != (s.layout.Servers.span(lane) == nil) {
+		s.refuse("markers")
+		return
+	}
+	id := ""
+	for _, e := range []*MavenElement{mirror, server} {
+		if e == nil || e.Fields["id"] == "" {
+			continue
+		}
+		if !mavenOwnedIDPattern.MatchString(e.Fields["id"]) || (id != "" && id != e.Fields["id"]) {
+			s.refuse("markers")
+			return
+		}
+		id = e.Fields["id"]
+	}
+}
+
+// mavenLexicalPrefix returns the namespace prefix written in a start tag.
+func mavenLexicalPrefix(tag []byte) string {
+	name := bytes.TrimPrefix(tag, []byte("<"))
+	if i := bytes.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || r == '/' || r == '>' }); i >= 0 {
+		name = name[:i]
+	}
+	if i := bytes.IndexByte(name, ':'); i >= 0 {
+		return string(name[:i])
+	}
+	return ""
 }

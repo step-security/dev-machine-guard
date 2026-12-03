@@ -157,7 +157,8 @@ func TestPackageConfigLanes_FailureDoesNotSuppressSibling(t *testing.T) {
 	}{
 		{"npm failure still runs siblings", devicepolicy.TargetNPM},
 		{"PyPI failure still runs siblings", devicepolicy.TargetPyPI},
-		{"Go failure keeps earlier lanes", devicepolicy.TargetGo},
+		{"Go failure still runs Java", devicepolicy.TargetGo},
+		{"Java failure keeps earlier lanes", devicepolicy.TargetJava},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -167,7 +168,7 @@ func TestPackageConfigLanes_FailureDoesNotSuppressSibling(t *testing.T) {
 
 			runPackageConfigLanes(mock, progress.NewNoop(), fetcher, packageConfigReporter{}, "customer", "serial", "linux")
 
-			if got, want := strings.Join(fetcher.calls, ","), devicepolicy.TargetNPM+","+devicepolicy.TargetPyPI+","+devicepolicy.TargetGo; got != want {
+			if got, want := strings.Join(fetcher.calls, ","), strings.Join([]string{devicepolicy.TargetNPM, devicepolicy.TargetPyPI, devicepolicy.TargetGo, devicepolicy.TargetJava}, ","); got != want {
 				t.Errorf("lane calls = %q, want %q", got, want)
 			}
 			if _, err := os.Stat(filepath.Join(logDir, "ai-agent-hook-errors.jsonl")); !errors.Is(err, os.ErrNotExist) {
@@ -184,23 +185,19 @@ func TestPackageConfigLanes_UseSeparateTimeoutContexts(t *testing.T) {
 
 	runPackageConfigLanes(mock, progress.NewNoop(), fetcher, packageConfigReporter{}, "customer", "serial", "linux")
 
-	npmCtx := fetcher.contexts[devicepolicy.TargetNPM]
-	pypiCtx := fetcher.contexts[devicepolicy.TargetPyPI]
-	goCtx := fetcher.contexts[devicepolicy.TargetGo]
-	if npmCtx == nil || pypiCtx == nil || goCtx == nil {
-		t.Fatalf("lane contexts = %#v, want all three", fetcher.contexts)
+	distinct := map[context.Context]bool{}
+	for _, target := range []string{devicepolicy.TargetNPM, devicepolicy.TargetPyPI, devicepolicy.TargetGo, devicepolicy.TargetJava} {
+		ctx := fetcher.contexts[target]
+		if ctx == nil {
+			t.Fatalf("lane %s had no context", target)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("lane %s context has no deadline", target)
+		}
+		distinct[ctx] = true
 	}
-	if npmCtx == pypiCtx || npmCtx == goCtx || pypiCtx == goCtx {
+	if len(distinct) != 4 {
 		t.Error("package-config lanes shared a context")
-	}
-	if _, ok := npmCtx.Deadline(); !ok {
-		t.Error("npm context has no deadline")
-	}
-	if _, ok := pypiCtx.Deadline(); !ok {
-		t.Error("PyPI context has no deadline")
-	}
-	if _, ok := goCtx.Deadline(); !ok {
-		t.Error("Go context has no deadline")
 	}
 }
 
@@ -289,7 +286,7 @@ func TestWSLGuestPolicyRequestsUseGuestIdentity(t *testing.T) {
 		wantCalls int
 	}{
 		{"IDE extensions", runIDEExtensionEnforce, 1},
-		{"package configs", runPackageConfigEnforce, 3},
+		{"package configs", runPackageConfigEnforce, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := make(chan string, 8)

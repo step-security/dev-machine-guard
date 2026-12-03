@@ -19,6 +19,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/buildinfo"
 	"github.com/step-security/dev-machine-guard/internal/cli"
 	"github.com/step-security/dev-machine-guard/internal/config"
+	"github.com/step-security/dev-machine-guard/internal/containerlife"
 	"github.com/step-security/dev-machine-guard/internal/detector/configaudit"
 	"github.com/step-security/dev-machine-guard/internal/device"
 	"github.com/step-security/dev-machine-guard/internal/devicepolicy"
@@ -58,6 +59,14 @@ func auditSkipper(exec executor.Executor, cfg *cli.Config) *tcc.Skipper {
 const hookReconcileTimeout = 30 * time.Second
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "container" {
+		if err := containerlife.Run(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Hook hot path. Agents invoke `_hook` on every event and any non-zero
 	// exit is treated as a hook failure / block — so we MUST exit 0 even on
 	// malformed args. Skip every line below this branch (CLI parsing,
@@ -1175,6 +1184,14 @@ func runPackageConfigLanes(exec executor.Executor, log *progress.Logger, fetcher
 		wrapped := fmt.Errorf("go package-config enforce: %w", goErr)
 		log.Warn("%s", redact.String(wrapped.Error()))
 	}
+
+	javaCtx, javaCancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+	javaErr := runJavaPackageConfigLane(javaCtx, exec, log, fetcher, reporter, customerID, serial, platform)
+	javaCancel()
+	if javaErr != nil {
+		wrapped := fmt.Errorf("java package-config enforce: %w", javaErr)
+		log.Warn("%s", redact.String(wrapped.Error()))
+	}
 }
 
 func runNPMPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
@@ -1235,6 +1252,20 @@ func runPyPIPackageConfigLane(ctx context.Context, exec executor.Executor, log *
 
 func runGoPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
 	coordinator := &devicepolicy.GoCoordinator{
+		Fetcher:    fetcher,
+		Reporter:   reporter,
+		Exec:       exec,
+		CustomerID: customerID,
+		DeviceID:   serial,
+		Platform:   platform,
+		Logf:       func(format string, args ...any) { log.Debug(format, args...) },
+		Warnf:      log.Warn,
+	}
+	return coordinator.Reconcile(ctx)
+}
+
+func runJavaPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
+	coordinator := &devicepolicy.JavaCoordinator{
 		Fetcher:    fetcher,
 		Reporter:   reporter,
 		Exec:       exec,

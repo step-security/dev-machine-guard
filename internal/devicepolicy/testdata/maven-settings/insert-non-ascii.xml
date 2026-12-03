@@ -1,0 +1,9 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <!-- Zürich 開発 -->
+  <servers>
+    <server>
+      <id>büro</id>
+      <username>jürgen</username>
+    </server>
+  </servers>
+</settings>

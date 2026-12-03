@@ -64,3 +64,7 @@ func lockUnavailable(err error) bool {
 	// Darwin), which a switch rejects as a duplicate case.
 	return errno == syscall.ENOTSUP || errno == syscall.EOPNOTSUPP
 }
+
+// lockOpenBusy is false on POSIX: opening a file never fails because a peer
+// holds it.
+func lockOpenBusy(error) bool { return false }
