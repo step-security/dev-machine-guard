@@ -2110,6 +2110,7 @@ func TestAgentConfig_GitRemoteURL(t *testing.T) {
 		{"hash in password", "https://bob:12#x@git.example.com/o/r.git", ""},
 		{"question mark in password", "https://bob:12?x@git.example.com/o/r.git", ""},
 		{"at in scp path", "git@git.example.com:o/r@v.git", ""},
+		{"password in scp form", "user:s3cretpw@git.example.com:test-org/widgets.git", ""},
 		{"cut", long, long[:maxConfigRemoteBytes]},
 	}
 	for _, tc := range tests {

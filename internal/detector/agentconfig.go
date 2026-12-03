@@ -1734,8 +1734,9 @@ func (c *configScan) readGitRemote(gd *SkillsDetector, root string) string {
 
 // gitRemoteURL is a remote as sent. A scheme URL loses user info, query and
 // fragment; the user@host:path form keeps host and path, and the user only
-// when it is git; a local path is kept. A remote helper URL, a control byte
-// or a host that fails userHostMatches gives no remote.
+// when it is git; a local path is kept. A remote helper URL, a control byte,
+// a host that fails userHostMatches or any other value holding @ (it can
+// carry a password) gives no remote.
 func (c *configScan) gitRemoteURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || strings.ContainsFunc(raw, unicode.IsControl) || gitTransportRE.MatchString(raw) {
@@ -1755,6 +1756,8 @@ func (c *configScan) gitRemoteURL(raw string) string {
 		if strings.HasPrefix(raw, "git@") {
 			out = "git@" + out
 		}
+	} else if strings.Contains(raw, "@") {
+		return ""
 	}
 	if out == "" {
 		return ""
