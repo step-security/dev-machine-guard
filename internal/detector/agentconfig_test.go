@@ -2337,6 +2337,7 @@ func TestAgentConfig_ScriptPath(t *testing.T) {
 		{"node env file", sh("node --env-file .env hooks/x.js"), true, project + "/hooks/x.js"},
 		{"bun preload", sh("bun --preload ./a.ts hooks/x.ts"), true, project + "/hooks/x.ts"},
 		{"bun require", sh("bun -r ./a.ts hooks/x.ts"), true, project + "/hooks/x.ts"},
+		{"bun env file", sh("bun --env-file .env hooks/x.ts"), true, project + "/hooks/x.ts"},
 		{"deno config", sh("deno run --config deno.json hooks/x.ts"), true, project + "/hooks/x.ts"},
 		{"bash plus flag value", sh("bash +o posix /opt/x.sh"), false, "/opt/x.sh"},
 		{"bash flag value then inline", sh("bash -o pipefail -c x"), true, ""},

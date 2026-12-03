@@ -1665,7 +1665,7 @@ func scriptCandidate(tokens []string) (path string, interpreted bool) {
 		case "node":
 			valued = []string{"-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists"}
 		case "bun":
-			valued = []string{"-r", "--preload"}
+			valued = []string{"-r", "--preload", "--env-file"}
 		case "deno":
 			valued = []string{"-c", "--config"}
 		}
