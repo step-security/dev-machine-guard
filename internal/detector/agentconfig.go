@@ -1744,7 +1744,9 @@ func (c *configScan) expandPath(p string, ref sourceRef) string {
 // folders is read through the agent's reader. A managed source may name a file
 // elsewhere: it is read through a reader confined to the file's own folder,
 // and on Windows only on a local drive, since a network read ignores the
-// deadline. A user or project source naming a file elsewhere is not read.
+// deadline. That reader resolves the folder itself, under the guard, so a link
+// in the folder path into a protected folder is never followed. A user or
+// project source naming a file elsewhere is not read.
 func (a *configAgent) readScript(ref sourceRef, path string) hookModuleMeta {
 	s := a.c.s
 	if s.d.skipper.WithinProtected(path) {
@@ -1758,7 +1760,14 @@ func (a *configAgent) readScript(ref sourceRef, path string) hookModuleMeta {
 		case s.goos == model.PlatformWindows && !localDrivePath(path):
 			return hookModuleMeta{status: model.AgentConfigScriptUnreadable}
 		}
-		gd = s.d.componentReader(filepath.Dir(path))
+		own := *s.d
+		own.exec = s.d.exec.GuardedFiles([]string{filepath.Dir(path)}, func(p string) string {
+			if s.d.skipper.WithinProtected(p) {
+				return "tcc_protected"
+			}
+			return ""
+		}, maxJSONConfigBytes)
+		gd = &own
 	}
 	return s.hashFile(gd, path, &s.scriptHashes, &s.scriptReads, maxScriptHashes)
 }

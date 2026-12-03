@@ -2429,7 +2429,7 @@ func TestAgentConfig_ScriptStatus(t *testing.T) {
 		f.m.SetFileInfo(testHome+"/bin/pipe.sh", pipeFileInfo{"pipe.sh"})
 		f.m.SetFileInfo(testHome+"/bin/locked.sh", sizedInfo{"locked.sh", 10}) // stat succeeds, the read fails
 		f.fs.commit()
-		trap := &trapExec{pluginMock: f.m, t: t, traps: []string{"/opt/corp/outside.sh", "/opt/x/TOKEN=abc/run.sh"}}
+		trap := &trapExec{pluginMock: f.m, t: t, traps: []string{"/opt/corp/outside.sh", "/opt/x/TOKEN=abc/run.sh", "/opt/managed"}}
 		scan := f.scan(t, trap)
 		if scan == nil {
 			t.Fatal("agent_config section missing")
@@ -2479,7 +2479,7 @@ func TestAgentConfig_ScriptStatus(t *testing.T) {
 	if got := of(managed[0]); got != (status{"/opt/managed/audit.sh", model.AgentConfigScriptHashed, sha256Hex([]byte("audit")), 5}) {
 		t.Errorf("managed outside script = %+v", got)
 	}
-	if !slices.ContainsFunc(trap.roots, func(r []string) bool { return reflect.DeepEqual(r, []string{"/opt/managed", "/srv/managed"}) }) {
+	if !slices.ContainsFunc(trap.roots, func(r []string) bool { return reflect.DeepEqual(r, []string{"/opt/managed"}) }) {
 		t.Errorf("managed script reader roots = %q", trap.roots)
 	}
 
@@ -2521,6 +2521,76 @@ func TestAgentConfig_ScriptNeverOpened(t *testing.T) {
 		h := agentOf(t, f.scan(t, trap), "claude-code").Sources[0].Hooks[0]
 		if h.ScriptPath != unc || h.ScriptStatus != model.AgentConfigScriptUnreadable {
 			t.Errorf("script = %+v", h)
+		}
+	})
+}
+
+// rawReads records the reads made outside a guarded reader.
+type rawReads struct {
+	executor.Executor
+	paths []string
+}
+
+func (e *rawReads) EvalSymlinks(p string) (string, error) {
+	e.paths = append(e.paths, p)
+	return e.Executor.EvalSymlinks(p)
+}
+
+func (e *rawReads) Stat(p string) (os.FileInfo, error) {
+	e.paths = append(e.paths, p)
+	return e.Executor.Stat(p)
+}
+
+// A managed script outside the readable folders is read through a reader on
+// its own folder that resolves the folder under the guard: a folder reached
+// through a system link (/var to /private/var on macOS) still hashes, and a
+// link into a protected folder is refused with no raw read.
+func TestAgentConfig_ManagedScriptReader(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(path string) (hookModuleMeta, []string) {
+		raw := &rawReads{Executor: executor.NewReal()}
+		s := &pluginScan{d: NewSkillsDetector(raw).WithSkipper(tcc.New(home)), home: home, goos: runtime.GOOS}
+		a := &configAgent{c: &configScan{s: s}}
+		return a.readScript(managedRef("/managed-settings.json"), path), raw.paths
+	}
+	t.Run("system link", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "hooks", "x.sh") // not resolved: /var/folders/... on macOS
+		write(p, "x")
+		if meta, _ := read(p); meta.status != model.AgentConfigScriptHashed || meta.hash != sha256Hex([]byte("x")) {
+			t.Errorf("script = %+v, want hashed", meta)
+		}
+	})
+	t.Run("link into a protected folder", func(t *testing.T) {
+		if runtime.GOOS != model.PlatformDarwin {
+			t.Skip("protected folders exist on macOS only")
+		}
+		write(filepath.Join(home, "Documents", "hooks", "x.sh"), "x")
+		outside, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(outside, "link")
+		if err := os.Symlink(filepath.Join(home, "Documents", "hooks"), link); err != nil {
+			t.Fatal(err)
+		}
+		meta, raw := read(filepath.Join(link, "x.sh"))
+		if meta.status != model.AgentConfigScriptUnreadable {
+			t.Errorf("script = %+v, want unreadable", meta)
+		}
+		if len(raw) != 0 {
+			t.Errorf("raw reads = %q, want none", raw)
 		}
 	})
 }
