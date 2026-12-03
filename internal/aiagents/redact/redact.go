@@ -16,11 +16,14 @@ const Placeholder = "[REDACTED]"
 const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*` //#nosec G101 -- a key-name pattern, not a credential.
 
 // rule pairs a compiled regex with the submatch group whose content should be
-// replaced. group == 0 redacts the entire match.
+// replaced. group == 0 redacts the entire match. skip, when set, leaves a
+// match unchanged when it reports true for the group's text (RE2 has no
+// lookahead).
 type rule struct {
 	name  string
 	re    *regexp.Regexp
 	group int
+	skip  func(string) bool
 }
 
 // rules is intentionally conservative. Adding too aggressive a rule risks
@@ -261,13 +264,17 @@ var rules = []rule{
 		re:    regexp.MustCompile(`(?i)(--(?:password|passwd|pass|pwd|secret|key|token|api[-_]?key|auth|access[-_]?key|private[-_]?key|client[-_]?secret|credential)\b[ =\t]+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\"[^"]*"|\\.|\S)+)`),
 		group: 2,
 	},
-	// User credentials passed as `-u user:pass` or `--user=user:pass` (curl,
-	// wget and similar). A colon is required, so `git push -u origin` and
-	// `python -u x.py` stay; `docker run -u 1000:1000` is masked too.
+	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`
+	// or after a curl short-flag cluster (`-su user:pass`, `-fsSLu user:pass`).
+	// A quoted segment continues the value. The value must hold a colon and
+	// must not start with `-`, a URL scheme or a Windows drive, so
+	// `git push -u origin`, `sort -u -t: x`, `tool -u https://x` and
+	// `python -u C:\x.py` stay; `docker run -u 1000:1000` is masked too.
 	{
 		name:  "cli_user_flag",
-		re:    regexp.MustCompile(`(^|[\s;|&(])((?:-u|--user)(?:[ \t]+|=))("[^"]*:[^"]*"|'[^']*:[^']*'|[^\s"']*:\S*)`),
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|[^\s"'])+)`),
 		group: 3,
+		skip:  notUserCredential,
 	},
 	// Discord user/role mentions: `<@id>` or `<@!id>`. Snowflake IDs
 	// resolve to specific Discord accounts and are PII-grade.
@@ -337,8 +344,23 @@ func applyRule(s string, r rule) string {
 		if start < 0 || end < 0 || start > end || end > len(match) {
 			return Placeholder
 		}
+		if r.skip != nil && r.skip(match[start:end]) {
+			return match
+		}
 		return match[:start] + Placeholder + match[end:]
 	})
+}
+
+var (
+	schemePrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+	drivePrefix  = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+)
+
+// notUserCredential reports a -u or --user value that is not user:password:
+// no colon, another flag, a URL or a Windows path.
+func notUserCredential(v string) bool {
+	v = strings.TrimLeft(v, `"'`)
+	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
 }
 
 // Bytes is a convenience wrapper around String for []byte data.
