@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -96,9 +97,28 @@ type Deps struct {
 	InstallerBusy func() bool
 	// FreeBytes reports free space on the volume holding path.
 	FreeBytes func(path string) (uint64, error)
-	Now       func() time.Time
-	Logf      func(format string, args ...any)
+	// FirewallFault is told when the release's on-device firewall zip could
+	// not be staged; the agent was staged without it (the confirmed
+	// version's zip carried forward instead). nil means only log it.
+	FirewallFault func(kind FirewallFault, err error)
+	Now           func() time.Time
+	Logf          func(format string, args ...any)
 }
+
+// FirewallFault is why a release's on-device firewall zip was not staged.
+type FirewallFault int
+
+const (
+	// FirewallSignatureInvalid: its signed checksum is missing or does
+	// not verify against the release key.
+	FirewallSignatureInvalid FirewallFault = iota + 1
+	// FirewallChecksumMismatch: the file's sha256 is not the signed one.
+	FirewallChecksumMismatch
+	// FirewallDownloadFailed: no source served it (GitHub and mirror).
+	FirewallDownloadFailed
+	// FirewallStageFailed: a local failure (copy, write, disk full).
+	FirewallStageFailed
+)
 
 // Exit codes. Non-zero tells the bootstrap this updater failed (three in a
 // row make it fall back to the seed's updater).
@@ -808,6 +828,8 @@ func (t *tick) update(ctx context.Context, probationClosed bool) int {
 		t.d.Logf("self-update: target %s is quarantined (%s)", target, t.st.Quarantine[target].Reason)
 		return t.finish(ctx, ExitOK)
 	case target == st.Current && currentValid:
+		// A current version without the firewall zip (staged while the
+		// firewall was off) is not given one here; see stage().
 		return t.finish(ctx, ExitOK)
 	}
 
@@ -969,6 +991,13 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 	dir := t.L.VersionDir(v)
 	if _, err := os.Lstat(dir); err == nil {
 		if updatestate.VerifyVersionDir(dir, v) == nil {
+			// Reused as staged, even when it was staged while the firewall
+			// was off and so has no firewall zip that Client.Firewall now
+			// asks for: the firewall step then installs the seed's zip
+			// until a later release is staged with one (documented in
+			// packaging/windows/README.md). Follow-up: fetch just the
+			// missing zip into the existing version (verified against the
+			// release's signed checksum, manifest rewritten atomically).
 			t.d.Logf("self-update: reusing staged %s", v)
 			return "", nil
 		}
@@ -1019,6 +1048,24 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 		}
 		m.Files[a.File] = a.Checksum
 	}
+	if rel.Firewall != nil {
+		if kind, err := t.stageFirewall(ctx, v, *rel.Firewall, staging, m.Files); err != nil {
+			for _, n := range updatestate.OptionalVersionFiles {
+				_ = os.Remove(filepath.Join(staging, n))
+				delete(m.Files, n)
+			}
+			t.d.Logf("self-update: staging %s without its on-device firewall zip: %v", v, err)
+			if t.d.FirewallFault != nil {
+				t.d.FirewallFault(kind, err)
+			}
+		}
+	}
+	if err := checkpoint("S4.firewall"); err != nil {
+		return EventStageFailed, err
+	}
+	if t.d.Client.Firewall && m.Files[updatestate.FirewallZipFile] == "" {
+		t.carryFirewall(staging, m.Files)
+	}
 	for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
 		if err := t.d.VerifyPublisher(filepath.Join(staging, f)); err != nil {
 			return EventVerifyFailed, fmt.Errorf("%w: %s: %w", ErrVerify, f, err)
@@ -1043,6 +1090,130 @@ func (t *tick) stage(ctx context.Context, rel *Release) (string, error) {
 	return "", nil
 }
 
+// stageFirewall puts the on-device firewall zip of a release into staging,
+// with its sha256 and signed checksum beside it (the files the firewall step
+// installs from), and records all three in files. Its signature is checked
+// first, on its own. A zip with the same sha256 in the confirmed version is
+// copied rather than downloaded again: most releases carry the firewall the
+// previous one did. On failure it returns why; the caller then stages the
+// agent without the zip (files and staging may hold some of the three).
+func (t *tick) stageFirewall(ctx context.Context, v updatestate.Version, a Asset, staging string, files map[string]string) (FirewallFault, error) {
+	if err := t.d.Client.VerifyAsset(a); err != nil {
+		return FirewallSignatureInvalid, err
+	}
+	dst := filepath.Join(staging, updatestate.FirewallZipFile)
+	cur := filepath.Join(t.confirmedDir(), updatestate.FirewallZipFile)
+	if sum, err := updatestate.FileSHA256(cur); err == nil && sum == a.Checksum {
+		if err := copyStagedFile(cur, dst); err != nil {
+			return FirewallStageFailed, err
+		}
+		if got, err := updatestate.FileSHA256(dst); err != nil || got != a.Checksum {
+			return FirewallChecksumMismatch, fmt.Errorf("%w: copy of %s does not match its checksum", ErrVerify, cur)
+		}
+		t.d.Logf("self-update: on-device firewall zip of %s unchanged; copied from the confirmed version", v)
+	} else if err := t.d.Client.Download(ctx, v, a, staging); err != nil {
+		switch {
+		case errors.Is(err, ErrVerify):
+			return FirewallChecksumMismatch, err
+		case errors.Is(err, ErrDownload):
+			return FirewallDownloadFailed, err
+		}
+		return FirewallStageFailed, err
+	}
+	files[updatestate.FirewallZipFile] = a.Checksum
+	for name, content := range map[string]string{
+		updatestate.FirewallSumFile: a.Checksum,
+		updatestate.FirewallSigFile: strings.TrimSpace(a.Signed),
+	} {
+		p := filepath.Join(staging, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil { // #nosec G306 -- release metadata in the protected staging dir
+			return FirewallStageFailed, err
+		}
+		sum, err := updatestate.FileSHA256(p)
+		if err != nil {
+			return FirewallStageFailed, err
+		}
+		files[name] = sum
+	}
+	return 0, nil
+}
+
+// confirmedDir is versions\<confirmed version> of the loaded state (current,
+// or previous while current is on probation; updatestate.ConfirmedVersion),
+// "" when there is none. The firewall files are carried from there, never
+// from the running updater's own dir: the bootstrap runs the seed's updater
+// after repeated failures, and the seed has no manifest to carry from.
+func (t *tick) confirmedDir() string {
+	v, err := updatestate.ParseVersion(t.st.ConfirmedVersion())
+	if err != nil {
+		return ""
+	}
+	return t.L.VersionDir(v)
+}
+
+// carryFirewall copies the confirmed version's firewall files into staging
+// when the target's own zip is not staged (a release built while no firewall
+// release was published, or one whose zip failed to stage), so the firewall
+// step does not fall back to the seed's older zip and downgrade the
+// firewall. Only files the confirmed version's manifest lists, and that are
+// still there and match it, are carried; otherwise nothing is, and the
+// firewall step falls back to the seed. It never fails the stage.
+func (t *tick) carryFirewall(staging string, files map[string]string) {
+	cur := t.confirmedDir()
+	if cur == "" {
+		return
+	}
+	cm, err := updatestate.ReadManifest(cur)
+	if err != nil || cm.Files[updatestate.FirewallZipFile] == "" {
+		return
+	}
+	for _, name := range updatestate.OptionalVersionFiles {
+		want := cm.Files[name]
+		if want == "" {
+			continue
+		}
+		dst := filepath.Join(staging, name)
+		err := copyStagedFile(filepath.Join(cur, name), dst)
+		if err == nil {
+			var got string
+			if got, err = updatestate.FileSHA256(dst); err == nil && got != want {
+				err = errors.New("does not match its manifest")
+			}
+		}
+		if err != nil {
+			for _, n := range updatestate.OptionalVersionFiles {
+				_ = os.Remove(filepath.Join(staging, n))
+				delete(files, n)
+			}
+			t.d.Logf("self-update: not carrying the confirmed version's on-device firewall forward: %s: %v", name, err)
+			return
+		}
+		files[name] = want
+	}
+	t.d.Logf("self-update: the target's on-device firewall zip is not staged; carried the confirmed version's forward")
+}
+
+// copyStagedFile copies src to a new file dst.
+func copyStagedFile(src, dst string) error {
+	in, err := os.Open(src) // #nosec G304 -- the running version's verified dir
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) // #nosec G302 G304 -- fresh staging dir
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
 // checkFreeSpace requires 3x the running version's files plus 50 MB.
 func (t *tick) checkFreeSpace() error {
 	if t.d.FreeBytes == nil {
@@ -1051,6 +1222,14 @@ func (t *tick) checkFreeSpace() error {
 	var size int64
 	for _, f := range updatestate.VersionFiles {
 		if fi, err := os.Stat(filepath.Join(filepath.Dir(t.d.SelfExe), f)); err == nil {
+			size += fi.Size()
+		}
+	}
+	// A host that runs the firewall stages its zip too (downloaded, or
+	// copied or carried from the confirmed version); the confirmed
+	// version's is the size estimate.
+	if t.d.Client.Firewall {
+		if fi, err := os.Stat(filepath.Join(t.confirmedDir(), updatestate.FirewallZipFile)); err == nil && fi.Mode().IsRegular() {
 			size += fi.Size()
 		}
 	}

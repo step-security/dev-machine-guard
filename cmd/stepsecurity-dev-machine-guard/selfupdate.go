@@ -22,6 +22,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/device"
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/faultinject"
+	"github.com/step-security/dev-machine-guard/internal/firewall"
 	"github.com/step-security/dev-machine-guard/internal/lock"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/progress"
@@ -132,6 +133,7 @@ func runSelfCheck(args []string) int {
 // runSelfUpdate is `agent self-update --system`, run by the SYSTEM update
 // task through the bootstrap.
 func runSelfUpdate(args []string) int {
+	start := time.Now()
 	if len(args) != 1 || args[0] != "--system" {
 		fmt.Fprintln(os.Stderr, "usage: self-update --system")
 		return 2
@@ -186,6 +188,7 @@ func runSelfUpdate(args []string) int {
 		}
 	}
 
+	var stageFaults []firewall.StageFault
 	deps := &selfupdate.Deps{
 		Layout:  layout,
 		Self:    self,
@@ -195,6 +198,7 @@ func runSelfUpdate(args []string) int {
 			APIKey: config.APIKey, AgentVersion: buildinfo.Version, Arch: selfupdate.NativeArch(),
 			LagBehind: config.UpdateLagBehind, CooldownHours: config.UpdateCooldownHours,
 			MirrorURL: config.UpdateMirrorURL, DeviceID: deviceID,
+			Firewall: config.InstallOnDeviceFirewall != nil && *config.InstallOnDeviceFirewall,
 		},
 		AutoUpdate:      config.AutoUpdate == nil || *config.AutoUpdate,
 		VerifyPublisher: func(p string) error { return authenticode.SamePublisher(p, selfExe) },
@@ -260,10 +264,17 @@ func runSelfUpdate(args []string) int {
 			}
 		},
 		FreeBytes: selfupdate.FreeBytes,
-		Now:       time.Now,
-		Logf:      logf,
+		FirewallFault: func(kind selfupdate.FirewallFault, err error) {
+			stageFaults = append(stageFaults, firewallStageFault(kind, err))
+		},
+		Now:  time.Now,
+		Logf: logf,
 	}
-	return selfupdate.Run(context.Background(), deps)
+	code := selfupdate.Run(context.Background(), deps)
+	// The on-device firewall (MSI hosts: this agent owns it). After the
+	// agent's own update, and never changing the code the bootstrap counts.
+	runFirewallStep(start, layout, selfExe, httpClient, deviceID, stageFaults, logf)
+	return code
 }
 
 // newUpdateLog appends timestamped lines to state\update.log (kept under

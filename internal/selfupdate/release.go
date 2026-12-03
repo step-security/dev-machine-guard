@@ -37,6 +37,10 @@ const (
 
 	agentAssetBase    = "stepsecurity-dev-machine-guard"
 	launcherAssetBase = "stepsecurity-dev-machine-guard-task"
+	// firewallAssetBase names the on-device firewall zip a DMG release may
+	// carry: stepsecurity-ondevice-firewall-<ver>-windows_<arch>.zip, the
+	// firewall release's asset byte for byte (its .sha256.sig beside it).
+	firewallAssetBase = "stepsecurity-ondevice-firewall"
 
 	defaultReleaseBaseURL = "https://github.com/step-security/dev-machine-guard/releases/download"
 )
@@ -70,6 +74,11 @@ type Asset struct {
 type Release struct {
 	Version updatestate.Version
 	Assets  []Asset
+	// Firewall is the release's on-device firewall zip, set only on a host
+	// that runs the firewall and only for a release that carries one. It is
+	// not one of Assets: staging it is best-effort (Deps.FirewallFault), so
+	// a bad or missing zip never holds up the agent's own update.
+	Firewall *Asset
 }
 
 // Client talks to latest-binary and downloads release assets.
@@ -85,6 +94,10 @@ type Client struct {
 	MirrorURL     string // optional HTTPS mirror (config update_mirror_url)
 	// DeviceID names the device on update checks (backend per-device log).
 	DeviceID func() string
+	// Firewall makes a version carry the on-device firewall zip when its
+	// release has one (config install_on_device_firewall): hosts without the
+	// firewall never download it.
+	Firewall bool
 	// ReleaseBaseURL and SigningKey default to the GitHub releases and the
 	// pinned release key; only tests and selfupdate_testkeys builds change them.
 	ReleaseBaseURL string
@@ -147,6 +160,24 @@ type latestBinaryResponse struct {
 	SignedLauncherChecksum string `json:"signed_launcher_checksum"`
 	LinuxChecksum          string `json:"linux_checksum"`
 	SignedLinuxChecksum    string `json:"signed_linux_checksum"`
+	// Present only when the release carries the on-device firewall zip.
+	// Lenient: these are read on every Windows host, firewall or not, so a
+	// value that is not a string reads as "" (no firewall in this release)
+	// instead of failing the whole check.
+	FirewallChecksum       lenientString `json:"firewall_checksum"`
+	SignedFirewallChecksum lenientString `json:"signed_firewall_checksum"`
+}
+
+// lenientString is a JSON string, or "" for any other JSON value.
+type lenientString string
+
+func (l *lenientString) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) != nil {
+		s = ""
+	}
+	*l = lenientString(s)
+	return nil
 }
 
 // ErrCheck wraps every latest-binary failure (update_check_failed).
@@ -189,14 +220,24 @@ func (c *Client) LatestFor(ctx context.Context, info CheckInfo) (*Release, error
 		return nil, fmt.Errorf("%w: target %q is not a strict x.y.z release", ErrCheck, win.Version)
 	}
 	vs := v.String()
-	return &Release{Version: v, Assets: []Asset{
+	rel := &Release{Version: v, Assets: []Asset{
 		{File: updatestate.AgentFile, Remote: fmt.Sprintf("%s-%s-windows_%s.exe", agentAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.Checksum), Signed: win.SignedChecksum},
 		{File: updatestate.LauncherFile, Remote: fmt.Sprintf("%s-%s-windows_%s.exe", launcherAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.LauncherChecksum), Signed: win.SignedLauncherChecksum},
 		{File: updatestate.LinuxFile, Remote: fmt.Sprintf("%s-%s-linux_%s", agentAssetBase, vs, c.Arch),
 			Checksum: strings.ToLower(win.LinuxChecksum), Signed: win.SignedLinuxChecksum},
-	}}, nil
+	}}
+	// The firewall zip rides along only on hosts that run the firewall,
+	// and only for a release that carries one. It is verified like the
+	// other files (VerifyAsset before the download, sha256 after), but on
+	// its own: see Release.Firewall.
+	if c.Firewall && strings.TrimSpace(string(win.FirewallChecksum)) != "" {
+		rel.Firewall = &Asset{File: updatestate.FirewallZipFile,
+			Remote:   fmt.Sprintf("%s-%s-windows_%s.zip", firewallAssetBase, vs, c.Arch),
+			Checksum: strings.ToLower(strings.TrimSpace(string(win.FirewallChecksum))), Signed: string(win.SignedFirewallChecksum)}
+	}
+	return rel, nil
 }
 
 // LatestForOS resolves the single-asset target of a macOS or Linux
@@ -288,19 +329,27 @@ var ErrVerify = errors.New("verification failed")
 // downloaded: one unverifiable asset rejects the whole release.
 func (c *Client) VerifySignatures(r *Release) error {
 	for _, a := range r.Assets {
-		if a.Checksum == "" || a.Signed == "" {
-			return fmt.Errorf("%w: latest-binary gave no checksum or signature for %s", ErrVerify, a.File)
+		if err := c.VerifyAsset(a); err != nil {
+			return err
 		}
-		if !isHexSHA256(a.Checksum) {
-			return fmt.Errorf("%w: %s checksum is not a sha256", ErrVerify, a.File)
-		}
-		armored, err := decodeSignedChecksum(a.Signed)
-		if err != nil {
-			return fmt.Errorf("%w: %s signature: %w", ErrVerify, a.File, err)
-		}
-		if err := verifySSHSig(armored, []byte(a.Checksum), c.signingKey(), signatureNamespace); err != nil {
-			return fmt.Errorf("%w: %s signature: %w", ErrVerify, a.File, err)
-		}
+	}
+	return nil
+}
+
+// VerifyAsset checks that a's checksum is a sha256 signed by the release key.
+func (c *Client) VerifyAsset(a Asset) error {
+	if a.Checksum == "" || a.Signed == "" {
+		return fmt.Errorf("%w: latest-binary gave no checksum or signature for %s", ErrVerify, a.File)
+	}
+	if !isHexSHA256(a.Checksum) {
+		return fmt.Errorf("%w: %s checksum is not a sha256", ErrVerify, a.File)
+	}
+	armored, err := decodeSignedChecksum(a.Signed)
+	if err != nil {
+		return fmt.Errorf("%w: %s signature: %w", ErrVerify, a.File, err)
+	}
+	if err := verifySSHSig(armored, []byte(a.Checksum), c.signingKey(), signatureNamespace); err != nil {
+		return fmt.Errorf("%w: %s signature: %w", ErrVerify, a.File, err)
 	}
 	return nil
 }
