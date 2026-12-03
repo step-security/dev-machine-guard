@@ -17,13 +17,13 @@ const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY
 
 // rule pairs a compiled regex with the submatch group whose content should be
 // replaced. group == 0 redacts the entire match. skip, when set, leaves a
-// match unchanged when it reports true for the group's text (RE2 has no
-// lookahead).
+// match unchanged when it reports true for the text before the group and the
+// group's text (RE2 has no lookahead).
 type rule struct {
 	name  string
 	re    *regexp.Regexp
 	group int
-	skip  func(string) bool
+	skip  func(before, value string) bool
 }
 
 // rules is intentionally conservative. Adding too aggressive a rule risks
@@ -268,16 +268,19 @@ var rules = []rule{
 		re:    regexp.MustCompile(`(?i)(--(?:password|passwd|pass|pwd|secret|key|token|api[-_]?key|auth|access[-_]?key|private[-_]?key|client[-_]?secret|credential)\b[ =\t]+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\"[^"]*"|\\.|\S)+)`),
 		group: 2,
 	},
-	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`
-	// or after a curl short-flag cluster (`-su user:pass`, `-fsSLu user:pass`).
-	// A quoted segment or a backslash-escaped character continues the value
-	// (`-u admin:hello\ world`). The value must hold a colon and
-	// must not start with `-`, a URL scheme or a Windows drive, so
-	// `git push -u origin`, `sort -u -t: x`, `tool -u https://x` and
-	// `python -u C:\x.py` stay; `docker run -u 1000:1000` is masked too.
+	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`,
+	// `--proxy-user user:pass`, `-U user:pass` or after a curl short-flag
+	// cluster (`-su user:pass`, `-fsSLu user:pass`). A quoted segment continues
+	// the value only at its start or right after the colon (`'a:b c'`,
+	// `a:"b c"`), so a quote that closes an enclosing `sh -c '...'` ends it;
+	// a backslash-escaped character continues it (`-u admin:hello\ world`).
+	// notUserCredential leaves values that are not user:password, so
+	// `git push -u origin`, `sort -u -t: x`, `date -u +%H:%M`,
+	// `tool -u https://x` and `python -u C:\x.py` stay;
+	// `docker run -u 1000:1000` is masked too.
 	{
 		name:  "cli_user_flag",
-		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)`),
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-U[ \t]+|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'[^']*')?(?:\\.|[^\s"'\\])*)?)`),
 		group: 3,
 		skip:  notUserCredential,
 	},
@@ -349,7 +352,7 @@ func applyRule(s string, r rule) string {
 		if start < 0 || end < 0 || start > end || end > len(match) {
 			return Placeholder
 		}
-		if r.skip != nil && r.skip(match[start:end]) {
+		if r.skip != nil && r.skip(match[:start], match[start:end]) {
 			return match
 		}
 		return match[:start] + Placeholder + match[end:]
@@ -359,13 +362,19 @@ func applyRule(s string, r rule) string {
 var (
 	schemePrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 	drivePrefix  = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+	attachedUser = regexp.MustCompile(`^[A-Za-z0-9._@%+$-]+:.`)
 )
 
-// notUserCredential reports a -u or --user value that is not user:password:
-// no colon, another flag, a URL or a Windows path.
-func notUserCredential(v string) bool {
+// notUserCredential reports a user flag value that is not user:password: no
+// colon, another flag, a date format (+%H:%M), a URL or a Windows path. A
+// value written straight after -u must also be a plain user name, a colon and
+// a password, so -url=https://x, -ut: and the -u in $(id -u):$(id -g) stay.
+func notUserCredential(before, v string) bool {
 	v = strings.TrimLeft(v, `"'`)
-	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
+	if strings.HasSuffix(before, "-u") && !attachedUser.MatchString(v) {
+		return true
+	}
+	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") || schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
 }
 
 // Bytes is a convenience wrapper around String for []byte data.
