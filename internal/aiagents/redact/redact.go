@@ -184,8 +184,9 @@ var rules = []rule{
 		re:   regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_\-]{35}\b`),
 	},
 	// Quoted KEY="value" and KEY='value' assignments: the whole quoted value
-	// is masked, spaces included, and the quotes are kept. An unterminated
-	// quote masks to the end of the text. An empty value is left alone.
+	// is masked, spaces included, and the quotes are kept. The shell escape
+	// '\'' stays inside a single-quoted value. An unterminated quote masks to
+	// the end of the text. An empty value is left alone.
 	{
 		name:  "secret_assignment_double_quoted",
 		re:    regexp.MustCompile(secretName + `"((?:[^"\\]|\\.)+)"?`),
@@ -193,7 +194,7 @@ var rules = []rule{
 	},
 	{
 		name:  "secret_assignment_single_quoted",
-		re:    regexp.MustCompile(secretName + `'([^']+)'?`),
+		re:    regexp.MustCompile(secretName + `'((?:[^']|'\\'')+)'?`),
 		group: 2,
 	},
 	// Generic KEY=value assignments for common secret-bearing names.

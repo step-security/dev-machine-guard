@@ -759,6 +759,7 @@ func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
 		{"escaped quote", `DB_PASSWORD="a \" b" next`, `DB_PASSWORD="[REDACTED]" next`},
 		{"unterminated double quote", `export SECRET="a b c`, `export SECRET="[REDACTED]`},
 		{"unterminated single quote", `SECRET='a b c`, `SECRET='[REDACTED]`},
+		{"escaped single quote", `TOKEN='pa'\''ss' x`, `TOKEN='[REDACTED]' x`},
 		{"user flag", "curl -u admin:hunter2 https://example.com", "curl -u [REDACTED] https://example.com"},
 		{"user flag equals", "curl --user=admin:hunter2 x", "curl --user=[REDACTED] x"},
 		{"quoted user flag", `curl -u "admin:hunter 2" x`, "curl -u [REDACTED] x"},
