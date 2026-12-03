@@ -13,7 +13,7 @@ const Placeholder = "[REDACTED]"
 
 // secretName matches a secret-bearing assignment name such as DB_PASSWORD or
 // API_TOKEN, as group 1.
-const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*`
+const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*` //#nosec G101 -- a key-name pattern, not a credential.
 
 // rule pairs a compiled regex with the submatch group whose content should be
 // replaced. group == 0 redacts the entire match.
