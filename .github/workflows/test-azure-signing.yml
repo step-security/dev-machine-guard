@@ -204,7 +204,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Authenticode-sign Windows .exes
-        uses: Azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT_NAME }}
@@ -277,7 +277,7 @@ jobs:
             -d "LinuxBinaryPath=${{ steps.paths.outputs.linux_arm64 }}" `
             -out "dist/stepsecurity-dev-machine-guard-$version-arm64.msi"
 
-          # trusted-signing-action v2 requires absolute (rooted) paths in `files:`.
+          # artifact-signing-action v2 requires absolute (rooted) paths in `files:`.
           # Resolve to .FullName here so both the sign and verify steps below use
           # the same rooted path.
           $x64   = (Get-Item "dist/stepsecurity-dev-machine-guard-$version-x64.msi").FullName
@@ -288,7 +288,7 @@ jobs:
           Get-ChildItem dist -Filter "*.msi" | Format-Table Name, Length
 
       - name: Authenticode-sign MSIs
-        uses: Azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ secrets.AZURE_TS_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT_NAME }}
