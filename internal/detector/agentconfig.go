@@ -310,7 +310,9 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 			reasons = append(reasons, model.AgentConfigPartialTimeLimit)
 		}
 		a.out.PartialScan, a.out.PartialScanReasons = len(reasons) > 0, reasons
-		if found[i] || len(a.out.Sources) > 0 || a.timeCut {
+		// A partial agent is sent even when not detected: its missing sources
+		// were cut, not removed.
+		if found[i] || len(a.out.Sources) > 0 || a.out.PartialScan {
 			scan.Agents = append(scan.Agents, a.out)
 		}
 	}

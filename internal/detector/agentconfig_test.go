@@ -1123,6 +1123,23 @@ func TestAgentConfig_Caps(t *testing.T) {
 		}
 		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
 	})
+	t.Run("size drops every source of an undetected agent", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		big := strings.Repeat("y", 250)
+		list := `[` + strings.Repeat(`"`+big+`",`, 49) + `"x"]`
+		var events []string
+		for i := range 100 {
+			events = append(events, fmt.Sprintf(`"E%d%s": [{"matcher": "%s", "hooks": [{"command": "%s%d"}]}]`, i, big, big, big, i))
+		}
+		p := filepath.Join(testHome, "r", "big")
+		f.projects = []string{p}
+		f.fs.addFile(p+"/.gemini/settings.json", `{"hooks": {`+strings.Join(events, ",")+`}, "tools": {"allowed": `+list+`, "core": `+list+`}, "policyPaths": `+list+`, "adminPolicyPaths": `+list+`}`)
+		a := agentOf(t, f.run(t), "gemini-cli")
+		if len(a.Sources) != 0 {
+			t.Errorf("sources = %d, want none", len(a.Sources))
+		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
+	})
 	t.Run("size keeps the source with hooks", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
 		big := strings.Repeat("y", 250)
@@ -1661,7 +1678,8 @@ func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 			t.Errorf("skills info changed: %+v", result.Info)
 		}
 		scan := result.AgentConfig
-		if scan == nil || scan.ProjectsFound != 2 || scan.ProjectsScanned != 2 || len(scan.Agents) != 2 {
+		// Every agent is cut, so the agents with no source are sent too.
+		if scan == nil || scan.ProjectsFound != 2 || scan.ProjectsScanned != 2 || len(scan.Agents) != 5 {
 			t.Fatalf("agent config = %+v", scan)
 		}
 		for _, a := range scan.Agents {
