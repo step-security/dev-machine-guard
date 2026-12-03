@@ -110,7 +110,16 @@ func sourceAt(t *testing.T, a model.AgentConfig, path string) model.AgentConfigS
 
 func hookOf(event, matcher, handlerType, text string) model.AgentConfigHook {
 	display := cutUTF8(text, maxConfigTextBytes)
-	return model.AgentConfigHook{Event: event, Matcher: matcher, HandlerType: handlerType, CommandDisplay: display, CommandSHA256: sha256Hex([]byte(text))}
+	return model.AgentConfigHook{
+		Kind: model.AgentConfigHookKindHook, Event: event, Matcher: matcher, HandlerType: handlerType,
+		CommandDisplay: display, CommandSHA256: sha256Hex([]byte(text)),
+	}
+}
+
+func commandOf(key, text string) model.AgentConfigHook {
+	h := hookOf(key, "", "command", text)
+	h.Kind = model.AgentConfigHookKindCommandSetting
+	return h
 }
 
 func wantSources(t *testing.T, a model.AgentConfig, want ...string) {
@@ -186,7 +195,7 @@ func TestAgentConfig_CodexNotifyKeepsArgumentBoundaries(t *testing.T) {
 	f.fs.addFile("/opt/codex/config.toml", `notify = ["/Users/testuser/my tools/notify", "--password", "correct horse battery staple", "--token=two words", "it's", ""]`+"\n")
 
 	user := sourceAt(t, agentOf(t, f.run(t), "codex"), "/opt/codex/config.toml")
-	want := []model.AgentConfigHook{hookOf("notify", "", "command", `'~/my tools/notify' --password [REDACTED] --token=[REDACTED] 'it'\''s' ''`)}
+	want := []model.AgentConfigHook{commandOf("notify", `'~/my tools/notify' --password [REDACTED] --token=[REDACTED] 'it'\''s' ''`)}
 	if !reflect.DeepEqual(user.Hooks, want) {
 		t.Errorf("hooks = %+v", user.Hooks)
 	}
@@ -240,7 +249,7 @@ command = "audit"
 	if !reflect.DeepEqual(user.Settings, wantSettings) {
 		t.Errorf("settings = %+v", user.Settings)
 	}
-	wantHooks := []model.AgentConfigHook{hookOf("PreToolUse", "shell", "command", "echo pre"), hookOf("notify", "", "command", "~/bin/notify --done")}
+	wantHooks := []model.AgentConfigHook{hookOf("PreToolUse", "shell", "command", "echo pre"), commandOf("notify", "~/bin/notify --done")}
 	if !reflect.DeepEqual(user.Hooks, wantHooks) {
 		t.Errorf("hooks = %+v", user.Hooks)
 	}
@@ -473,6 +482,12 @@ func TestAgentConfig_HookText(t *testing.T) {
 		{"unknown exec form", `{"type": "script", "command": "run", "args": ["a b"]}`, "script", "run 'a b'"},
 		{"unknown args url fallback", `{"type": "script", "command": "", "args": ["x"], "url": "https://example.com/h?k=1"}`, "script", "https://example.com/h"},
 		{"unknown args prompt fallback", `{"type": "script", "args": ["x"], "prompt": "p"}`, "script", "p"},
+		{"http user info", `{"type": "http", "url": "https://u:p@hooks.example.com/x?t=1"}`, "http", "https://hooks.example.com/x"},
+		{"http password with hash", `{"type": "http", "url": "http://admin:2024#Secure@hooks.example.com/x"}`, "http", "unparseable"},
+		{"http password with question mark", `{"type": "http", "url": "http://bob:12?x@hooks.example.com/x"}`, "http", "unparseable"},
+		{"http url that does not parse", `{"type": "http", "url": "http://u:p?x@hooks.example.com/x"}`, "http", ""},
+		{"http user without scheme", `{"type": "http", "url": "bob:12@hooks.example.com/x"}`, "http", "unparseable"},
+		{"unknown url password with hash", `{"type": "script", "url": "https://bob:1#2@hooks.example.com/h"}`, "script", "unparseable"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -508,6 +523,364 @@ func TestAgentConfig_HookText(t *testing.T) {
 }
 
 // Every source path not covered by a per-agent test, one row each.
+func TestAgentConfig_ClaudeKeys(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.fs.addFile(testHome+"/.claude/settings.json", `{
+		"hooks": {"Stop": [{"hooks": [{"command": "echo done"}]}]},
+		"allowedHttpHookUrls": [],
+		"httpHookAllowedEnvVars": ["HOOK_ENV"],
+		"managedSourcesBehavior": "merge",
+		"apiKeyHelper": "/Users/testuser/bin/key.sh",
+		"awsAuthRefresh": "aws sso login",
+		"awsCredentialExport": "/opt/aws/export.sh",
+		"gcpAuthRefresh": "gcloud auth login",
+		"otelHeadersHelper": "/opt/otel/headers.sh",
+		"statusLine": {"type": "command", "command": "~/status.sh"},
+		"fileSuggestion": {"type": "command", "command": "fd --type f"},
+		"processWrapper": "/opt/wrap --flag",
+		"policyHelper": {"path": "/opt/policy.sh"},
+		"sandbox": {"ripgrep": {"command": "/usr/bin/rg", "args": ["--hidden", "a b"]}, "bwrapPath": "/opt/bwrap", "socatPath": "/opt/socat"},
+		"env": {
+			"CLAUDE_CODE_USE_BEDROCK": "1",
+			"ANTHROPIC_BASE_URL": "https://u:p@gw.example.com/v1?key=x#f",
+			"HTTPS_PROXY": "user:pass@proxy.example.com:8080",
+			"https_proxy": "http://proxy.example.com:3128",
+			"OTEL_EXPORTER_OTLP_ENDPOINT": "http://admin:2024#Secure@otel.example.com:4318",
+			"NODE_EXTRA_CA_CERTS": "/Users/testuser/certs/ca.pem",
+			"NODE_TLS_REJECT_UNAUTHORIZED": "0",
+			"ANTHROPIC_AUTH_TOKEN": "sk-ant-not-sent",
+			"ANTHROPIC_CUSTOM_HEADERS": "X-Key: not-sent",
+			"CLAUDE_CODE_SHELL_PREFIX": "/opt/prefix.sh",
+			"CLAUDE_CODE_PROCESS_WRAPPER": "/opt/pw",
+			"CLAUDE_CODE_SHELL": "/bin/bash",
+			"CLAUDE_ENV_FILE": "/Users/testuser/env.sh",
+			"OTHER_VALUE": "not-sent"
+		}
+	}`)
+	f.fs.addFile("/etc/claude-code/managed-settings.json",
+		`{"policyHelper": {"path": "/opt/policy.sh"}, "sandbox": {"bwrapPath": "/opt/bwrap", "socatPath": "/opt/socat"}}`)
+	a := agentOf(t, f.run(t), "claude-code")
+
+	user := sourceAt(t, a, "~/.claude/settings.json")
+	wantSettings := []model.AgentConfigSetting{
+		{Key: "allowedHttpHookUrls"},
+		{Key: "httpHookAllowedEnvVars", Values: []string{"HOOK_ENV"}},
+		{Key: "managedSourcesBehavior", Value: "merge"},
+		{Key: "env.CLAUDE_CODE_USE_BEDROCK", Value: "1"},
+		{Key: "env.ANTHROPIC_BASE_URL", Value: "https://gw.example.com/v1"},
+		{Key: "env.HTTPS_PROXY", Value: "proxy.example.com:8080"},
+		{Key: "env.https_proxy", Value: "http://proxy.example.com:3128"},
+		{Key: "env.OTEL_EXPORTER_OTLP_ENDPOINT", Value: "unparseable"},
+		{Key: "env.NODE_EXTRA_CA_CERTS", Value: "~/certs/ca.pem"},
+		{Key: "env.NODE_TLS_REJECT_UNAUTHORIZED", Value: "0"},
+		{Key: "env.ANTHROPIC_CUSTOM_HEADERS", Value: "present"},
+		{Key: "env.ANTHROPIC_AUTH_TOKEN", Value: "present"},
+	}
+	if !reflect.DeepEqual(user.Settings, wantSettings) {
+		t.Errorf("settings:\n got %+v\nwant %+v", user.Settings, wantSettings)
+	}
+	wantHooks := []model.AgentConfigHook{
+		hookOf("Stop", "", "command", "echo done"),
+		commandOf("apiKeyHelper", "~/bin/key.sh"),
+		commandOf("awsAuthRefresh", "aws sso login"),
+		commandOf("awsCredentialExport", "/opt/aws/export.sh"),
+		commandOf("gcpAuthRefresh", "gcloud auth login"),
+		commandOf("otelHeadersHelper", "/opt/otel/headers.sh"),
+		commandOf("statusLine.command", "~/status.sh"),
+		commandOf("fileSuggestion.command", "fd --type f"),
+		commandOf("env.CLAUDE_CODE_SHELL_PREFIX", "/opt/prefix.sh"),
+		commandOf("processWrapper", "/opt/wrap --flag"),
+		commandOf("env.CLAUDE_CODE_PROCESS_WRAPPER", "/opt/pw"),
+		commandOf("sandbox.ripgrep.command", "/usr/bin/rg --hidden 'a b'"),
+		commandOf("env.CLAUDE_CODE_SHELL", "/bin/bash"),
+		commandOf("env.CLAUDE_ENV_FILE", "~/env.sh"),
+	}
+	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+		t.Errorf("hooks:\n got %+v\nwant %+v", user.Hooks, wantHooks)
+	}
+	managed := sourceAt(t, a, "/etc/claude-code/managed-settings.json")
+	wantManaged := []model.AgentConfigHook{
+		commandOf("policyHelper.path", "/opt/policy.sh"),
+		commandOf("sandbox.bwrapPath", "/opt/bwrap"),
+		commandOf("sandbox.socatPath", "/opt/socat"),
+	}
+	if !reflect.DeepEqual(managed.Hooks, wantManaged) {
+		t.Errorf("managed hooks = %+v", managed.Hooks)
+	}
+}
+
+func TestAgentConfig_CodexKeys(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.fs.addFile(testHome+"/.codex/config.toml", `default_permissions = "workspace"
+openai_base_url = "https://u:p@api.example.com/v1"
+chatgpt_base_url = "https://chat.example.com"
+notify = ["notify-send", "done"]
+
+[otel]
+headers_helper = "/opt/otel-headers.sh"
+
+[model_providers.zeta]
+base_url = "https://zeta.example.com/v1"
+[model_providers.zeta.auth]
+command = "/opt/zeta-token"
+args = ["--profile", "dev"]
+
+[model_providers."corp.eu"]
+base_url = "http://corp.example.com"
+
+[model_providers.alpha]
+name = "no url"
+
+[mcp_servers.docs]
+http_headers_helper = "/opt/docs-headers.sh"
+`)
+	user := sourceAt(t, agentOf(t, f.run(t), "codex"), "~/.codex/config.toml")
+	wantSettings := []model.AgentConfigSetting{
+		{Key: "default_permissions", Value: "workspace"},
+		{Key: "openai_base_url", Value: "https://api.example.com/v1"},
+		{Key: "chatgpt_base_url", Value: "https://chat.example.com"},
+		{Key: "model_providers.corp.eu.base_url", Value: "http://corp.example.com"},
+		{Key: "model_providers.zeta.base_url", Value: "https://zeta.example.com/v1"},
+	}
+	if !reflect.DeepEqual(user.Settings, wantSettings) {
+		t.Errorf("settings:\n got %+v\nwant %+v", user.Settings, wantSettings)
+	}
+	wantHooks := []model.AgentConfigHook{
+		commandOf("notify", "notify-send done"),
+		commandOf("otel.headers_helper", "/opt/otel-headers.sh"),
+		commandOf("mcp_servers.docs.http_headers_helper", "/opt/docs-headers.sh"),
+		commandOf("model_providers.zeta.auth.command", "/opt/zeta-token --profile dev"),
+	}
+	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+		t.Errorf("hooks:\n got %+v\nwant %+v", user.Hooks, wantHooks)
+	}
+}
+
+func TestAgentConfig_CopilotKeys(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.fs.addFile(testHome+"/.copilot/settings.json", `{
+		"chat.defaultConfiguration": {"approvals": "auto"},
+		"chat.tools.terminal.ignoreDefaultAutoApproveRules": true,
+		"sandbox": {"allowBypass": true, "userPolicy": {"network": {"proxy": {"url": "http://proxy.example.com:8080", "username": "u", "password": "not-sent"}}}},
+		"permissions": {"allow": ["shell(git)"], "defaultMode": "allow-all"},
+		"proxyUrl": "http://u:p@proxy.example.com:3128",
+		"copilotInferenceUrl": "https://inference.example.com",
+		"statusLine": {"command": "~/bin/status"},
+		"telemetry": {"headersProvider": {"path": "/opt/headers", "args": ["--json"]}}
+	}`)
+	f.fs.addFile("/etc/github-copilot/managed-settings.json",
+		`{"copilotInferenceUrl": "https://inference.example.com/v1?key=abc", "telemetry": {"headersProvider": false}}`)
+	a := agentOf(t, f.run(t), "github-copilot")
+
+	user := sourceAt(t, a, "~/.copilot/settings.json")
+	wantSettings := []model.AgentConfigSetting{
+		{Key: "chat.defaultConfiguration.approvals", Value: "auto"},
+		{Key: "chat.tools.terminal.ignoreDefaultAutoApproveRules", Value: "true"},
+		{Key: "sandbox.allowBypass", Value: "true"},
+		{Key: "permissions.allow", Values: []string{"shell(git)"}},
+		{Key: "permissions.defaultMode", Value: "allow-all"},
+		{Key: "proxyUrl", Value: "http://proxy.example.com:3128"},
+		{Key: "sandbox.userPolicy.network.proxy.url", Value: "http://proxy.example.com:8080"},
+	}
+	if !reflect.DeepEqual(user.Settings, wantSettings) {
+		t.Errorf("settings:\n got %+v\nwant %+v", user.Settings, wantSettings)
+	}
+	wantHooks := []model.AgentConfigHook{commandOf("statusLine.command", "~/bin/status"), commandOf("telemetry.headersProvider", "/opt/headers --json")}
+	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+		t.Errorf("hooks = %+v", user.Hooks)
+	}
+	managed := sourceAt(t, a, "/etc/github-copilot/managed-settings.json")
+	if want := []model.AgentConfigSetting{{Key: "copilotInferenceUrl", Value: "https://inference.example.com/v1"}}; !reflect.DeepEqual(managed.Settings, want) || len(managed.Hooks) != 0 {
+		t.Errorf("managed = %+v", managed)
+	}
+
+	f = newConfigFixture(model.PlatformWindows)
+	const key = `HKLM\SOFTWARE\Policies\GitHubCopilot`
+	for name, data := range map[string]string{"copilotInferenceUrl": "https://inference.example.com", "statusLine.command": `C:\corp\status.cmd`} {
+		f.m.SetCommand(fmt.Sprintf("\n%s\n    %s    REG_SZ    %s\n", key, name, data), "", 0, "reg", "query", key, "/v", name)
+	}
+	reg := sourceAt(t, agentOf(t, f.run(t), "github-copilot"), key)
+	if want := []model.AgentConfigSetting{{Key: "copilotInferenceUrl", Value: "https://inference.example.com"}}; !reflect.DeepEqual(reg.Settings, want) {
+		t.Errorf("registry settings = %+v", reg.Settings)
+	}
+	if want := []model.AgentConfigHook{commandOf("statusLine.command", `C:\corp\status.cmd`)}; !reflect.DeepEqual(reg.Hooks, want) {
+		t.Errorf("registry hooks = %+v", reg.Hooks)
+	}
+}
+
+func TestAgentConfig_CursorAndGeminiKeys(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.fs.addFile(testHome+"/.cursor/cli-config.json", `{"bedrock": {"enabled": true}, "statusLine": {"command": "status.sh"}, "awsAuthRefresh": "aws sso login"}`)
+	f.fs.addFile(testHome+"/.gemini/settings.json", `{
+		"tools": {"core": ["ls"], "discoveryCommand": "bin/discover", "callCommand": "bin/call --json", "sandbox": {"command": "docker"}},
+		"policyPaths": ["/opt/policies"], "adminPolicyPaths": ["/opt/admin"],
+		"telemetry": {"otlpEndpoint": "http://otel.example.com:4317", "otlpHeaders": {"authorization": "not-sent"}},
+		"mcp": {"serverCommand": "bin/mcp"}
+	}`)
+	scan := f.run(t)
+	cursor := sourceAt(t, agentOf(t, scan, "cursor"), "~/.cursor/cli-config.json")
+	if want := []model.AgentConfigSetting{{Key: "bedrock.enabled", Value: "true"}}; !reflect.DeepEqual(cursor.Settings, want) {
+		t.Errorf("cursor settings = %+v", cursor.Settings)
+	}
+	if want := []model.AgentConfigHook{commandOf("statusLine.command", "status.sh"), commandOf("awsAuthRefresh", "aws sso login")}; !reflect.DeepEqual(cursor.Hooks, want) {
+		t.Errorf("cursor hooks = %+v", cursor.Hooks)
+	}
+	gemini := sourceAt(t, agentOf(t, scan, "gemini-cli"), "~/.gemini/settings.json")
+	wantSettings := []model.AgentConfigSetting{
+		{Key: "tools.sandbox", Values: []string{`command="docker"`}},
+		{Key: "tools.core", Values: []string{"ls"}},
+		{Key: "policyPaths", Values: []string{"/opt/policies"}},
+		{Key: "adminPolicyPaths", Values: []string{"/opt/admin"}},
+		{Key: "telemetry.otlpEndpoint", Value: "http://otel.example.com:4317"},
+		{Key: "telemetry.otlpHeaders", Value: "present"},
+	}
+	if !reflect.DeepEqual(gemini.Settings, wantSettings) {
+		t.Errorf("gemini settings:\n got %+v\nwant %+v", gemini.Settings, wantSettings)
+	}
+	wantHooks := []model.AgentConfigHook{
+		commandOf("tools.discoveryCommand", "bin/discover"),
+		commandOf("tools.callCommand", "bin/call --json"),
+		commandOf("mcp.serverCommand", "bin/mcp"),
+	}
+	if !reflect.DeepEqual(gemini.Hooks, wantHooks) {
+		t.Errorf("gemini hooks = %+v", gemini.Hooks)
+	}
+}
+
+func TestAgentConfig_KeyValues(t *testing.T) {
+	tests := []struct {
+		name, doc string
+		settings  []model.AgentConfigSetting
+		hooks     []model.AgentConfigHook
+	}{
+		{"tls off as a number", `{"env": {"NODE_TLS_REJECT_UNAUTHORIZED": 0}}`, []model.AgentConfigSetting{{Key: "env.NODE_TLS_REJECT_UNAUTHORIZED", Value: "0"}}, nil},
+		{"tls on", `{"env": {"NODE_TLS_REJECT_UNAUTHORIZED": "1"}}`, nil, nil},
+		{"tls false", `{"env": {"NODE_TLS_REJECT_UNAUTHORIZED": false}}`, nil, nil},
+		{"present when empty", `{"env": {"ANTHROPIC_AUTH_TOKEN": ""}}`, []model.AgentConfigSetting{{Key: "env.ANTHROPIC_AUTH_TOKEN", Value: "present"}}, nil},
+		{"present null", `{"env": {"ANTHROPIC_AUTH_TOKEN": null}}`, nil, nil},
+		{"literal env key", `{"env.ANTHROPIC_BASE_URL": "https://gw.example.com"}`, []model.AgentConfigSetting{{Key: "env.ANTHROPIC_BASE_URL", Value: "https://gw.example.com"}}, nil},
+		{"url not a string", `{"env": {"HTTP_PROXY": 8080}}`, []model.AgentConfigSetting{{Key: "env.HTTP_PROXY", Value: "unparseable"}}, nil},
+		{"unlisted env key", `{"env": {"NODE_OPTIONS": "--require x.js"}}`, nil, nil},
+		{"managed only in user file", `{"policyHelper": {"path": "/opt/p.sh"}, "sandbox": {"bwrapPath": "/opt/bwrap"}}`, nil, nil},
+		{"shell not a string", `{"apiKeyHelper": ["key.sh"]}`, nil, nil},
+		{"shell empty", `{"apiKeyHelper": ""}`, nil, nil},
+		{"program args not a list", `{"sandbox": {"ripgrep": {"command": "/usr/bin/rg", "args": "x"}}}`, nil, []model.AgentConfigHook{commandOf("sandbox.ripgrep.command", "/usr/bin/rg")}},
+		{"program empty args", `{"sandbox": {"ripgrep": {"command": "/opt/my rg", "args": []}}}`, nil, []model.AgentConfigHook{commandOf("sandbox.ripgrep.command", "'/opt/my rg'")}},
+		{"program not a string", `{"env": {"CLAUDE_CODE_SHELL": 1}}`, nil, nil},
+		{"program path as written", `{"env": {"CLAUDE_CODE_SHELL": "/opt/my shell/sh"}}`, nil, []model.AgentConfigHook{commandOf("env.CLAUDE_CODE_SHELL", "/opt/my shell/sh")}},
+		{"wrapper with flags", `{"processWrapper": "/opt/wrap --trace -v"}`, nil, []model.AgentConfigHook{commandOf("processWrapper", "/opt/wrap --trace -v")}},
+		{"helper secret redacted", `{"apiKeyHelper": "echo TOKEN=` + fakeToken + `"}`, nil, []model.AgentConfigHook{commandOf("apiKeyHelper", "echo TOKEN=[REDACTED]")}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigFixture(model.PlatformLinux)
+			f.detected = map[string]bool{"claude-code": true}
+			f.fs.addFile(testHome+"/.claude/settings.json", tc.doc)
+			src := sourceAt(t, agentOf(t, f.run(t), "claude-code"), "~/.claude/settings.json")
+			if want := append([]model.AgentConfigSetting{}, tc.settings...); !reflect.DeepEqual(src.Settings, want) {
+				t.Errorf("settings = %+v, want %+v", src.Settings, want)
+			}
+			if want := append([]model.AgentConfigHook{}, tc.hooks...); !reflect.DeepEqual(src.Hooks, want) {
+				t.Errorf("hooks = %+v, want %+v", src.Hooks, want)
+			}
+		})
+	}
+}
+
+func TestAgentConfig_TrafficURL(t *testing.T) {
+	tests := []struct{ name, value, want string }{
+		{"user info, query and fragment", "https://u:p@gw.example.com/v1?key=x#f", "https://gw.example.com/v1"},
+		{"no scheme with user info", "user:pass@proxy.example.com:8080", "proxy.example.com:8080"},
+		{"no scheme", "proxy.example.com:8080", "proxy.example.com:8080"},
+		{"spaces", "  https://gw.example.com  ", "https://gw.example.com"},
+		{"host case", "https://u:p@GW.Example.com/v1", "https://GW.Example.com/v1"},
+		{"at in path", "https://gw.example.com/a@b", "unparseable"},
+		{"does not parse", "http://[::1", "unparseable"},
+		{"empty", "", ""},
+		{"over the length bound", "https://gw.example.com/" + strings.Repeat("a", maxPathBytes), "unparseable"},
+		{"password with hash", "http://admin:2024#Secure@proxy.example.com:8080", "unparseable"},
+		{"password with question mark", "http://u:p?x@proxy.example.com", "unparseable"},
+		{"no scheme password with hash", "admin:2024#Secure@proxy.example.com:8080", "unparseable"},
+		{"ipv6 with user info", "http://u:p@[::1]:8080", "unparseable"},
+		{"secret in path", "https://gw.example.com/api_key=abc", "https://gw.example.com/api_key=[REDACTED]"},
+		{"home in path", "file:///Users/testuser/proxy.pac", "file://~/proxy.pac"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigFixture(model.PlatformDarwin)
+			v, _ := json.Marshal(tc.value)
+			f.fs.addFile(testHome+"/.claude/settings.json", `{"env": {"ANTHROPIC_BASE_URL": `+string(v)+`}}`)
+			got := sourceAt(t, agentOf(t, f.run(t), "claude-code"), "~/.claude/settings.json").Settings
+			if want := []model.AgentConfigSetting{{Key: "env.ANTHROPIC_BASE_URL", Value: tc.want}}; !reflect.DeepEqual(got, want) {
+				t.Errorf("settings = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestAgentConfig_EmptyManagedDocuments(t *testing.T) {
+	regQuery := func(f *configFixture, data string) {
+		const key = `HKLM\SOFTWARE\Policies\ClaudeCode`
+		f.m.SetCommand(fmt.Sprintf("\n%s\n    Settings    REG_SZ    %s\n", key, data), "", 0, "reg", "query", key, "/v", "Settings")
+	}
+	const regPath = `HKLM\SOFTWARE\Policies\ClaudeCode\Settings`
+	tests := []struct {
+		name, goos, agent string
+		setup             func(t *testing.T, f *configFixture)
+		want              []string
+		settings          int
+	}{
+		{"empty file", model.PlatformDarwin, "claude-code", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile(claudeManagedSettingsMac, `{}`)
+		}, nil, 0},
+		{"empty file with bom, space and comments", model.PlatformDarwin, "claude-code", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile(claudeManagedSettingsMac, "\ufeff // managed\n { /* none */ }\n")
+		}, nil, 0},
+		{"empty registry object", model.PlatformWindows, "claude-code", func(_ *testing.T, f *configFixture) { regQuery(f, `{}`) }, nil, 0},
+		{"empty plist dict", model.PlatformDarwin, "claude-code", func(t *testing.T, f *configFixture) {
+			f.plist(t, prefsMac+"/com.anthropic.claudecode.plist", map[string]any{})
+		}, nil, 0},
+		{"plist with no root value", model.PlatformDarwin, "claude-code", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile(prefsMac+"/com.anthropic.claudecode.plist", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"></plist>`)
+		}, nil, 0},
+		{"json array", model.PlatformDarwin, "claude-code", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile(claudeManagedSettingsMac, `[]`)
+		}, []string{"managed file " + claudeManagedSettingsMac + " unreadable"}, 0},
+		{"empty registry string", model.PlatformWindows, "claude-code", func(_ *testing.T, f *configFixture) { regQuery(f, "") },
+			[]string{"managed windows_registry " + regPath + " unreadable"}, 0},
+		{"profile with unlisted keys only", model.PlatformDarwin, "claude-code", func(t *testing.T, f *configFixture) {
+			f.plist(t, prefsMac+"/com.anthropic.claudecode.plist", map[string]any{"PayloadUUID": "00000000-0000-0000-0000-000000000000"})
+		}, []string{"managed macos_profile " + prefsMac + "/com.anthropic.claudecode.plist read"}, 0},
+		{"merge from a file", model.PlatformDarwin, "claude-code", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile(claudeManagedSettingsMac, `{"managedSourcesBehavior": "merge"}`)
+		}, []string{"managed file " + claudeManagedSettingsMac + " read"}, 1},
+		{"merge from a profile", model.PlatformDarwin, "claude-code", func(t *testing.T, f *configFixture) {
+			f.plist(t, prefsMac+"/com.anthropic.claudecode.plist", map[string]any{"managedSourcesBehavior": "merge"})
+		}, []string{"managed macos_profile " + prefsMac + "/com.anthropic.claudecode.plist read"}, 1},
+		{"merge from the registry", model.PlatformWindows, "claude-code", func(_ *testing.T, f *configFixture) {
+			regQuery(f, `{"managedSourcesBehavior": "merge"}`)
+		}, []string{"managed windows_registry " + regPath + " read"}, 1},
+		{"codex empty object", model.PlatformLinux, "codex", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile("/etc/codex/hooks.json", `{}`)
+		}, []string{"managed file /etc/codex/hooks.json read"}, 0},
+		{"copilot empty object", model.PlatformLinux, "github-copilot", func(_ *testing.T, f *configFixture) {
+			f.fs.addFile("/etc/github-copilot/managed-settings.json", `{}`)
+		}, []string{"managed file /etc/github-copilot/managed-settings.json read"}, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigFixture(tc.goos)
+			f.detected = map[string]bool{tc.agent: true}
+			tc.setup(t, f)
+			a := agentOf(t, f.run(t), tc.agent)
+			wantSources(t, a, tc.want...)
+			if len(a.Sources) == 1 && len(a.Sources[0].Settings) != tc.settings {
+				t.Errorf("settings = %+v", a.Sources[0].Settings)
+			}
+		})
+	}
+}
+
 func TestAgentConfig_SourcePaths(t *testing.T) {
 	const (
 		progData  = `C:\ProgramData`
@@ -806,8 +1179,8 @@ func TestAgentConfig_UnreadableVSCodeAndProfiles(t *testing.T) {
 	}
 
 	f = newConfigFixture(model.PlatformDarwin)
-	f.fs.addFile(prefsMac+"/com.anthropic.claudecode.plist", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"></plist>`)
-	wantSources(t, agentOf(t, f.run(t), "claude-code"), "managed macos_profile "+prefsMac+"/com.anthropic.claudecode.plist read")
+	f.fs.addFile(prefsMac+"/com.github.copilot.plist", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"></plist>`)
+	wantSources(t, agentOf(t, f.run(t), "github-copilot"), "managed macos_profile "+prefsMac+"/com.github.copilot.plist read")
 }
 
 type listFailMock struct {

@@ -34,6 +34,7 @@
             ],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "PreToolUse",
                 "matcher": "Bash",
                 "handler_type": "command",
@@ -97,10 +98,19 @@
                   "Read(~/**)",
                   "Bash(npm test)"
                 ]
+              },
+              {
+                "key": "env.ANTHROPIC_BASE_URL",
+                "value": "https://gw.example.com/v1"
+              },
+              {
+                "key": "env.ANTHROPIC_AUTH_TOKEN",
+                "value": "present"
               }
             ],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "PreToolUse",
                 "matcher": "Bash",
                 "handler_type": "command",
@@ -108,11 +118,20 @@
                 "command_sha256": "0e5ae69cee070fc64723ab21b7c281aab0909f7a7966a7365eb33d76ffd1c207"
               },
               {
+                "kind": "hook",
                 "event": "PostToolUse",
                 "matcher": "",
                 "handler_type": "http",
                 "command_display": "https://hooks.example.com/notify",
                 "command_sha256": "1ae1aaaf99a7900e7c52ebd3d9e046d7b2ce72a25b5a6f8d1405b981b18d0ea8"
+              },
+              {
+                "kind": "command_setting",
+                "event": "apiKeyHelper",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "~/.claude/bin/key-helper.sh",
+                "command_sha256": "05f663b56a805db25406b6e5d396a11083af7b341902dcd3ea2075cec4da442a"
               }
             ]
           },
@@ -187,6 +206,7 @@
             ],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "Stop",
                 "matcher": "",
                 "handler_type": "prompt",
@@ -244,6 +264,7 @@
             ],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "PreToolUse",
                 "matcher": "shell",
                 "handler_type": "command",
@@ -251,6 +272,7 @@
                 "command_sha256": "9244146a81cf3d670e7f34245caba3579f39ecbacd0ec462f8a9041ae97e19da"
               },
               {
+                "kind": "command_setting",
                 "event": "notify",
                 "matcher": "",
                 "handler_type": "command",
@@ -298,6 +320,7 @@
             "settings": [],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "beforeShellExecution",
                 "matcher": "",
                 "handler_type": "command",
@@ -314,6 +337,7 @@
             "settings": [],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "matcher": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
                 "handler_type": "future_handler_type_with_long_na",
@@ -356,6 +380,7 @@
             "settings": [],
             "hooks": [
               {
+                "kind": "hook",
                 "event": "preToolUse",
                 "matcher": "",
                 "handler_type": "command",

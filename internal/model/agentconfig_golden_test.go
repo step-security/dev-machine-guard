@@ -78,7 +78,7 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 				}
 			}
 			for _, h := range s.Hooks {
-				seen["handler:"+h.HandlerType] = true
+				seen["handler:"+h.HandlerType], seen["kind:"+h.Kind] = true, true
 			}
 		}
 	}
@@ -88,6 +88,7 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		"channel:" + AgentConfigChannelFile, "channel:" + AgentConfigChannelMacOSProfile, "channel:" + AgentConfigChannelWindowsRegistry,
 		"state:" + AgentConfigStateRead, "state:" + AgentConfigStateUnreadable,
 		"handler:command", "handler:http", "handler:prompt", "no sources", "key only", "values cut",
+		"kind:" + AgentConfigHookKindHook, "kind:" + AgentConfigHookKindCommandSetting,
 		"project " + AgentConfigStateUnreadable, "complete", "two reasons",
 		"reason:" + AgentConfigPartialProjectLimit, "reason:" + AgentConfigPartialSizeLimit, "reason:" + AgentConfigPartialTimeLimit,
 	} {
@@ -156,6 +157,15 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 			for _, h := range s.Hooks {
 				if !handlerTypeRE.MatchString(h.HandlerType) || !sha256HexRE.MatchString(h.CommandSHA256) {
 					t.Errorf("%s: hook %+v", a.Agent, h)
+				}
+				switch h.Kind {
+				case AgentConfigHookKindHook:
+				case AgentConfigHookKindCommandSetting:
+					if h.Matcher != "" || h.HandlerType != "command" {
+						t.Errorf("%s: command setting %+v", a.Agent, h)
+					}
+				default:
+					t.Errorf("%s: unknown hook kind %q", a.Agent, h.Kind)
 				}
 				if len(h.Event) > 256 || len(h.Matcher) > 256 || len(h.CommandDisplay) > 256 {
 					t.Errorf("%s: hook field over the cap", a.Agent)

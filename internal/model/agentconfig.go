@@ -33,6 +33,13 @@ const (
 	AgentConfigPartialTimeLimit    = "time_limit"    // the read budget ran out before every source was read
 )
 
+// Hook entry kinds. A command setting is a settings key whose value is a
+// command the agent runs, such as an API key helper or a status line.
+const (
+	AgentConfigHookKindHook           = "hook"
+	AgentConfigHookKindCommandSetting = "command_setting"
+)
+
 // AgentConfigScan lists, per AI coding agent, the settings sources found on
 // the device with the posture keys and hooks written in them. It reports file
 // contents only: it does not say whether a hook runs or which value applies.
@@ -76,6 +83,7 @@ type AgentConfigSetting struct {
 }
 
 type AgentConfigHook struct {
+	Kind           string `json:"kind"` // hook | command_setting
 	Event          string `json:"event"`
 	Matcher        string `json:"matcher"`
 	HandlerType    string `json:"handler_type"` // lower-cased, [a-z0-9_]: command, http, mcp_tool, prompt, agent, ...

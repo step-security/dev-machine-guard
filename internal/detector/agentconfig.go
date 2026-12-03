@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -49,23 +50,115 @@ const (
 	managedPrefsDir = "/Library/Managed Preferences"
 )
 
-// configKeys are the posture keys reported per agent, in output order. A dotted
-// key is a nested path first, then a literal top-level key.
-var configKeys = map[string][]string{
-	configAgentClaude: {
-		"permissions.defaultMode", "permissions.allow", "permissions.deny",
-		"permissions.disableBypassPermissionsMode", "sandbox.enabled", "sandbox.allowUnsandboxedCommands",
-		"disableAllHooks", "allowManagedHooksOnly", "allowManagedMcpServersOnly", "allowManagedPermissionRulesOnly",
-	},
-	configAgentCodex: {"approval_policy", "approvals_reviewer", "sandbox_mode", "allow_managed_hooks_only", "features.hooks"},
-	configAgentCopilot: {
-		"defaultPermissionMode", "sandbox.enabled", "disableAllHooks", "allowManagedHooksOnly",
-		"permissions.disableBypassPermissionsMode", "chat.tools.global.autoApprove", "chat.permissions.default",
-		"chat.tools.terminal.autoApprove", "chat.agent.sandbox.enabled", "chat.useHooks",
-	},
-	configAgentCursor: {"approvalMode", "permissions.allow", "permissions.deny", "sandbox.mode", "terminalAllowlist", "autoRun", "type"},
-	configAgentGemini: {"general.defaultApprovalMode", "tools.allowed", "tools.sandbox", "hooksConfig.enabled"},
+// configKeyKind says how a listed key is reported.
+type configKeyKind int
+
+const (
+	keyPlain   configKeyKind = iota // setting, value as written
+	keyURL                          // setting, a URL without user info, query or fragment
+	keyPath                         // setting, a path: home folder to ~ only
+	keyPresent                      // setting, "present": the value is never read
+	keyTLSOff                       // setting, sent only when the value is 0
+	keyShell                        // command setting, shell text
+	keyArgv                         // command setting, an argument array
+	keyProgram                      // command setting, a program path and optional arguments
+)
+
+// command reports whether the key is a command setting, sent as a hook entry.
+func (k configKeyKind) command() bool { return k >= keyShell }
+
+// configKey is one key reported for an agent. A dotted key matches a nested
+// path, a literal top-level key, or leading segments written as one literal
+// key ("chat.defaultConfiguration": {"approvals": ...}). An <id> segment
+// expands over the members of the object at that point.
+type configKey struct {
+	key         string
+	kind        configKeyKind
+	program     string // keyProgram: path of the program when key names an object
+	args        string // keyProgram: path of the argument array
+	managedOnly bool   // read from managed sources only; the agent ignores it elsewhere
 }
+
+func kindKeys(kind configKeyKind, keys ...string) []configKey {
+	out := make([]configKey, len(keys))
+	for i, k := range keys {
+		out[i] = configKey{key: k, kind: kind}
+	}
+	return out
+}
+
+// configKeys are the keys reported per agent. Settings and command settings
+// are each sent in table order. Command settings are reported whatever the
+// hook switches say: the agents run helpers such as apiKeyHelper and notify
+// even when hooks are turned off.
+var configKeys = map[string][]configKey{
+	configAgentClaude: slices.Concat(
+		kindKeys(keyPlain,
+			"permissions.defaultMode", "permissions.allow", "permissions.deny",
+			"permissions.disableBypassPermissionsMode", "sandbox.enabled", "sandbox.allowUnsandboxedCommands",
+			"disableAllHooks", "allowManagedHooksOnly", "allowManagedMcpServersOnly", "allowManagedPermissionRulesOnly",
+			"allowedHttpHookUrls", "httpHookAllowedEnvVars", "managedSourcesBehavior",
+			"env.CLAUDE_CODE_USE_BEDROCK", "env.CLAUDE_CODE_USE_VERTEX", "env.CLAUDE_CODE_USE_FOUNDRY",
+			"env.CLAUDE_CODE_USE_MANTLE", "env.CLAUDE_CODE_USE_ANTHROPIC_AWS", "env.CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"),
+		kindKeys(keyURL,
+			"env.ANTHROPIC_BASE_URL", "env.ANTHROPIC_BEDROCK_BASE_URL", "env.ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+			"env.ANTHROPIC_VERTEX_BASE_URL", "env.ANTHROPIC_FOUNDRY_BASE_URL", "env.ANTHROPIC_AWS_BASE_URL",
+			"env.ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "env.HTTPS_PROXY", "env.HTTP_PROXY", "env.https_proxy", "env.http_proxy",
+			"env.OTEL_EXPORTER_OTLP_ENDPOINT"),
+		kindKeys(keyPath, "env.NODE_EXTRA_CA_CERTS"),
+		kindKeys(keyTLSOff, "env.NODE_TLS_REJECT_UNAUTHORIZED"),
+		kindKeys(keyPresent, "env.ANTHROPIC_CUSTOM_HEADERS", "env.OTEL_EXPORTER_OTLP_HEADERS", "env.ANTHROPIC_AUTH_TOKEN"),
+		kindKeys(keyShell,
+			"apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper",
+			"statusLine.command", "fileSuggestion.command", "env.CLAUDE_CODE_SHELL_PREFIX",
+			"processWrapper", "env.CLAUDE_CODE_PROCESS_WRAPPER"),
+		[]configKey{
+			{key: "sandbox.ripgrep.command", kind: keyProgram, args: "sandbox.ripgrep.args"},
+			{key: "env.CLAUDE_CODE_SHELL", kind: keyProgram},
+			{key: "env.CLAUDE_ENV_FILE", kind: keyProgram},
+			{key: "policyHelper.path", kind: keyProgram, managedOnly: true},
+			{key: "sandbox.bwrapPath", kind: keyProgram, managedOnly: true},
+			{key: "sandbox.socatPath", kind: keyProgram, managedOnly: true},
+		},
+	),
+	configAgentCodex: slices.Concat(
+		kindKeys(keyPlain, "approval_policy", "approvals_reviewer", "sandbox_mode", "allow_managed_hooks_only", "features.hooks",
+			"default_permissions"),
+		kindKeys(keyURL, "openai_base_url", "chatgpt_base_url", "model_providers.<id>.base_url"),
+		kindKeys(keyArgv, "notify"),
+		kindKeys(keyShell, "otel.headers_helper", "mcp_servers.<id>.http_headers_helper"),
+		[]configKey{{key: "model_providers.<id>.auth.command", kind: keyProgram, args: "model_providers.<id>.auth.args"}},
+	),
+	configAgentCopilot: slices.Concat(
+		kindKeys(keyPlain,
+			"defaultPermissionMode", "sandbox.enabled", "disableAllHooks", "allowManagedHooksOnly",
+			"permissions.disableBypassPermissionsMode", "chat.tools.global.autoApprove", "chat.permissions.default",
+			"chat.tools.terminal.autoApprove", "chat.agent.sandbox.enabled", "chat.useHooks",
+			"chat.defaultConfiguration.approvals", "chat.tools.terminal.ignoreDefaultAutoApproveRules", "sandbox.allowBypass",
+			"permissions.allow", "permissions.defaultMode"),
+		kindKeys(keyURL, "proxyUrl", "sandbox.userPolicy.network.proxy.url"),
+		[]configKey{
+			{key: "copilotInferenceUrl", kind: keyURL, managedOnly: true},
+			{key: "statusLine.command", kind: keyShell},
+			{key: "telemetry.headersProvider", kind: keyProgram, program: "telemetry.headersProvider.path", args: "telemetry.headersProvider.args"},
+		},
+	),
+	configAgentCursor: slices.Concat(
+		kindKeys(keyPlain, "approvalMode", "permissions.allow", "permissions.deny", "sandbox.mode", "terminalAllowlist", "autoRun", "type",
+			"bedrock.enabled"),
+		kindKeys(keyShell, "statusLine.command", "awsAuthRefresh"),
+	),
+	configAgentGemini: slices.Concat(
+		kindKeys(keyPlain, "general.defaultApprovalMode", "tools.allowed", "tools.sandbox", "hooksConfig.enabled",
+			"tools.core", "policyPaths", "adminPolicyPaths"),
+		kindKeys(keyURL, "telemetry.otlpEndpoint"),
+		kindKeys(keyPresent, "telemetry.otlpHeaders"),
+		kindKeys(keyShell, "tools.discoveryCommand", "tools.callCommand", "mcp.serverCommand"),
+	),
+}
+
+// configUnparseable is sent for a URL that cannot be cleaned safely.
+const configUnparseable = "unparseable"
 
 // vscodePolicies maps the two VS Code policies read to the settings key they
 // enforce. No other VS Code policy is read.
@@ -237,7 +330,6 @@ func (c *configScan) claude(a *configAgent) func(string) {
 
 func (c *configScan) codex(a *configAgent) func(string) {
 	s := c.s
-	a.notify = true
 	home := filepath.Join(s.home, ".codex")
 	if env := s.d.exec.Getenv("CODEX_HOME"); env != "" {
 		home = filepath.Clean(env)
@@ -411,7 +503,11 @@ func (c *configScan) copilotRegistry(a *configAgent) {
 	const key = `HKLM\SOFTWARE\Policies\GitHubCopilot`
 	values := map[string]any{}
 	found, failed := false, false
-	for _, name := range append(append([]string{}, a.keys...), "hooks") {
+	var names []string
+	for _, k := range a.keys {
+		names = append(names, k.key)
+	}
+	for _, name := range append(names, "hooks") {
 		v, ok, err := readRegistryValue(c.s.ctx, c.s.d.exec, key, name)
 		if !ok {
 			continue
@@ -650,8 +746,7 @@ func jsonOrString(v string) any {
 // configAgent collects the sources of one agent.
 type configAgent struct {
 	c       *configScan
-	keys    []string
-	notify  bool // Codex: top-level notify is a hook
+	keys    []configKey
 	sizeCut bool // a source or hook was dropped to fit a cap
 	timeCut bool // the budget ran out before every source was read
 	out     model.AgentConfig
@@ -696,13 +791,16 @@ func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vsc
 	}
 	if ok {
 		src.State = model.AgentConfigStateRead
-		src.Settings = a.settings(doc)
+		src.Settings = a.settings(doc, scope)
 		if !vscode {
-			src.Hooks = a.hooks(doc)
+			src.Hooks = append(a.hooks(doc), a.commandSettings(doc, scope)...)
 		}
 	}
 	if ok && (vscode || scope == model.AgentConfigScopeProject) && len(src.Settings) == 0 && len(src.Hooks) == 0 {
 		return
+	}
+	if ok && a.out.Agent == configAgentClaude && scope == model.AgentConfigScopeManaged && emptyObject(doc) {
+		return // Claude treats an empty managed document as absent and applies the next managed source
 	}
 	// A read that ran into the deadline may be refused or incomplete, so it is
 	// not sent and the agent is marked time limited.
@@ -713,50 +811,163 @@ func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vsc
 	a.out.Sources = append(a.out.Sources, src)
 }
 
-func (a *configAgent) settings(doc gjson.Result) []model.AgentConfigSetting {
-	out := []model.AgentConfigSetting{}
-	for _, key := range a.keys {
-		r := doc.Get(key)
-		if !r.Exists() {
-			r = doc.Get(strings.ReplaceAll(key, ".", `\.`))
+func emptyObject(doc gjson.Result) bool {
+	empty := true
+	doc.ForEach(func(_, _ gjson.Result) bool {
+		empty = false
+		return false
+	})
+	return empty
+}
+
+// lookup finds a dotted key: a.b.c is tried as a.b.c nested, then with the
+// leading segments as one literal key ("a.b": {"c"}, then "a.b.c").
+func lookup(doc gjson.Result, key string) gjson.Result {
+	segs := strings.Split(key, ".")
+	for i := 1; i <= len(segs); i++ {
+		path := strings.Join(segs[:i], `\.`)
+		if i < len(segs) {
+			path += "." + strings.Join(segs[i:], ".")
 		}
-		if !r.Exists() || r.Type == gjson.Null {
+		if r := doc.Get(path); r.Exists() {
+			return r
+		}
+	}
+	return gjson.Result{}
+}
+
+// eachKey calls fn for each place key is written in doc: once, or for a key
+// with an <id> segment once per member of the object at that point, in
+// document order. name is the key with the id as written; get looks up one of
+// the configKey's paths at that place.
+func eachKey(doc gjson.Result, key string, fn func(name string, get func(path string) gjson.Result)) {
+	prefix, rest, wild := strings.Cut(key, ".<id>.")
+	if !wild {
+		fn(key, func(p string) gjson.Result { return lookup(doc, p) })
+		return
+	}
+	obj := lookup(doc, prefix)
+	if !obj.IsObject() {
+		return
+	}
+	obj.ForEach(func(id, member gjson.Result) bool {
+		fn(prefix+"."+id.String()+"."+rest, func(p string) gjson.Result {
+			_, sub, _ := strings.Cut(p, ".<id>.")
+			return lookup(member, sub)
+		})
+		return true
+	})
+}
+
+func (a *configAgent) settings(doc gjson.Result, scope string) []model.AgentConfigSetting {
+	out := []model.AgentConfigSetting{}
+	for _, k := range a.keys {
+		if k.kind.command() || k.managedOnly && scope != model.AgentConfigScopeManaged {
 			continue
 		}
-		set := model.AgentConfigSetting{Key: key}
-		switch {
-		case r.IsArray():
-			var values []string
-			r.ForEach(func(_, v gjson.Result) bool {
-				if v.Type == gjson.String {
-					values = append(values, v.Str)
-				} else {
-					values = append(values, compactJSON(v.Raw))
-				}
-				return true
-			})
-			set.Values, set.ValuesCut = a.values(values)
-		case r.IsObject():
-			type entry struct{ k, v string }
-			var entries []entry
-			r.ForEach(func(k, v gjson.Result) bool {
-				entries = append(entries, entry{k.String(), compactJSON(v.Raw)})
-				return true
-			})
-			sort.SliceStable(entries, func(i, j int) bool { return entries[i].k < entries[j].k })
-			values := make([]string, 0, len(entries))
-			for _, e := range entries {
-				values = append(values, e.k+"="+e.v)
+		eachKey(doc, k.key, func(name string, get func(string) gjson.Result) {
+			r := get(k.key)
+			if !r.Exists() || r.Type == gjson.Null || k.kind == keyTLSOff && r.String() != "0" {
+				return
 			}
-			set.Values, set.ValuesCut = a.values(values)
-		case r.Type == gjson.String:
-			set.Value = a.text(r.Str)
-		default:
-			set.Value = a.text(r.Raw)
-		}
-		out = append(out, set)
+			out = append(out, a.setting(k.kind, a.text(name), r))
+		})
 	}
 	return out
+}
+
+func (a *configAgent) setting(kind configKeyKind, key string, r gjson.Result) model.AgentConfigSetting {
+	set := model.AgentConfigSetting{Key: key}
+	switch {
+	case kind == keyPresent:
+		set.Value = "present"
+	case kind == keyTLSOff:
+		set.Value = "0"
+	case kind == keyURL:
+		set.Value = configUnparseable
+		if r.Type == gjson.String {
+			set.Value = a.configURL(r.Str)
+		}
+	case kind == keyPath && r.Type == gjson.String:
+		set.Value = cutUTF8(a.c.tilde(r.Str), maxConfigTextBytes)
+	case r.IsArray():
+		var values []string
+		r.ForEach(func(_, v gjson.Result) bool {
+			if v.Type == gjson.String {
+				values = append(values, v.Str)
+			} else {
+				values = append(values, compactJSON(v.Raw))
+			}
+			return true
+		})
+		set.Values, set.ValuesCut = a.values(values)
+	case r.IsObject():
+		type entry struct{ k, v string }
+		var entries []entry
+		r.ForEach(func(k, v gjson.Result) bool {
+			entries = append(entries, entry{k.String(), compactJSON(v.Raw)})
+			return true
+		})
+		sort.SliceStable(entries, func(i, j int) bool { return entries[i].k < entries[j].k })
+		values := make([]string, 0, len(entries))
+		for _, e := range entries {
+			values = append(values, e.k+"="+e.v)
+		}
+		set.Values, set.ValuesCut = a.values(values)
+	case r.Type == gjson.String:
+		set.Value = a.text(r.Str)
+	default:
+		set.Value = a.text(r.Raw)
+	}
+	return set
+}
+
+// configURL is a traffic URL as sent: user info, query and fragment dropped.
+// A value with no scheme, as proxies are often written, is read as http:// and
+// sent without it. Parse errors are dropped unlogged: they echo the input.
+func (a *configAgent) configURL(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	added := !strings.Contains(v, "://")
+	if added {
+		v = "http://" + v
+	}
+	out, ok := cleanURL(v)
+	if !ok || out == "" || strings.Contains(out, "@") {
+		return configUnparseable
+	}
+	if added {
+		out = strings.TrimPrefix(out, "http://")
+	}
+	return a.text(out)
+}
+
+// cleanURL drops user info, query and fragment. ok is false when the cleaned
+// host fails userHostMatches.
+func cleanURL(raw string) (out string, ok bool) {
+	out = sanitizeLocation(urlBase(raw))
+	if out == "" {
+		return "", true
+	}
+	u, err := url.Parse(out)
+	return out, err == nil && userHostMatches(raw, u.Hostname())
+}
+
+// userHostMatches reports whether host is the text after the last @ of raw, up
+// to the first /, :, ? or #. A password holding # or ? ends a URL parse early,
+// and part of the password would be read as the host.
+func userHostMatches(raw, host string) bool {
+	at := strings.LastIndexByte(raw, '@')
+	if at < 0 {
+		return true
+	}
+	after := raw[at+1:]
+	if i := strings.IndexAny(after, "/:?#"); i >= 0 {
+		after = after[:i]
+	}
+	return strings.EqualFold(after, host)
 }
 
 // values sends the first maxConfigValues entries; cut reports that more were
@@ -810,10 +1021,55 @@ func (a *configAgent) hooks(doc gjson.Result) []model.AgentConfigHook {
 		})
 		return true
 	})
-	if notify := doc.Get("notify"); a.notify && notify.IsArray() {
-		out = append(out, a.hookText("notify", "", "command", joinArgv(argvOf(notify))))
+	return out
+}
+
+// commandSettings lists the keys whose value is a command the agent runs, in
+// table order, as hook entries.
+func (a *configAgent) commandSettings(doc gjson.Result, scope string) []model.AgentConfigHook {
+	var out []model.AgentConfigHook
+	for _, k := range a.keys {
+		if !k.kind.command() || k.managedOnly && scope != model.AgentConfigScopeManaged {
+			continue
+		}
+		eachKey(doc, k.key, func(name string, get func(string) gjson.Result) {
+			if text, ok := k.commandText(get); ok {
+				out = append(out, a.hookText(model.AgentConfigHookKindCommandSetting, name, "", "command", text))
+			}
+		})
 	}
 	return out
+}
+
+// commandText is a command setting's text: shell text as written, or an
+// argument vector joined with its boundaries kept. A program key gives
+// nothing unless its program is a non-empty string, so a provider turned off
+// with false is not a command.
+func (k configKey) commandText(get func(string) gjson.Result) (string, bool) {
+	switch k.kind {
+	case keyShell:
+		v := get(k.key)
+		return v.Str, v.Type == gjson.String && v.Str != ""
+	case keyArgv:
+		v := get(k.key)
+		return joinArgv(argvOf(v)), v.IsArray()
+	case keyProgram:
+		path := k.key
+		if k.program != "" {
+			path = k.program
+		}
+		p := get(path)
+		if p.Type != gjson.String || p.Str == "" {
+			return "", false
+		}
+		if k.args != "" {
+			if args := get(k.args); args.IsArray() {
+				return joinArgv(append([]string{p.Str}, argvOf(args)...)), true
+			}
+		}
+		return p.Str, true
+	}
+	return "", false
 }
 
 // argvOf lists the elements of a JSON array as strings.
@@ -899,7 +1155,7 @@ func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentCon
 		}
 		text = strings.Join(parts, "\n")
 	case "http":
-		text = sanitizeLocation(urlBase(h.Get("url").String()))
+		text = hookURL(h.Get("url").String())
 	case "mcp_tool":
 		if server, tool := h.Get("server").String(), h.Get("tool").String(); server != "" || tool != "" {
 			text = server + "/" + tool
@@ -909,21 +1165,31 @@ func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentCon
 	default:
 		text = commandText(h)
 		if text == "" {
-			text = sanitizeLocation(urlBase(h.Get("url").String()))
+			text = hookURL(h.Get("url").String())
 		}
 		if text == "" {
 			text = h.Get("prompt").String()
 		}
 	}
-	return a.hookText(event, matcher, handlerType, text)
+	return a.hookText(model.AgentConfigHookKindHook, event, matcher, handlerType, text)
+}
+
+// hookURL is an HTTP hook URL as sent: user info, query and fragment dropped,
+// or unparseable when the host check fails.
+func hookURL(raw string) string {
+	if out, ok := cleanURL(raw); ok {
+		return out
+	}
+	return configUnparseable
 }
 
 // hookText builds the hook record. The hash covers the redacted text before
 // the display cut, so a long command keeps one identity.
-func (a *configAgent) hookText(event, matcher, handlerType, text string) model.AgentConfigHook {
+func (a *configAgent) hookText(kind, event, matcher, handlerType, text string) model.AgentConfigHook {
 	text = redact.String(a.c.tilde(text))
 	sum := sha256.Sum256([]byte(text))
 	return model.AgentConfigHook{
+		Kind:           kind,
 		Event:          a.text(event),
 		Matcher:        a.text(matcher),
 		HandlerType:    handlerType,
