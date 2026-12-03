@@ -1524,7 +1524,7 @@ func (a *configAgent) scriptPath(ref sourceRef, line commandLine) (string, bool)
 			tokens[i] = strings.ReplaceAll(t, "${CLAUDE_PROJECT_DIR}", ref.project) // no shell expands an exec-form argument
 		}
 	}
-	path, interpreted := scriptCandidate(tokens)
+	path, interpreted := scriptCandidate(programStart(tokens, line.argv == nil))
 	if path == "" {
 		return "", false
 	}
@@ -1593,6 +1593,33 @@ func splitWindows(text string, single bool) []string {
 		out = append(out, b.String())
 	}
 	return out
+}
+
+// envAssignmentRE matches a NAME=value token that sets a variable for the
+// program after it.
+var envAssignmentRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// programStart drops what runs before the program: leading NAME=value
+// assignments in shell text, and env with the assignments after it. Exec form
+// takes its first token as the program, so only env is dropped there. An env
+// flag (-i, -S, ...) changes how the rest is read, so it gives no program.
+func programStart(tokens []string, shell bool) []string {
+	assignments := func() {
+		for len(tokens) > 0 && envAssignmentRE.MatchString(tokens[0]) {
+			tokens = tokens[1:]
+		}
+	}
+	if shell {
+		assignments()
+	}
+	if len(tokens) > 0 && programBase(tokens[0]) == "env" {
+		tokens = tokens[1:]
+		assignments()
+		if len(tokens) > 0 && strings.HasPrefix(tokens[0], "-") {
+			return nil
+		}
+	}
+	return tokens
 }
 
 // scriptCandidate picks the script from a command's tokens. For a known

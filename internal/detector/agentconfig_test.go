@@ -2296,6 +2296,15 @@ func TestAgentConfig_ScriptPath(t *testing.T) {
 		{"exec form braced project dir", argv("${CLAUDE_PROJECT_DIR}/check.sh"), true, project + "/check.sh"},
 		{"exec form spaces", argv("/opt/my hooks/check.sh", "a b"), false, "/opt/my hooks/check.sh"},
 		{"empty", sh(""), false, ""},
+		{"env and interpreter", sh("/usr/bin/env bash /opt/x.sh"), false, "/opt/x.sh"},
+		{"env with assignments", sh("env A=1 B=2 /opt/x.sh"), false, "/opt/x.sh"},
+		{"assignment", sh("FOO=1 /opt/x.sh"), false, "/opt/x.sh"},
+		{"assignments and env", sh("FOO=1 env BAR=2 python3 /opt/x.py"), false, "/opt/x.py"},
+		{"env flag", sh("env -S 'x y'"), false, ""},
+		{"env clearing the environment", sh("/usr/bin/env -i /opt/x.sh"), false, ""},
+		{"env alone", sh("env"), false, ""},
+		{"exec form env", argv("/usr/bin/env", "node", "/opt/x.js"), false, "/opt/x.js"},
+		{"exec form assignment is the program", argv("FOO=1", "/opt/x.sh"), false, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
