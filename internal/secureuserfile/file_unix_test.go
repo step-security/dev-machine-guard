@@ -94,3 +94,45 @@ func TestSecureUserFile_AppliesTargetOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestSecureUserFile_SharedFileKeepsOrRefusesExistingParentMode(t *testing.T) {
+	tests := []struct {
+		name             string
+		homeMode, m2Mode os.FileMode
+		wantErr          bool
+	}{
+		{"owner-only parent kept", 0o755, 0o755, false},
+		{"stock group-writable parent kept", 0o750, 0o775, false},
+		{"world-writable parent refused", 0o700, 0o777, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			parent := filepath.Join(home, ".m2")
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, tc.m2Mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(home, tc.homeMode); err != nil {
+				t.Fatal(err)
+			}
+			f := openSecureTestFile(t, newSecureTestHome(t, home), filepath.Join(".m2", "settings.xml"))
+			f.SharedWithOtherWriters()
+			err := f.EnsureParent()
+			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, ErrTargetUnusable)) {
+				t.Fatalf("EnsureParent error = %v, wantErr %v", err, tc.wantErr)
+			}
+			for path, want := range map[string]os.FileMode{parent: tc.m2Mode, home: tc.homeMode} {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Mode().Perm(); got != want {
+					t.Fatalf("%s mode = %v, want unchanged %v", path, got, want)
+				}
+			}
+		})
+	}
+}

@@ -46,6 +46,25 @@ func repairSecureMetadata(h *Home, f *os.File, mode os.FileMode, directory bool)
 
 func checkSecurePlatformOwner(_ *Home, _ *os.File) error { return nil }
 
+// ownedByAdministrators is false on POSIX: a directory has one owning uid.
+func ownedByAdministrators(*os.File) bool { return false }
+
+// checkExistingParent refuses a parent every account can write. A
+// group-writable parent is kept as it is (Maven makes ~/.m2 0775 under umask
+// 002): each file this writer creates is 0600 from the moment it exists, and
+// each read and replace checks the file's owner and identity. The parent's
+// mode is never changed.
+func checkExistingParent(_ *Home, f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("secure user file: stat parent: %w", err)
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("secure user file: parent is writable by other accounts: %w", ErrTargetUnusable)
+	}
+	return nil
+}
+
 func newOwnerReader() ownerReader { return unixOwnerReader{} }
 
 type unixOwnerReader struct{}

@@ -68,3 +68,8 @@ func unlockHandle(f *os.File) {
 	var ol windows.Overlapped
 	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, stateLockRegionLen, 0, &ol)
 }
+
+// lockOpenBusy reports whether opening a lock file failed because another
+// process holds it open without sharing, which is how a peer that locks by
+// share mode instead of LockFileEx excludes this one.
+func lockOpenBusy(err error) bool { return errors.Is(err, windows.ERROR_SHARING_VIOLATION) }

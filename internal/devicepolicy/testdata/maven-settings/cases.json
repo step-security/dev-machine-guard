@@ -1,0 +1,516 @@
+{
+  "registry_url": "https://registry.example.invalid/java",
+  "api_key": "fixture",
+  "device_id": "TESTSERIAL",
+  "owned_id": "stepsecurity-00000000000000000000000000000000",
+  "cases": [
+    {
+      "name": "insert-missing-file",
+      "input": null,
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-missing-file.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-missing-file-mdm",
+      "input": null,
+      "lane": "mdm",
+      "role": "remediate",
+      "expected_output": "insert-missing-file-mdm.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-empty-root",
+      "input": "insert-empty-root.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-empty-root.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-self-closing-root",
+      "input": "insert-self-closing-root.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-self-closing-root.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-self-closing-containers",
+      "input": "insert-self-closing-containers.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-self-closing-containers.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-empty-containers",
+      "input": "insert-empty-containers.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-empty-containers.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-bom-crlf",
+      "input": "insert-bom-crlf.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-bom-crlf.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-comments-cdata-pi",
+      "input": "insert-comments-cdata-pi.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-comments-cdata-pi.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-prefix",
+      "input": "insert-prefix.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-prefix.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-unqualified-root",
+      "input": "insert-unqualified-root.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-unqualified-root.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-unrelated-entries",
+      "input": "insert-unrelated-entries.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-unrelated-entries.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "insert-non-ascii",
+      "input": "insert-non-ascii.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "insert-non-ascii.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "repair-missing-url",
+      "input": "repair-missing-url.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "repair-missing-url.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "repair-mdm-missing-url",
+      "input": "repair-mdm-missing-url.xml",
+      "lane": "mdm",
+      "role": "remediate",
+      "expected_output": "repair-mdm-missing-url.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "repair-commented-password",
+      "input": "repair-commented-password.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "repair-commented-password.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "repair-one-surviving-element",
+      "input": "repair-one-surviving-element.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "repair-one-surviving-element.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "repair-rotation",
+      "input": "repair-rotation.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "repair-rotation.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "remediate-converged",
+      "input": "remediate-converged.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "remediate-converged.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-dmg-pair",
+      "input": "uninstall-dmg-pair.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "expected_output": "uninstall-dmg-pair.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-mdm-pair-crlf",
+      "input": "uninstall-mdm-pair-crlf.xml",
+      "lane": "mdm",
+      "role": "uninstall",
+      "expected_output": "uninstall-mdm-pair-crlf.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-other-lane-noop",
+      "input": "uninstall-other-lane-noop.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "expected_output": "uninstall-other-lane-noop.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-absent-pair",
+      "input": "uninstall-absent-pair.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "expected_output": "uninstall-absent-pair.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-both-lanes",
+      "input": "uninstall-both-lanes.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "refusal_code": "both_lanes",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-span-content",
+      "input": "uninstall-span-content.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "refusal_code": "span_content",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "uninstall-malformed-markers",
+      "input": "uninstall-malformed-markers.xml",
+      "lane": "dmg",
+      "role": "uninstall",
+      "refusal_code": "markers",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "allow-external-http",
+      "input": "allow-external-http.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "allow-external-http.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "allow-star-not-central",
+      "input": "allow-star-not-central.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "expected_output": "allow-star-not-central.out.xml",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-converged",
+      "input": "audit-converged.xml",
+      "lane": "dmg",
+      "role": "audit",
+      "expected_exit": 0,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-mdm-converged",
+      "input": "audit-mdm-converged.xml",
+      "lane": "mdm",
+      "role": "audit",
+      "expected_exit": 0,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-mismatch",
+      "input": "audit-mismatch.xml",
+      "lane": "dmg",
+      "role": "audit",
+      "expected_exit": 1,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-missing-file",
+      "input": null,
+      "lane": "dmg",
+      "role": "audit",
+      "expected_exit": 1,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-depth-128",
+      "input": "audit-depth-128.xml",
+      "lane": "dmg",
+      "role": "audit",
+      "expected_exit": 1,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-dtd",
+      "input": "audit-dtd.xml",
+      "lane": "dmg",
+      "role": "audit",
+      "refusal_code": "dtd",
+      "expected_exit": 1,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "audit-both-lanes",
+      "input": "audit-both-lanes.xml",
+      "lane": "dmg",
+      "role": "audit",
+      "refusal_code": "both_lanes",
+      "expected_exit": 1,
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-doctype",
+      "input": "refuse-doctype.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "dtd",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-doctype-lowercase",
+      "input": "refuse-doctype-lowercase.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "dtd",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-doctype-in-comment",
+      "input": "refuse-doctype-in-comment.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "dtd",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-entity-in-cdata",
+      "input": "refuse-entity-in-cdata.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "dtd",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-utf16-bom",
+      "input": "refuse-utf16-bom.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "encoding",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-latin1-declaration",
+      "input": "refuse-latin1-declaration.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "encoding",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-invalid-utf8",
+      "input": "refuse-invalid-utf8.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "encoding",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-two-roots",
+      "input": "refuse-two-roots.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "malformed",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-trailing-data",
+      "input": "refuse-trailing-data.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "malformed",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-depth-129",
+      "input": "refuse-depth-129.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "depth",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-namespace",
+      "input": "refuse-namespace.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "root",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-mirror-central",
+      "input": "refuse-mirror-central.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-mirror-list",
+      "input": "refuse-mirror-list.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-mirror-star",
+      "input": "refuse-mirror-star.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-mirror-external-star",
+      "input": "refuse-mirror-external-star.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-console-wildcard",
+      "input": "refuse-console-wildcard.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-blocked-central",
+      "input": "refuse-blocked-central.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-registry-url-mirror",
+      "input": "refuse-registry-url-mirror.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "central_conflict",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-selector-expression",
+      "input": "refuse-selector-expression.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "selector",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-duplicate-id",
+      "input": "refuse-duplicate-id.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "duplicate_id",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-span-content",
+      "input": "refuse-span-content.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "span_content",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-span-attribute",
+      "input": "refuse-span-attribute.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "span_content",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-unmatched-marker",
+      "input": "refuse-unmatched-marker.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "markers",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-mixed-markers",
+      "input": "refuse-mixed-markers.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "markers",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-two-dmg-pairs",
+      "input": "refuse-two-dmg-pairs.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "markers",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-both-lanes",
+      "input": "refuse-both-lanes.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "both_lanes",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-opposite-lane",
+      "input": "refuse-opposite-lane.xml",
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "opposite_lane",
+      "script_extra_refusal": false
+    },
+    {
+      "name": "refuse-dollar-brace-key",
+      "input": null,
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "credential",
+      "script_extra_refusal": false,
+      "api_key": "${env.MAVEN_KEY}"
+    },
+    {
+      "name": "refuse-presuffixed-key",
+      "input": null,
+      "lane": "dmg",
+      "role": "remediate",
+      "refusal_code": "credential",
+      "script_extra_refusal": false,
+      "api_key": "fixture::dev:OTHER"
+    }
+  ]
+}
