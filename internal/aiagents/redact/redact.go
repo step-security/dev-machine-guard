@@ -214,10 +214,12 @@ var rules = []rule{
 		group: 2,
 	},
 	// Generic KEY=value assignments for common secret-bearing names. A
-	// backslash-escaped character continues the value (`TOKEN=a\ b`).
+	// backslash-escaped character continues the value (`TOKEN=a\ b`), except
+	// an escaped quote, which ends a value written inside a quoted string
+	// (`"{\"env\":\"TOKEN=abc\",...}"`).
 	{
 		name:  "secret_assignment",
-		re:    regexp.MustCompile(secretName + `(["']?)((?:\\.|[^\s"'#\\])+)`),
+		re:    regexp.MustCompile(secretName + `(["']?)((?:\\[^"']|[^\s"'#\\])+)`),
 		group: 3,
 	},
 	// JSON-shaped key/value pairs, e.g. "api_key": "abc", "SecretAccessKey": "x"
