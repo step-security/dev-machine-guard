@@ -11,6 +11,10 @@ import (
 // Placeholder is what every matched secret is replaced with.
 const Placeholder = "[REDACTED]"
 
+// secretName matches a secret-bearing assignment name such as DB_PASSWORD or
+// API_TOKEN, as group 1.
+const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*`
+
 // rule pairs a compiled regex with the submatch group whose content should be
 // replaced. group == 0 redacts the entire match.
 type rule struct {
@@ -179,16 +183,47 @@ var rules = []rule{
 		name: "telegram_bot_token",
 		re:   regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_\-]{35}\b`),
 	},
+	// Quoted KEY="value" and KEY='value' assignments: the whole quoted value
+	// is masked, spaces included, and the quotes are kept. An unterminated
+	// quote masks to the end of the text. An empty value is left alone.
+	{
+		name:  "secret_assignment_double_quoted",
+		re:    regexp.MustCompile(secretName + `"((?:[^"\\]|\\.)+)"?`),
+		group: 2,
+	},
+	{
+		name:  "secret_assignment_single_quoted",
+		re:    regexp.MustCompile(secretName + `'([^']+)'?`),
+		group: 2,
+	},
 	// Generic KEY=value assignments for common secret-bearing names.
 	{
 		name:  "secret_assignment",
-		re:    regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*(["']?)([^\s"'#]+)`),
+		re:    regexp.MustCompile(secretName + `(["']?)([^\s"'#]+)`),
 		group: 3,
 	},
 	// JSON-shaped key/value pairs, e.g. "api_key": "abc".
 	{
 		name:  "secret_json_field",
 		re:    regexp.MustCompile(`(?i)("(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"\s*:\s*")([^"]+)`),
+		group: 2,
+	},
+	// Chat webhook URLs carry their secret in the path. Everything after the
+	// fixed prefix is masked up to whitespace, a query, a fragment or a quote;
+	// the scheme and host stay.
+	{
+		name:  "slack_webhook",
+		re:    regexp.MustCompile(`(?i)(https://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s?#"']+)`),
+		group: 2,
+	},
+	{
+		name:  "discord_webhook",
+		re:    regexp.MustCompile(`(?i)(https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)([^\s?#"']+)`),
+		group: 2,
+	},
+	{
+		name:  "teams_webhook",
+		re:    regexp.MustCompile(`(?i)(https://(?:[a-z0-9-]+\.)?(?:webhook|outlook)\.office\.com/)([^\s?#"']+)`),
 		group: 2,
 	},
 	// URL userinfo: https://user:pass@host/... — redact the userinfo
@@ -202,10 +237,12 @@ var rules = []rule{
 	// optional `<prefix>_` so suffix variants (access_token,
 	// refresh_token, id_token, client_secret, jwt_signature, ...) are
 	// covered. OAuth `code` and `state` are short-lived but
-	// credential-grade during their window.
+	// credential-grade during their window. A bare `key` is an API key
+	// (`?key=`, `&access_key=`); `?monkey=` does not match, since a prefix
+	// must end in `_`.
 	{
 		name:  "url_query_secret",
-		re:    regexp.MustCompile(`(?i)([?&](?:[a-z0-9_-]*_)?(?:token|secret|signature|password|passwd|api[_-]?key|apikey|auth|sig|code|state)=)([^&\s#]+)`),
+		re:    regexp.MustCompile(`(?i)([?&](?:[a-z0-9_-]*_)?(?:token|secret|signature|password|passwd|api[_-]?key|apikey|auth|sig|code|state|key)=)([^&\s#]+)`),
 		group: 2,
 	},
 	// Long-form CLI flags carrying a secret value, e.g.
@@ -222,6 +259,14 @@ var rules = []rule{
 		name:  "cli_secret_flag",
 		re:    regexp.MustCompile(`(?i)(--(?:password|passwd|pass|pwd|secret|key|token|api[-_]?key|auth|access[-_]?key|private[-_]?key|client[-_]?secret|credential)\b[ =\t]+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\"[^"]*"|\\.|\S)+)`),
 		group: 2,
+	},
+	// User credentials passed as `-u user:pass` or `--user=user:pass` (curl,
+	// wget and similar). A colon is required, so `git push -u origin` and
+	// `python -u x.py` stay; `docker run -u 1000:1000` is masked too.
+	{
+		name:  "cli_user_flag",
+		re:    regexp.MustCompile(`(^|[\s;|&(])((?:-u|--user)(?:[ \t]+|=))("[^"]*:[^"]*"|'[^']*:[^']*'|[^\s"']*:\S*)`),
+		group: 3,
 	},
 	// Discord user/role mentions: `<@id>` or `<@!id>`. Snowflake IDs
 	// resolve to specific Discord accounts and are PII-grade.

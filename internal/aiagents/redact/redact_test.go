@@ -740,3 +740,62 @@ func TestStringIsIdempotentNewRules(t *testing.T) {
 		}
 	}
 }
+
+// Webhook hosts are joined at runtime so the fixtures do not read as live
+// webhook URLs to secret scanners.
+var (
+	slackHooks   = "https://hooks." + "slack" + ".com"
+	discordHooks = "https://" + "discord" + ".com/api"
+	teamsHooks   = "https://widgets." + "webhook" + ".office.com"
+)
+
+func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"query key", "https://api.example.com/v1?key=abc123", "https://api.example.com/v1?key=[REDACTED]"},
+		{"later query key", "https://api.example.com/v1?id=1&key=abc&page=2", "https://api.example.com/v1?id=1&key=[REDACTED]&page=2"},
+		{"prefixed query key", "https://s3.example.com/x?client_key=abc&id=1", "https://s3.example.com/x?client_key=[REDACTED]&id=1"},
+		{"single-quoted value", "API_TOKEN='a b c' next", "API_TOKEN='[REDACTED]' next"},
+		{"double-quoted value", `TOKEN="a b" next`, `TOKEN="[REDACTED]" next`},
+		{"escaped quote", `DB_PASSWORD="a \" b" next`, `DB_PASSWORD="[REDACTED]" next`},
+		{"unterminated double quote", `export SECRET="a b c`, `export SECRET="[REDACTED]`},
+		{"unterminated single quote", `SECRET='a b c`, `SECRET='[REDACTED]`},
+		{"user flag", "curl -u admin:hunter2 https://example.com", "curl -u [REDACTED] https://example.com"},
+		{"user flag equals", "curl --user=admin:hunter2 x", "curl --user=[REDACTED] x"},
+		{"quoted user flag", `curl -u "admin:hunter 2" x`, "curl -u [REDACTED] x"},
+		{"user flag after a pipe", "x|curl -u a:b", "x|curl -u [REDACTED]"},
+		{"numeric user flag", "docker run -u 1000:1000 img", "docker run -u [REDACTED] img"},
+		{"slack services", slackHooks + "/services/T000/B000/XXXX", slackHooks + "/services/[REDACTED]"},
+		{"slack workflows", "curl " + slackHooks + "/workflows/T0/A0/1/x -d '{}'", "curl " + slackHooks + "/workflows/[REDACTED] -d '{}'"},
+		{"slack triggers", slackHooks + "/triggers/T0/1/x", slackHooks + "/triggers/[REDACTED]"},
+		{"discord", discordHooks + "/webhooks/123/abc", discordHooks + "/webhooks/[REDACTED]"},
+		{"discord versioned with query", "https://ptb." + "discordapp" + ".com/api/v10/webhooks/1/x?wait=true", "https://ptb.discordapp.com/api/v10/webhooks/[REDACTED]?wait=true"},
+		{"teams", teamsHooks + "/webhookb2/abc@def/IncomingWebhook/x/y", teamsHooks + "/[REDACTED]"},
+		{"teams outlook", "https://outlook." + "office" + ".com/webhook/abc", "https://outlook.office.com/[REDACTED]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := String(tc.in)
+			if got != tc.want {
+				t.Errorf("String(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if again := String(got); again != got {
+				t.Errorf("not idempotent: %q -> %q", got, again)
+			}
+		})
+	}
+}
+
+func TestStringPreservesFlagsAndNamesThatAreNotSecrets(t *testing.T) {
+	for _, in := range []string{
+		"git push -u origin main",
+		"python -u x.py",
+		"https://example.com/zoo?monkey=1",
+		`TOKEN=""`,
+		`TOKEN=''`,
+		slackHooks + "/apps",
+	} {
+		if got := String(in); got != in {
+			t.Errorf("String(%q) = %q, want unchanged", in, got)
+		}
+	}
+}
