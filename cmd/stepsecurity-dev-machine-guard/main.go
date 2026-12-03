@@ -1184,6 +1184,14 @@ func runPackageConfigLanes(exec executor.Executor, log *progress.Logger, fetcher
 		wrapped := fmt.Errorf("go package-config enforce: %w", goErr)
 		log.Warn("%s", redact.String(wrapped.Error()))
 	}
+
+	javaCtx, javaCancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+	javaErr := runJavaPackageConfigLane(javaCtx, exec, log, fetcher, reporter, customerID, serial, platform)
+	javaCancel()
+	if javaErr != nil {
+		wrapped := fmt.Errorf("java package-config enforce: %w", javaErr)
+		log.Warn("%s", redact.String(wrapped.Error()))
+	}
 }
 
 func runNPMPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
@@ -1244,6 +1252,20 @@ func runPyPIPackageConfigLane(ctx context.Context, exec executor.Executor, log *
 
 func runGoPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
 	coordinator := &devicepolicy.GoCoordinator{
+		Fetcher:    fetcher,
+		Reporter:   reporter,
+		Exec:       exec,
+		CustomerID: customerID,
+		DeviceID:   serial,
+		Platform:   platform,
+		Logf:       func(format string, args ...any) { log.Debug(format, args...) },
+		Warnf:      log.Warn,
+	}
+	return coordinator.Reconcile(ctx)
+}
+
+func runJavaPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
+	coordinator := &devicepolicy.JavaCoordinator{
 		Fetcher:    fetcher,
 		Reporter:   reporter,
 		Exec:       exec,

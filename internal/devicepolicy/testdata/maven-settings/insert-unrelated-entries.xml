@@ -1,0 +1,33 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/2.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/2.0.0 https://maven.apache.org/xsd/settings-2.0.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>corp</id>
+      <url>https://repo.corp.example/maven</url>
+      <mirrorOf>internal-repo</mirrorOf>
+    </mirror>
+  </mirrors>
+  <servers>
+    <server>
+      <id>corp</id>
+      <username>dev</username>
+      <password>corp-password</password>
+      <configuration>
+        <httpConfiguration>
+          <all>
+            <readTimeout>120000</readTimeout>
+          </all>
+        </httpConfiguration>
+      </configuration>
+    </server>
+  </servers>
+  <profiles>
+    <profile>
+      <id>corp</id>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>corp</activeProfile>
+  </activeProfiles>
+</settings>

@@ -1,0 +1,9 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror>
+      <id>corp</id>
+      <url>https://registry.example.invalid/java/</url>
+      <mirrorOf>internal-repo</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

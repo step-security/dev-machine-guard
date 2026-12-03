@@ -1,0 +1,19 @@
+{
+  "valid": [
+    {"ecosystem":"java","clients":{"maven":{"registry_status":"match","config_status":"match","auth_token_status":"match"}}},
+    {"ecosystem":"java","clients":{"maven":{"registry_status":"mismatch","config_status":"match","auth_token_status":"absent"}}},
+    {"ecosystem":"java","clients":{"maven":{"registry_status":"unreadable","config_status":"unreadable","auth_token_status":"unreadable"}}}
+  ],
+  "invalid": [
+    {"name": "extra_root_key", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}},\"extra\":1}"},
+    {"name": "ecosystem_maven", "raw": "{\"ecosystem\":\"maven\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}}"},
+    {"name": "clients_array", "raw": "{\"ecosystem\":\"java\",\"clients\":[{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}]}"},
+    {"name": "missing_maven", "raw": "{\"ecosystem\":\"java\",\"clients\":{}}"},
+    {"name": "extra_gradle", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"},\"gradle\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}}"},
+    {"name": "duplicate_key", "raw": "{\"ecosystem\":\"java\",\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}}"},
+    {"name": "status_ok", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"ok\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}}"},
+    {"name": "status_number", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":1,\"config_status\":\"match\",\"auth_token_status\":\"match\"}}}"},
+    {"name": "missing_auth_token_status", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\"}}}"},
+    {"name": "trailing_value", "raw": "{\"ecosystem\":\"java\",\"clients\":{\"maven\":{\"registry_status\":\"match\",\"config_status\":\"match\",\"auth_token_status\":\"match\"}}} {}"}
+  ]
+}

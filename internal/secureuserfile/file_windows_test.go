@@ -326,7 +326,7 @@ func requireOwnerAssignmentDenied(t *testing.T, h *Home, path string, directory 
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := applySecureMetadata(h, f, FileMode, directory); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+	if err := setSecureDACL(h, f, directory, true); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("owner-assigning metadata on Modify-only %q = %v, want access denied", path, err)
 	}
 }
@@ -354,7 +354,7 @@ func TestSecureUserFile_RepairWithoutOwnershipRights(t *testing.T) {
 	if f, err := os.Open(probe); err != nil {
 		t.Fatal(err)
 	} else {
-		err = applySecureMetadata(h, f, FileMode, false)
+		err = setSecureDACL(h, f, false, true)
 		_ = f.Close()
 		if err == nil {
 			t.Skip("this token can assign ownership without WRITE_OWNER; run as a standard user")
@@ -424,5 +424,199 @@ func TestSecureUserFile_RepairWithoutOwnershipRights(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "absent.json")); !os.IsNotExist(err) {
 		t.Fatalf("absent file created: %v", err)
+	}
+
+	// A kept shared parent can grant the user only Modify too. Files created
+	// under it are already the user's, so creating them needs no ownership rights.
+	m2 := filepath.Join(home, ".m2")
+	if err := os.Mkdir(m2, ParentMode); err != nil {
+		t.Fatal(err)
+	}
+	setModifyOnlyACL(t, h, m2, true)
+	parentBefore := windowsSecurityDescriptor(t, m2)
+	sharedLock := openSecureTestFile(t, h, filepath.Join(".m2", ".stepsecurity-java-maven.lock"))
+	sharedLock.SharedWithOtherWriters()
+	if lock, err := sharedLock.OpenLock(); err != nil {
+		t.Fatalf("OpenLock under Modify-only shared parent: %v", err)
+	} else {
+		_ = lock.Close()
+	}
+	settings := openSecureTestFile(t, h, filepath.Join(".m2", "settings.xml"))
+	settings.SharedWithOtherWriters()
+	if err := settings.Commit([]byte("<settings/>\n"), FileMode); err != nil {
+		t.Fatalf("Commit under Modify-only shared parent: %v", err)
+	}
+	for _, name := range []string{".stepsecurity-java-maven.lock", "settings.xml"} {
+		path := filepath.Join(m2, name)
+		requireSecurePath(t, h, path, FileMode)
+		assertWindowsOwner(t, path, targetSID)
+	}
+	if after := windowsSecurityDescriptor(t, m2); after != parentBefore {
+		t.Fatalf("shared parent descriptor changed: %s -> %s", parentBefore, after)
+	}
+}
+
+func TestSecureUserFile_SharedFileKeepsOrRefusesExistingParentACL(t *testing.T) {
+	everyoneSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminsSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name        string
+		extra       *windows.SID
+		rights      windows.ACCESS_MASK
+		inheritance uint32
+		wantErr     bool
+	}{
+		{"trusted principals kept", adminsSID, windows.GENERIC_READ, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, false},
+		{"broad grant refused", everyoneSID, windows.GENERIC_READ, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, true},
+		{"directory-only traverse kept", everyoneSID, windows.FILE_TRAVERSE | windows.SYNCHRONIZE, windows.NO_INHERITANCE, false},
+		{"inheritable traverse refused", everyoneSID, windows.FILE_TRAVERSE | windows.SYNCHRONIZE, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, true},
+		{"directory-only write refused", everyoneSID, windows.FILE_TRAVERSE | windows.FILE_WRITE_DATA, windows.NO_INHERITANCE, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			parent := filepath.Join(home, ".m2")
+			if err := os.Mkdir(parent, ParentMode); err != nil {
+				t.Fatal(err)
+			}
+			h := newSecureTestHome(t, home)
+			targetSID, err := windows.StringToSid(h.targetUser.Uid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
+				secureExplicitAccess(targetSID, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_USER),
+				secureExplicitAccess(systemSID, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
+				secureExplicitAccess(tc.extra, tc.rights, tc.inheritance, windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+				t.Fatal(err)
+			}
+			sddl := func() string {
+				t.Helper()
+				descriptor, err := windows.GetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return descriptor.String()
+			}
+			before := sddl()
+			f := openSecureTestFile(t, h, filepath.Join(".m2", "settings.xml"))
+			f.SharedWithOtherWriters()
+			err = f.EnsureParent()
+			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, ErrTargetUnusable)) {
+				t.Fatalf("EnsureParent error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if after := sddl(); after != before {
+				t.Fatalf("parent DACL changed: %s -> %s", before, after)
+			}
+		})
+	}
+}
+
+// TestSecureUserFile_SharedFileAcceptsAdministratorsOwnedParent covers the
+// folder an elevated Maven run leaves: owned by Administrators, with a DACL of
+// the user, SYSTEM and Administrators. A shared file uses it as it is. A file
+// that is not shared, a file owned by Administrators, and the same folder with
+// an untrusted grant are refused.
+func TestSecureUserFile_SharedFileAcceptsAdministratorsOwnedParent(t *testing.T) {
+	home := t.TempDir()
+	parent := filepath.Join(home, ".m2")
+	if err := os.Mkdir(parent, ParentMode); err != nil {
+		t.Fatal(err)
+	}
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.HomeDir = home
+	h, err := openHome(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	targetSID, err := windows.StringToSid(current.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminsSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	everyoneSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setParent := func(extra ...windows.EXPLICIT_ACCESS) error {
+		t.Helper()
+		acl, err := windows.ACLFromEntries(append([]windows.EXPLICIT_ACCESS{
+			secureExplicitAccess(targetSID, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_USER),
+			secureExplicitAccess(systemSID, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
+			secureExplicitAccess(adminsSID, windows.GENERIC_ALL, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_WELL_KNOWN_GROUP),
+		}, extra...), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, adminsSID, nil, acl, nil)
+	}
+	if err := setParent(); err != nil {
+		t.Skipf("making Administrators the owner needs an elevated administrator token: %v", err)
+	}
+	before := windowsSecurityDescriptor(t, parent)
+
+	settings := openSecureTestFile(t, h, filepath.Join(".m2", "settings.xml"))
+	settings.SharedWithOtherWriters()
+	lockFile := openSecureTestFile(t, h, filepath.Join(".m2", ".stepsecurity-java-maven.lock"))
+	lockFile.SharedWithOtherWriters()
+	lock, err := lockFile.OpenLock()
+	if err != nil {
+		t.Fatalf("OpenLock: %v", err)
+	}
+	_ = lock.Close()
+	if err := settings.Commit([]byte("<settings/>\n"), FileMode); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, _, _, err := settings.Read(); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	assertWindowsOwner(t, filepath.Join(parent, "settings.xml"), targetSID)
+	if after := windowsSecurityDescriptor(t, parent); after != before {
+		t.Fatalf("parent descriptor changed: %s -> %s", before, after)
+	}
+
+	if err := openSecureTestFile(t, h, filepath.Join(".m2", "other.xml")).EnsureParent(); !errors.Is(err, ErrTargetUnusable) {
+		t.Fatalf("EnsureParent for a file that is not shared = %v, want ErrTargetUnusable", err)
+	}
+	if err := setParent(secureExplicitAccess(everyoneSID, windows.GENERIC_READ, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, windows.TRUSTEE_IS_WELL_KNOWN_GROUP)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := settings.Read(); !errors.Is(err, ErrTargetUnusable) {
+		t.Fatalf("Read with an untrusted grant on the folder = %v, want ErrTargetUnusable", err)
+	}
+	if err := setParent(); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(filepath.Join(parent, "settings.xml"), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, adminsSID, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := settings.Read(); !errors.Is(err, ErrTargetUnusable) {
+		t.Fatalf("Read of a file owned by Administrators = %v, want ErrTargetUnusable", err)
 	}
 }

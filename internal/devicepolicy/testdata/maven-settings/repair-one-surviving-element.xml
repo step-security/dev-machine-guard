@@ -1,0 +1,15 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <!-- StepSecurity java maven dmg mirror begin -->
+    <!-- StepSecurity java maven dmg mirror end -->
+  </mirrors>
+  <servers>
+    <!-- StepSecurity java maven dmg server begin -->
+    <server>
+      <id>stepsecurity-00000000000000000000000000000000</id>
+      <username>step-security</username>
+      <password>fixture::dev:TESTSERIAL</password>
+    </server>
+    <!-- StepSecurity java maven dmg server end -->
+  </servers>
+</settings>

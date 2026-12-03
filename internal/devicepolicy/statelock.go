@@ -95,7 +95,7 @@ func acquireStateLock() (release func(), err error) {
 		if err != nil {
 			return nil, fmt.Errorf("devicepolicy: open secure state lock: %w", err)
 		}
-		return waitForStateLock(f, path)
+		return lockOrSkip(waitForStateLock(f, path))
 	}
 	// The parent may not exist yet on a first write; persistStateFile creates it
 	// too, but the lock has to be opened before that runs.
@@ -124,9 +124,20 @@ func acquireStateLock() (release func(), err error) {
 	// The lock file is a rendezvous point, never a record: it is created empty and
 	// left empty, and it is deliberately NOT unlinked on release. Unlinking would
 	// let a peer that already opened the old inode hold a lock nobody else can see.
-	return waitForStateLock(f, path)
+	return lockOrSkip(waitForStateLock(f, path))
 }
 
+// lockOrSkip proceeds unlocked where the filesystem cannot lock at all.
+func lockOrSkip(release func(), err error) (func(), error) {
+	if err != nil && lockUnavailable(err) {
+		return func() {}, nil
+	}
+	return release, err
+}
+
+// waitForStateLock polls for the exclusive lock on f until stateLockWait runs
+// out. It closes f on error; lockUnavailable recognizes the error of a
+// filesystem that cannot lock.
 func waitForStateLock(f *os.File, path string) (release func(), err error) {
 	deadline := time.Now().Add(stateLockWait)
 	for {
@@ -139,9 +150,6 @@ func waitForStateLock(f *os.File, path string) (release func(), err error) {
 		}
 		if lerr != nil {
 			_ = f.Close()
-			if lockUnavailable(lerr) {
-				return func() {}, nil
-			}
 			return nil, fmt.Errorf("devicepolicy: lock %s: %w", path, lerr)
 		}
 		if !time.Now().Before(deadline) {
