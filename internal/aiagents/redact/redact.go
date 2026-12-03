@@ -150,6 +150,14 @@ var rules = []rule{
 		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]+)`),
 		group: 2,
 	},
+	// Authorization with any other scheme word (ApiKey, Splunk) or a raw key.
+	// The 16-character minimum keeps `Authorization: Bearer $TOKEN`, where
+	// the only candidate value is the word Bearer.
+	{
+		name:  "authorization_value",
+		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:[A-Za-z][A-Za-z0-9-]*\s+)?)([A-Za-z0-9._\-+/=]{16,})`),
+		group: 2,
+	},
 	// Standalone "Bearer <token>" outside of an Authorization header.
 	{
 		name:  "bearer_inline",
@@ -232,6 +240,13 @@ var rules = []rule{
 	{
 		name:  "teams_webhook",
 		re:    regexp.MustCompile(`(?i)(https://(?:[a-z0-9-]+\.)?(?:webhook|outlook)\.office\.com/)([^\s?#"']+)`),
+		group: 2,
+	},
+	// A Telegram bot URL carries the bot token as /bot<token>/; the method
+	// after it stays.
+	{
+		name:  "telegram_bot_token",
+		re:    regexp.MustCompile(`(?i)(https://api\.telegram\.org/(?:file/)?bot)([^\s/?#"']+)`),
 		group: 2,
 	},
 	// URL userinfo: https://user:pass@host/... — redact the userinfo

@@ -747,6 +747,8 @@ var (
 	slackHooks   = "https://hooks." + "slack" + ".com"
 	discordHooks = "https://" + "discord" + ".com/api"
 	teamsHooks   = "https://widgets." + "webhook" + ".office.com"
+	telegramAPI  = "https://api." + "telegram" + ".org"
+	fakeBotToken = "123456789:" + strings.Repeat("x", 35)
 )
 
 func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
@@ -788,12 +790,16 @@ func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
 		{"short basic authorization", `curl -H 'Authorization: Basic dTpw' x`, `curl -H 'Authorization: Basic [REDACTED]' x`},
 		{"short bearer authorization", `curl -H "Authorization: Bearer abc" x`, `curl -H "Authorization: Bearer [REDACTED]" x`},
 		{"bearer variable kept", `curl -H "Authorization: Bearer $TOKEN" x`, `curl -H "Authorization: Bearer $TOKEN" x`},
+		{"raw authorization key", `curl -H "Authorization: abcdef0123456789abcdef0123456789" https://x.example.com`, `curl -H "Authorization: [REDACTED]" https://x.example.com`},
+		{"other authorization scheme", `curl -H "Authorization: ApiKey abcdef0123456789" x`, `curl -H "Authorization: ApiKey [REDACTED]" x`},
 		{"token authorization", "Authorization: token abcdef123456", "Authorization: token [REDACTED]"},
 		{"slack services", slackHooks + "/services/T000/B000/XXXX", slackHooks + "/services/[REDACTED]"},
 		{"slack workflows", "curl " + slackHooks + "/workflows/T0/A0/1/x -d '{}'", "curl " + slackHooks + "/workflows/[REDACTED] -d '{}'"},
 		{"slack triggers", slackHooks + "/triggers/T0/1/x", slackHooks + "/triggers/[REDACTED]"},
 		{"discord", discordHooks + "/webhooks/123/abc", discordHooks + "/webhooks/[REDACTED]"},
 		{"discord versioned with query", "https://ptb." + "discordapp" + ".com/api/v10/webhooks/1/x?wait=true", "https://ptb.discordapp.com/api/v10/webhooks/[REDACTED]?wait=true"},
+		{"telegram bot", "curl -s " + telegramAPI + "/bot" + fakeBotToken + "/sendMessage -d chat_id=1", "curl -s " + telegramAPI + "/bot[REDACTED]/sendMessage -d chat_id=1"},
+		{"telegram file", telegramAPI + "/file/bot" + fakeBotToken + "/docs/a.txt", telegramAPI + "/file/bot[REDACTED]/docs/a.txt"},
 		{"teams", teamsHooks + "/webhookb2/abc@def/IncomingWebhook/x/y", teamsHooks + "/[REDACTED]"},
 		{"teams outlook", "https://outlook." + "office" + ".com/webhook/abc", "https://outlook.office.com/[REDACTED]"},
 	}
