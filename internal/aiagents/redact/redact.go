@@ -147,7 +147,7 @@ var rules = []rule{
 	// Authorization: Bearer <token>, Basic <credentials> or token <token>.
 	{
 		name:  "bearer_token",
-		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]{8,})`),
+		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]+)`),
 		group: 2,
 	},
 	// Standalone "Bearer <token>" outside of an Authorization header.
@@ -200,10 +200,11 @@ var rules = []rule{
 		re:    regexp.MustCompile(secretName + `'((?:[^']|'\\'')+)'?`),
 		group: 2,
 	},
-	// Generic KEY=value assignments for common secret-bearing names.
+	// Generic KEY=value assignments for common secret-bearing names. A
+	// backslash-escaped character continues the value (`TOKEN=a\ b`).
 	{
 		name:  "secret_assignment",
-		re:    regexp.MustCompile(secretName + `(["']?)([^\s"'#]+)`),
+		re:    regexp.MustCompile(secretName + `(["']?)((?:\\.|[^\s"'#\\])+)`),
 		group: 3,
 	},
 	// JSON-shaped key/value pairs, e.g. "api_key": "abc", "SecretAccessKey": "x"
@@ -269,13 +270,14 @@ var rules = []rule{
 	},
 	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`
 	// or after a curl short-flag cluster (`-su user:pass`, `-fsSLu user:pass`).
-	// A quoted segment continues the value. The value must hold a colon and
+	// A quoted segment or a backslash-escaped character continues the value
+	// (`-u admin:hello\ world`). The value must hold a colon and
 	// must not start with `-`, a URL scheme or a Windows drive, so
 	// `git push -u origin`, `sort -u -t: x`, `tool -u https://x` and
 	// `python -u C:\x.py` stay; `docker run -u 1000:1000` is masked too.
 	{
 		name:  "cli_user_flag",
-		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|[^\s"'])+)`),
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|\\.|[^\s"'\\])+)`),
 		group: 3,
 		skip:  notUserCredential,
 	},
