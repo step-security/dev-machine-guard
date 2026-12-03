@@ -1719,6 +1719,30 @@ func TestAgentConfig_TimeLimit(t *testing.T) {
 			t.Error("section reported after the phase deadline")
 		}
 	})
+	// The Copilot root is checked before any read, so a budget spent by the
+	// first read still finds a Copilot set through COPILOT_HOME.
+	t.Run("copilot home with the budget spent", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		f.m.SetEnv("COPILOT_HOME", "/opt/copilot")
+		f.fs.addFile("/opt/copilot/settings.json", `{"disableAllHooks": true}`)
+		f.fs.commit()
+		m := &cutMock{pluginMock: f.m, cut: claudeManagedSettingsNix}
+		d := NewSkillsDetector(m)
+		m.ps = &pluginScan{d: d, home: f.home, goos: f.goos}
+		r := &SkillsResult{pendingPlugins: m.ps}
+		if d.DetectAgentConfig(t.Context(), r); r.AgentConfig == nil {
+			t.Fatal("agent config section missing")
+		}
+		a := agentOf(t, r.AgentConfig, "github-copilot")
+		wantPartial(t, a, model.AgentConfigPartialTimeLimit)
+		if len(a.Sources) != 0 {
+			t.Errorf("sources = %q, want none", sourceList(a))
+		}
+		root, cut := slices.Index(m.read, "/opt/copilot"), slices.Index(m.read, m.cut)
+		if root < 0 || cut < 0 || root > cut {
+			t.Errorf("stats = %q, want /opt/copilot before %s", m.read, m.cut)
+		}
+	})
 }
 
 // wantPartial checks the partial flag and its reasons; no reason means the
