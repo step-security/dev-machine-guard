@@ -794,6 +794,7 @@ func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
 		{"bearer variable kept", `curl -H "Authorization: Bearer $TOKEN" x`, `curl -H "Authorization: Bearer $TOKEN" x`},
 		{"raw authorization key", `curl -H "Authorization: abcdef0123456789abcdef0123456789" https://x.example.com`, `curl -H "Authorization: [REDACTED]" https://x.example.com`},
 		{"other authorization scheme", `curl -H "Authorization: ApiKey abcdef0123456789" x`, `curl -H "Authorization: ApiKey [REDACTED]" x`},
+		{"splunk authorization", `curl -H "Authorization: Splunk 0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d" x`, `curl -H "Authorization: Splunk [REDACTED]" x`},
 		{"token authorization", "Authorization: token abcdef123456", "Authorization: token [REDACTED]"},
 		{"slack services", slackHooks + "/services/T000/B000/XXXX", slackHooks + "/services/[REDACTED]"},
 		{"slack workflows", "curl " + slackHooks + "/workflows/T0/A0/1/x -d '{}'", "curl " + slackHooks + "/workflows/[REDACTED] -d '{}'"},
@@ -839,6 +840,12 @@ func TestStringPreservesFlagsAndNamesThatAreNotSecrets(t *testing.T) {
 		`TOKEN=""`,
 		`TOKEN=''`,
 		slackHooks + "/apps",
+		"const h = { authorization: req.headers.authorization }",
+		"headers: { Authorization: process.env.API_AUTH_HEADER }",
+		"authorization: getAuthorizationHeader(),",
+		"authorization: required-for-all-requests",
+		"authorization:\n    credentials_file: /var/run/secrets/token",
+		"Authorization: Bearer\nAccept: */*",
 	} {
 		if got := String(in); got != in {
 			t.Errorf("String(%q) = %q, want unchanged", in, got)

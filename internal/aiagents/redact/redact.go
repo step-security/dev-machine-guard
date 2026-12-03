@@ -144,19 +144,24 @@ var rules = []rule{
 		name: "provider_elevenlabs",
 		re:   regexp.MustCompile(`\bsk_[A-Za-z0-9_]{20,}\b`),
 	},
-	// Authorization: Bearer <token>, Basic <credentials> or token <token>.
+	// Authorization: Bearer <token>, Basic <credentials> or token <token>. The
+	// value stays on the scheme word's line, so a bare `Bearer` at the end of a
+	// line does not mask the next header.
 	{
 		name:  "bearer_token",
-		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]+)`),
+		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)[ \t]+)([A-Za-z0-9._\-+/=]+)`),
 		group: 2,
 	},
-	// Authorization with any other scheme word (ApiKey, Splunk) or a raw key.
-	// The 16-character minimum keeps `Authorization: Bearer $TOKEN`, where
-	// the only candidate value is the word Bearer.
+	// Authorization with any other scheme word (ApiKey, Splunk) or a raw key,
+	// on one line. The 16-character minimum keeps `Authorization: Bearer
+	// $TOKEN`, where the only candidate value is the word Bearer. A value
+	// with no digit is code or prose (`req.headers.authorization`,
+	// `getAuthorizationHeader()`), not a key, and stays.
 	{
 		name:  "authorization_value",
-		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:[A-Za-z][A-Za-z0-9-]*\s+)?)([A-Za-z0-9._\-+/=]{16,})`),
+		re:    regexp.MustCompile(`(?i)(authorization[ \t]*[:=][ \t]*"?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?)([A-Za-z0-9._\-+/=]{16,})`),
 		group: 2,
+		skip:  func(_, v string) bool { return !strings.ContainsAny(v, "0123456789") },
 	},
 	// Standalone "Bearer <token>" outside of an Authorization header.
 	{
