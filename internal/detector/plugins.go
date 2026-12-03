@@ -999,6 +999,9 @@ func (s *pluginScan) hashFile(gd *SkillsDetector, file string, cache *map[string
 	default:
 		return hookModuleMeta{code: model.AgentScanErrReadFailed, status: model.AgentConfigScriptNotRegularFile, modified: modUnix(fi)}
 	}
+	if s.d.placeholder(fi, file) { // reading a cloud placeholder downloads it
+		return hookModuleMeta{code: model.AgentScanErrReadFailed, status: model.AgentConfigScriptUnreadable, modified: modUnix(fi)}
+	}
 	meta := hookModuleMeta{size: fi.Size(), modified: modUnix(fi)}
 	if meta.size > maxJSONConfigBytes {
 		meta.code, meta.status = model.AgentScanErrLimitExceeded, model.AgentConfigScriptTooLarge

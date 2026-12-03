@@ -3842,6 +3842,25 @@ func TestClaudeModCodeFiles(t *testing.T) {
 	}
 }
 
+// A cloud placeholder is never read, since reading it downloads it: the hook
+// module code is read_failed, the script status unreadable, and neither a hash
+// slot nor a cache entry is spent.
+func TestPluginHashFilePlaceholder(t *testing.T) {
+	m, fs := newPluginMock()
+	file := filepath.Join(testHome, "bin", "hook.sh")
+	fs.addFile(file, "x")
+	fs.commit()
+	d := NewSkillsDetector(m)
+	d.placeholder = func(_ os.FileInfo, p string) bool { return p == file }
+	s := &pluginScan{d: d, home: testHome}
+	var cache map[string]hookModuleMeta
+	used := 0
+	got := s.hashFile(d, file, &cache, &used, 10)
+	if got.code != model.AgentScanErrReadFailed || got.status != model.AgentConfigScriptUnreadable || got.hash != "" || used != 0 || len(cache) != 0 {
+		t.Errorf("hashFile = %+v, used %d, cache %v", got, used, cache)
+	}
+}
+
 // A placeholder folder and a junction are never listed, a placeholder file is
 // never opened, and a junction named like code is not a regular file.
 func TestClaudeModCodeFilesNeverOpened(t *testing.T) {
