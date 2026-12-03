@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
 	"howett.net/plist"
 
 	"github.com/step-security/dev-machine-guard/internal/executor"
@@ -122,6 +123,15 @@ func commandOf(key, text string) model.AgentConfigHook {
 	return h
 }
 
+// withoutScript clears the script fields, for tests about the command text.
+func withoutScript(hooks []model.AgentConfigHook) []model.AgentConfigHook {
+	out := slices.Clone(hooks)
+	for i := range out {
+		out[i].ScriptPath, out[i].ScriptSHA256, out[i].ScriptSizeBytes, out[i].ScriptStatus = "", "", 0, ""
+	}
+	return out
+}
+
 func wantSources(t *testing.T, a model.AgentConfig, want ...string) {
 	t.Helper()
 	if got := sourceList(a); !reflect.DeepEqual(got, append([]string{}, want...)) {
@@ -181,7 +191,7 @@ func TestAgentConfig_ClaudeSources(t *testing.T) {
 		hookOf("PreToolUse", "Bash", "mcp_tool", "widgets/audit"),
 		hookOf("PreToolUse", "Bash", "agent", "review"),
 	}
-	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), wantHooks) {
 		t.Errorf("hooks:\n got %+v\nwant %+v", user.Hooks, wantHooks)
 	}
 	if got := sourceAt(t, a, prefsMac+"/com.anthropic.claudecode.plist").Settings; len(got) != 1 || got[0].Value != "disable" {
@@ -196,7 +206,7 @@ func TestAgentConfig_CodexNotifyKeepsArgumentBoundaries(t *testing.T) {
 
 	user := sourceAt(t, agentOf(t, f.run(t), "codex"), "/opt/codex/config.toml")
 	want := []model.AgentConfigHook{commandOf("notify", `'~/my tools/notify' --password [REDACTED] --token=[REDACTED] 'it'\''s' ''`)}
-	if !reflect.DeepEqual(user.Hooks, want) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), want) {
 		t.Errorf("hooks = %+v", user.Hooks)
 	}
 }
@@ -250,7 +260,7 @@ command = "audit"
 		t.Errorf("settings = %+v", user.Settings)
 	}
 	wantHooks := []model.AgentConfigHook{hookOf("PreToolUse", "shell", "command", "echo pre"), commandOf("notify", "~/bin/notify --done")}
-	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), wantHooks) {
 		t.Errorf("hooks = %+v", user.Hooks)
 	}
 	req := sourceAt(t, a, "/etc/codex/requirements.toml")
@@ -366,7 +376,7 @@ func TestAgentConfig_CursorAndGemini(t *testing.T) {
 	if got := sourceAt(t, cursor, "~/.cursor/cli-config.json").Settings; !reflect.DeepEqual(got, want) {
 		t.Errorf("cursor cli settings = %+v", got)
 	}
-	if got := cursor.Sources[0].Hooks; len(got) != 1 || got[0] != hookOf("beforeShellExecution", "", "command", "/opt/audit") {
+	if got := withoutScript(cursor.Sources[0].Hooks); len(got) != 1 || got[0] != hookOf("beforeShellExecution", "", "command", "/opt/audit") {
 		t.Errorf("cursor hook = %+v", got)
 	}
 	gemini := agentOf(t, scan, "gemini-cli")
@@ -493,7 +503,7 @@ func TestAgentConfig_HookText(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newConfigFixture(model.PlatformLinux)
 			f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [`+tc.handler+`]}]}}`)
-			hooks := agentOf(t, f.run(t), "claude-code").Sources[0].Hooks
+			hooks := withoutScript(agentOf(t, f.run(t), "claude-code").Sources[0].Hooks)
 			if want := hookOf("E", "", tc.wantType, tc.wantText); len(hooks) != 1 || hooks[0] != want {
 				t.Fatalf("hook = %+v, want %+v", hooks, want)
 			}
@@ -595,7 +605,7 @@ func TestAgentConfig_ClaudeKeys(t *testing.T) {
 		commandOf("env.CLAUDE_CODE_SHELL", "/bin/bash"),
 		commandOf("env.CLAUDE_ENV_FILE", "~/env.sh"),
 	}
-	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), wantHooks) {
 		t.Errorf("hooks:\n got %+v\nwant %+v", user.Hooks, wantHooks)
 	}
 	managed := sourceAt(t, a, "/etc/claude-code/managed-settings.json")
@@ -604,7 +614,7 @@ func TestAgentConfig_ClaudeKeys(t *testing.T) {
 		commandOf("sandbox.bwrapPath", "/opt/bwrap"),
 		commandOf("sandbox.socatPath", "/opt/socat"),
 	}
-	if !reflect.DeepEqual(managed.Hooks, wantManaged) {
+	if !reflect.DeepEqual(withoutScript(managed.Hooks), wantManaged) {
 		t.Errorf("managed hooks = %+v", managed.Hooks)
 	}
 }
@@ -651,7 +661,7 @@ http_headers_helper = "/opt/docs-headers.sh"
 		commandOf("mcp_servers.docs.http_headers_helper", "/opt/docs-headers.sh"),
 		commandOf("model_providers.zeta.auth.command", "/opt/zeta-token --profile dev"),
 	}
-	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), wantHooks) {
 		t.Errorf("hooks:\n got %+v\nwant %+v", user.Hooks, wantHooks)
 	}
 }
@@ -686,7 +696,7 @@ func TestAgentConfig_CopilotKeys(t *testing.T) {
 		t.Errorf("settings:\n got %+v\nwant %+v", user.Settings, wantSettings)
 	}
 	wantHooks := []model.AgentConfigHook{commandOf("statusLine.command", "~/bin/status"), commandOf("telemetry.headersProvider", "/opt/headers --json")}
-	if !reflect.DeepEqual(user.Hooks, wantHooks) {
+	if !reflect.DeepEqual(withoutScript(user.Hooks), wantHooks) {
 		t.Errorf("hooks = %+v", user.Hooks)
 	}
 	managed := sourceAt(t, a, "/etc/github-copilot/managed-settings.json")
@@ -703,7 +713,7 @@ func TestAgentConfig_CopilotKeys(t *testing.T) {
 	if want := []model.AgentConfigSetting{{Key: "copilotInferenceUrl", Value: "https://inference.example.com"}}; !reflect.DeepEqual(reg.Settings, want) {
 		t.Errorf("registry settings = %+v", reg.Settings)
 	}
-	if want := []model.AgentConfigHook{commandOf("statusLine.command", `C:\corp\status.cmd`)}; !reflect.DeepEqual(reg.Hooks, want) {
+	if want := []model.AgentConfigHook{commandOf("statusLine.command", `C:\corp\status.cmd`)}; !reflect.DeepEqual(withoutScript(reg.Hooks), want) {
 		t.Errorf("registry hooks = %+v", reg.Hooks)
 	}
 }
@@ -780,7 +790,7 @@ func TestAgentConfig_KeyValues(t *testing.T) {
 			if want := append([]model.AgentConfigSetting{}, tc.settings...); !reflect.DeepEqual(src.Settings, want) {
 				t.Errorf("settings = %+v, want %+v", src.Settings, want)
 			}
-			if want := append([]model.AgentConfigHook{}, tc.hooks...); !reflect.DeepEqual(src.Hooks, want) {
+			if want := append([]model.AgentConfigHook{}, tc.hooks...); !reflect.DeepEqual(withoutScript(src.Hooks), want) {
 				t.Errorf("hooks = %+v, want %+v", src.Hooks, want)
 			}
 		})
@@ -1763,6 +1773,14 @@ func TestAgentConfig_Deterministic(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
 		f.fs.addFile(testHome+"/.codex/config.toml", "sandbox_mode = \"x\"\n[[hooks.B]]\n[[hooks.B.hooks]]\ncommand = \"b\"\n[[hooks.A]]\n[[hooks.A.hooks]]\ncommand = \"a\"\n")
 		f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"Z": [{"hooks": [{"command": "z"}]}], "A": [{"hooks": [{"command": "a"}]}]}}`)
+		project := testHome + "/repos/widgets"
+		f.projects = []string{project}
+		f.fs.addFile(project+"/.claude/settings.json", `{"apiKeyHelper": "bash scripts/key.sh", "hooks": {"E": [{"hooks": [{"command": "~/bin/x.sh"}]}]}}`)
+		f.fs.addFile(project+"/scripts/key.sh", "key")
+		f.fs.addFile(project+"/.git/config", "[remote \"origin\"]\n\turl = https://git.example.com/test-org/widgets.git\n")
+		f.fs.addFile(project+"/.codex/rules/b.rules", "b")
+		f.fs.addFile(project+"/.codex/rules/a.rules", "a")
+		f.m.SetFileMtime(project+"/.codex/rules/a.rules", 1_700_000_000)
 		data, err := json.Marshal(f.run(t))
 		if err != nil {
 			t.Fatal(err)
@@ -1775,6 +1793,11 @@ func TestAgentConfig_Deterministic(t *testing.T) {
 	}
 	if !strings.Contains(string(first), `"event":"Z"`) || strings.Index(string(first), `"event":"Z"`) > strings.Index(string(first), `"event":"A","matcher":"","handler_type":"command","command_display":"a"`) {
 		t.Errorf("JSON hooks not in file order: %s", first)
+	}
+	for _, field := range []string{`"project_path"`, `"git_remote_url"`, `"source_modified_at"`, `"script_path"`, `"script_sha256"`, `"script_status"`, `"rules_sha256"`} {
+		if !strings.Contains(string(first), field) {
+			t.Errorf("JSON lacks %s: %s", field, first)
+		}
 	}
 }
 
@@ -1902,5 +1925,616 @@ func TestReadRegistryValue_QueryOutput(t *testing.T) {
 				t.Errorf("got (%q, %v, %v)", v, found, err)
 			}
 		})
+	}
+}
+
+// trapExec fails the test when a trapped path is resolved, stat'ed or read,
+// and records the roots of every guarded reader built over it.
+type trapExec struct {
+	*pluginMock
+	t     *testing.T
+	traps []string
+	roots [][]string
+}
+
+func (e *trapExec) GuardedFiles(roots []string, _ func(string) string, _ int64) executor.Executor {
+	e.roots = append(e.roots, roots)
+	return e
+}
+
+func (e *trapExec) touch(p string) {
+	if slices.Contains(e.traps, p) {
+		e.t.Errorf("%s was opened", p)
+	}
+}
+
+func (e *trapExec) Stat(p string) (os.FileInfo, error) {
+	e.touch(p)
+	return e.pluginMock.Stat(p)
+}
+
+func (e *trapExec) EvalSymlinks(p string) (string, error) {
+	e.touch(p)
+	return e.pluginMock.EvalSymlinks(p)
+}
+
+func (e *trapExec) ReadFile(p string) ([]byte, error) {
+	e.touch(p)
+	return e.pluginMock.ReadFile(p)
+}
+
+func rulesSetting(t *testing.T, src model.AgentConfigSource) model.AgentConfigSetting {
+	t.Helper()
+	if src.State != model.AgentConfigStateRead || len(src.Settings) != 1 || len(src.Hooks) != 0 {
+		t.Fatalf("rules source = %+v", src)
+	}
+	return src.Settings[0]
+}
+
+func TestAgentConfig_RulesFiles(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	project := testHome + "/repos/widgets"
+	f.projects = []string{project}
+	const rule = `prefix_rule(pattern = ["rm"], decision = "forbidden")`
+	f.fs.addFile("/etc/codex/rules/org.rules", rule)
+	f.m.SetFileMtime("/etc/codex/rules/org.rules", 1_700_000_000)
+	f.fs.addFile(testHome+"/.codex/rules/.team.rules", rule+"\n")
+	f.fs.addFile(testHome+"/.codex/rules/.rules", rule)
+	f.fs.addFile(testHome+"/.codex/rules/notes.txt", rule)
+	f.fs.addFile(testHome+"/.codex/rules/nested.rules/x.rules", rule)
+	f.fs.addFile(testHome+"/shared/linked.rules", rule)
+	f.fs.addSymlink(testHome+"/.codex/rules/linked.rules", testHome+"/shared/linked.rules")
+	f.fs.addFile(project+"/.codex/rules/repo.rules", rule)
+	f.fs.addFile("/etc/gemini-cli/policies/org.toml", "[[rule]]\n")
+	f.fs.addFile(testHome+"/.gemini/policies/user.toml", "[[rule]]\n\n")
+	f.fs.addFile(testHome+"/.gemini/policies/notes.md", "x")
+	f.fs.addFile(testHome+"/.gemini/policies/big.toml", "x")
+	f.m.SetFileInfo(testHome+"/.gemini/policies/big.toml", sizedInfo{"big.toml", maxJSONConfigBytes + 1})
+	scan := f.run(t)
+
+	codex := agentOf(t, scan, "codex")
+	wantSources(t, codex,
+		"managed file /etc/codex/rules/org.rules read",
+		"user file ~/.codex/rules/.team.rules read",
+		"project file ~/repos/widgets/.codex/rules/repo.rules read",
+	)
+	managed := codex.Sources[0]
+	if got := rulesSetting(t, managed); !reflect.DeepEqual(got, model.AgentConfigSetting{Key: "rules_sha256", Value: sha256Hex([]byte(rule))}) {
+		t.Errorf("managed rules = %+v", got)
+	}
+	if managed.SourceModifiedAt != 1_700_000_000 || managed.ProjectPath != "" {
+		t.Errorf("managed fields = %+v", managed)
+	}
+	if got := rulesSetting(t, codex.Sources[1]).Value; got != sha256Hex([]byte(rule+"\n")) {
+		t.Errorf("hidden rules hash = %q", got)
+	}
+	if got := codex.Sources[2]; got.ProjectPath != "~/repos/widgets" || rulesSetting(t, got).Value != sha256Hex([]byte(rule)) {
+		t.Errorf("project rules = %+v", got)
+	}
+
+	gemini := agentOf(t, scan, "gemini-cli")
+	wantSources(t, gemini,
+		"managed file /etc/gemini-cli/policies/org.toml read",
+		"user file ~/.gemini/policies/big.toml read",
+		"user file ~/.gemini/policies/user.toml read",
+	)
+	if got := rulesSetting(t, gemini.Sources[0]); !reflect.DeepEqual(got, model.AgentConfigSetting{Key: "policy_sha256", Value: sha256Hex([]byte("[[rule]]\n"))}) {
+		t.Errorf("managed policy = %+v", got)
+	}
+	if got := rulesSetting(t, gemini.Sources[1]); !reflect.DeepEqual(got, model.AgentConfigSetting{Key: "policy_sha256"}) {
+		t.Errorf("oversize policy = %+v, want the key alone", got)
+	}
+}
+
+// Codex reads the managed rules folder beside its managed config on Windows.
+func TestAgentConfig_RulesFilesWindows(t *testing.T) {
+	f := newConfigFixture(model.PlatformWindows)
+	f.m.SetEnv("ProgramData", `D:\ProgramData`)
+	file := filepath.Join(`D:\ProgramData`, "OpenAI", "Codex", "rules", "org.rules")
+	f.fs.addFile(file, "x")
+	wantSources(t, agentOf(t, f.run(t), "codex"), "managed file "+file+" read")
+}
+
+// Rules files share the script read budget: once it is spent, a listed file is
+// sent with the key alone and a script is unreadable.
+func TestAgentConfig_ScriptBudget(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	for i := range maxScriptHashes {
+		f.fs.addFile(fmt.Sprintf("%s/.codex/rules/r%03d.rules", testHome, i), fmt.Sprint(i))
+	}
+	f.fs.addFile(testHome+"/.gemini/settings.json", `{"hooks": {"BeforeTool": [{"hooks": [{"type": "command", "command": "~/bin/hook.sh"}]}]}}`)
+	f.fs.addFile(testHome+"/bin/hook.sh", "echo")
+	f.fs.addFile(testHome+"/.gemini/policies/user.toml", "x")
+	scan := f.run(t)
+	if got := len(agentOf(t, scan, "codex").Sources); got != maxScriptHashes {
+		t.Fatalf("codex rules sources = %d", got)
+	}
+	gemini := agentOf(t, scan, "gemini-cli")
+	if got := rulesSetting(t, sourceAt(t, gemini, "~/.gemini/policies/user.toml")); !reflect.DeepEqual(got, model.AgentConfigSetting{Key: "policy_sha256"}) {
+		t.Errorf("policy past the budget = %+v", got)
+	}
+	if h := sourceAt(t, gemini, "~/.gemini/settings.json").Hooks[0]; h.ScriptStatus != model.AgentConfigScriptUnreadable || h.ScriptSHA256 != "" || h.ScriptSizeBytes != 0 {
+		t.Errorf("script past the budget = %+v", h)
+	}
+}
+
+func TestAgentConfig_ProjectAndGitRemote(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	repos := testHome + "/repos"
+	plain, worktree, sub, none := repos+"/widgets", repos+"/widgets-wt", repos+"/widgets/vendor/lib", repos+"/scratch"
+	f.projects = []string{plain, worktree, sub, none}
+	for _, p := range f.projects {
+		f.fs.addFile(p+"/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
+	}
+	f.fs.addFile(plain+"/.git/config", "[remote \"upstream\"]\n\turl = https://git.example.com/upstream/widgets.git\n[remote \"origin\"]\n\turl = https://x-access-token:"+fakeToken+"@git.example.com/test-org/widgets.git\n")
+	f.fs.addFile(worktree+"/.git", "gitdir: "+plain+"/.git/worktrees/widgets-wt\n")
+	f.fs.addFile(plain+"/.git/worktrees/widgets-wt/commondir", "../..\n")
+	f.fs.addFile(sub+"/.git", "gitdir: ../../.git/modules/lib\n")
+	f.fs.addFile(plain+"/.git/modules/lib/config", "[remote \"origin\"]\n\turl = git@git.example.com:test-org/lib.git\n")
+	a := agentOf(t, f.run(t), "claude-code")
+	tests := []struct{ project, remote string }{
+		{"~/repos/scratch", ""},
+		{"~/repos/widgets-wt", "https://git.example.com/test-org/widgets.git"},
+		{"~/repos/widgets", "https://git.example.com/test-org/widgets.git"},
+		{"~/repos/widgets/vendor/lib", "git@git.example.com:test-org/lib.git"},
+	}
+	for i, tc := range tests {
+		src := a.Sources[i]
+		if src.Path != tc.project+"/.claude/settings.json" || src.ProjectPath != tc.project || src.GitRemoteURL != tc.remote {
+			t.Errorf("source %d = %s project %q remote %q, want project %q remote %q", i, src.Path, src.ProjectPath, src.GitRemoteURL, tc.project, tc.remote)
+		}
+	}
+}
+
+func TestAgentConfig_GitRemoteURL(t *testing.T) {
+	c := &configScan{s: &pluginScan{home: testHome, goos: model.PlatformLinux}, forms: homeForms(testHome, testHome, model.PlatformLinux)}
+	long := "/srv/" + strings.Repeat("a", 600)
+	tests := []struct{ name, raw, want string }{
+		{"token", "https://x-access-token:" + fakeToken + "@git.example.com/test-org/widgets.git", "https://git.example.com/test-org/widgets.git"},
+		{"user", "https://alice@git.example.com/test-org/widgets.git", "https://git.example.com/test-org/widgets.git"},
+		{"query and fragment", "https://git.example.com/test-org/widgets.git?token=abc#f", "https://git.example.com/test-org/widgets.git"},
+		{"ssh scheme", "ssh://git@git.example.com:22/test-org/widgets.git", "ssh://git.example.com:22/test-org/widgets.git"},
+		{"scp git user", "git@git.example.com:test-org/widgets.git", "git@git.example.com:test-org/widgets.git"},
+		{"scp other user", "deploy@git.example.com:test-org/widgets.git", "git.example.com:test-org/widgets.git"},
+		{"local path", " /Users/testuser/src/widgets.git ", "~/src/widgets.git"},
+		{"relative path", "../widgets", "../widgets"},
+		{"remote helper", "ext::ssh -i key git.example.com %S", ""},
+		{"fd helper", "fd::17", ""},
+		{"control byte", "https://git.example.com/a\x01b.git", ""},
+		{"empty", "  ", ""},
+		{"hash in password", "https://bob:12#x@git.example.com/o/r.git", ""},
+		{"question mark in password", "https://bob:12?x@git.example.com/o/r.git", ""},
+		{"at in scp path", "git@git.example.com:o/r@v.git", ""},
+		{"cut", long, long[:maxConfigRemoteBytes]},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := c.gitRemoteURL(tc.raw); got != tc.want {
+				t.Errorf("gitRemoteURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentConfig_SourceModifiedAt(t *testing.T) {
+	f := newConfigFixture(model.PlatformDarwin)
+	vscode := testHome + "/Library/Application Support/Code/User/settings.json"
+	files := map[string]int64{
+		testHome + "/.claude/settings.json":          1_700_000_001,
+		testHome + "/.cursor/hooks.json":             1_700_000_002,
+		testHome + "/.codex/rules/a.rules":           1_700_000_003,
+		vscode:                                       1_700_000_004,
+		prefsMac + "/com.anthropic.claudecode.plist": 1_700_000_005,
+	}
+	f.fs.addFile(testHome+"/.claude/settings.json", `{"disableAllHooks": true}`)
+	f.fs.addFile(testHome+"/.cursor/hooks.json", `{not json`)
+	f.fs.addFile(testHome+"/.codex/rules/a.rules", "x")
+	f.fs.addFile(vscode, `{"chat.useHooks": false}`)
+	f.plist(t, prefsMac+"/com.anthropic.claudecode.plist", map[string]any{"disableAllHooks": true})
+	for p, at := range files {
+		f.m.SetFileMtime(p, at)
+	}
+	scan := f.run(t)
+	for _, tc := range []struct {
+		agent, path string
+		want        int64
+	}{
+		{"claude-code", "~/.claude/settings.json", files[testHome+"/.claude/settings.json"]},
+		{"claude-code", prefsMac + "/com.anthropic.claudecode.plist", files[prefsMac+"/com.anthropic.claudecode.plist"]},
+		{"cursor", "~/.cursor/hooks.json", files[testHome+"/.cursor/hooks.json"]},
+		{"codex", "~/.codex/rules/a.rules", files[testHome+"/.codex/rules/a.rules"]},
+		{"github-copilot", "~/Library/Application Support/Code/User/settings.json", files[vscode]},
+	} {
+		if got := sourceAt(t, agentOf(t, scan, tc.agent), tc.path).SourceModifiedAt; got != tc.want {
+			t.Errorf("%s %s modified = %d, want %d", tc.agent, tc.path, got, tc.want)
+		}
+	}
+
+	f = newConfigFixture(model.PlatformWindows)
+	f.m.SetCommand("\n    Settings    REG_SZ    {\"disableAllHooks\": true}\n", "", 0, "reg", "query", `HKLM\SOFTWARE\Policies\ClaudeCode`, "/v", "Settings")
+	if got := agentOf(t, f.run(t), "claude-code").Sources[0]; got.Channel != model.AgentConfigChannelWindowsRegistry || got.SourceModifiedAt != 0 {
+		t.Errorf("registry source = %+v", got)
+	}
+}
+
+func TestAgentConfig_ScriptPath(t *testing.T) {
+	const project = testHome + "/repos/widgets"
+	sh := func(text string) commandLine { return commandLine{text: text, single: true} }
+	argv := func(a ...string) commandLine { return commandLine{argv: a, single: true} }
+	tests := []struct {
+		name      string
+		line      commandLine
+		inProject bool
+		want      string
+	}{
+		{"absolute", sh("/opt/hooks/check.sh"), false, "/opt/hooks/check.sh"},
+		{"absolute with args", sh("/opt/hooks/check.sh --strict"), false, "/opt/hooks/check.sh"},
+		{"quoted with space", sh(`"/opt/my hooks/check.sh" arg`), false, "/opt/my hooks/check.sh"},
+		{"tilde", sh("~/bin/check.sh"), false, testHome + "/bin/check.sh"},
+		{"HOME", sh("$HOME/bin/check.sh"), false, testHome + "/bin/check.sh"},
+		{"braced HOME", sh("${HOME}/bin/check.sh"), false, testHome + "/bin/check.sh"},
+		{"cleaned", sh("/opt/hooks/../bin/./check.sh"), false, "/opt/bin/check.sh"},
+		{"bash", sh("bash /opt/check.sh"), false, "/opt/check.sh"},
+		{"bash by path with flags", sh("/bin/bash -eu /opt/check.sh"), false, "/opt/check.sh"},
+		{"bash inline", sh("bash -lc 'echo hi'"), false, ""},
+		{"sh inline", sh("sh -c /opt/check.sh"), false, ""},
+		{"zsh", sh("zsh /opt/check.zsh"), false, "/opt/check.zsh"},
+		{"python", sh("/usr/bin/python3 -u /opt/check.py"), false, "/opt/check.py"},
+		{"python module", sh("python -m checker /opt/x"), false, ""},
+		{"python attached module", sh("python3 -mchecker"), false, ""},
+		{"python inline", sh("python -c 'print(1)'"), false, ""},
+		{"node", sh("node /opt/check.js"), false, "/opt/check.js"},
+		{"node inline", sh("node -e 'x()'"), false, ""},
+		{"node eval", sh("node --eval=x /opt/check.js"), false, ""},
+		{"deno run", sh("deno run --allow-read /opt/check.ts"), false, "/opt/check.ts"},
+		{"bun run", sh("bun run /opt/check.ts"), false, "/opt/check.ts"},
+		{"bun print", sh("bun -p 1"), false, ""},
+		{"perl", sh("perl -w /opt/check.pl"), false, "/opt/check.pl"},
+		{"perl inline", sh("perl -pe 's/a/b/'"), false, ""},
+		{"perl line loop", sh("perl -ne 'print'"), false, ""},
+		{"ruby", sh("ruby /opt/check.rb"), false, "/opt/check.rb"},
+		{"ruby line loop", sh("ruby -ne 'puts 1'"), false, ""},
+		{"PATH lookup", sh("check-tool --strict"), false, ""},
+		{"PATH lookup in project", sh("check-tool"), true, ""},
+		{"relative in user source", sh("scripts/check.sh"), false, ""},
+		{"relative in project", sh("scripts/check.sh"), true, project + "/scripts/check.sh"},
+		{"interpreter file in project", sh("bash check.sh"), true, project + "/check.sh"},
+		{"interpreter file in user source", sh("bash check.sh"), false, ""},
+		{"project dir in project", sh(`"$CLAUDE_PROJECT_DIR"/.claude/hooks/check.sh`), true, project + "/.claude/hooks/check.sh"},
+		{"braced project dir in project", sh("${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh"), true, project + "/.claude/hooks/check.sh"},
+		{"project dir in user source", sh("$CLAUDE_PROJECT_DIR/.claude/hooks/check.sh"), false, ""},
+		{"and", sh("/opt/a.sh && /opt/b.sh"), false, ""},
+		{"or", sh("/opt/a.sh || /opt/b.sh"), false, ""},
+		{"semicolon", sh("/opt/a.sh; /opt/b.sh"), false, ""},
+		{"pipe", sh("/opt/a.sh | tee log"), false, ""},
+		{"backtick", sh("/opt/a.sh `id`"), false, ""},
+		{"substitution", sh("/opt/a.sh $(id)"), false, ""},
+		{"exec form", argv("node", "/opt/check.js"), false, "/opt/check.js"},
+		{"exec form keeps HOME", argv("$HOME/check.sh"), false, ""},
+		{"exec form keeps tilde", argv("~/check.sh"), false, ""},
+		{"exec form braced project dir", argv("${CLAUDE_PROJECT_DIR}/check.sh"), true, project + "/check.sh"},
+		{"exec form spaces", argv("/opt/my hooks/check.sh", "a b"), false, "/opt/my hooks/check.sh"},
+		{"empty", sh(""), false, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &configAgent{c: &configScan{s: &pluginScan{home: testHome, goos: model.PlatformLinux}}}
+			ref := userRef(testHome + "/.claude/settings.json")
+			if tc.inProject {
+				ref = projectRef(project, project+"/.claude/settings.json")
+			}
+			got, ok := a.scriptPath(ref, tc.line)
+			if got != tc.want || ok != (tc.want != "") {
+				t.Errorf("scriptPath = %q, %v, want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentConfig_ScriptPathWindows(t *testing.T) {
+	const project = winHome + `\repos\widgets`
+	hook := func(text string) commandLine { return commandLine{text: text, single: true} }
+	ps := func(text string) commandLine { return commandLine{text: text, shell: "powershell", single: true} }
+	tests := []struct {
+		name      string
+		line      commandLine
+		inProject bool
+		want      string
+	}{
+		{"drive path", hook(`C:\Users\a\hook.ps1`), false, `C:\Users\a\hook.ps1`},
+		{"double quoted", hook(`"C:\Program Files\Corp\x.ps1" arg`), false, `C:\Program Files\Corp\x.ps1`},
+		{"single quoted in a hook", hook(`'C:\Program Files\Corp\x.ps1'`), false, `C:\Program Files\Corp\x.ps1`},
+		{"single quotes not grouped", commandLine{text: `'C:\Program Files\Corp\x.ps1'`}, false, ""},
+		{"call operator", ps(`& 'C:\Program Files\Corp\x.ps1' arg`), false, `C:\Program Files\Corp\x.ps1`},
+		{"dot source", ps(`. 'C:\x.ps1'`), false, `C:\x.ps1`},
+		{"powershell -File", hook(`powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Corp\x.ps1"`), false, `C:\Program Files\Corp\x.ps1`},
+		{"pwsh -f", hook(`pwsh -f C:\x.ps1`), false, `C:\x.ps1`},
+		{"pwsh -Fi", hook(`pwsh -Fi C:\x.ps1`), false, `C:\x.ps1`},
+		{"pwsh -FILE", hook(`pwsh -FILE C:\x.ps1`), false, `C:\x.ps1`},
+		{"pwsh by path", hook(`"C:\Program Files\PowerShell\7\pwsh.exe" -File C:\x.ps1`), false, `C:\x.ps1`},
+		{"lone dash is not -File", hook(`pwsh - -NoProfile C:\x.ps1`), false, `C:\x.ps1`},
+		{"bare ps1 argument", hook(`powershell C:\x.ps1`), false, `C:\x.ps1`},
+		{"powershell -Command", hook(`powershell -Command C:\x.ps1`), false, ""},
+		{"powershell -ec", hook(`powershell -ec ZQBjAGgAbwA=`), false, ""},
+		{"python by path", hook(`C:\Python312\python.exe C:\x.py`), false, `C:\x.py`},
+		{"py launcher", hook(`py C:\x.py`), false, `C:\x.py`},
+		{"Git Bash drive", hook(`/c/Users/a/h.sh`), false, `C:\Users\a\h.sh`},
+		{"forward slash drive", hook(`C:/Users/a/h.sh`), false, filepath.Clean(`C:/Users/a/h.sh`)},
+		{"USERPROFILE", hook(`%USERPROFILE%\h.ps1`), false, winHome + `\h.ps1`},
+		{"USERPROFILE any case", hook(`%userprofile%\h.ps1`), false, winHome + `\h.ps1`},
+		{"env USERPROFILE", ps(`$env:USERPROFILE\h.ps1`), false, winHome + `\h.ps1`},
+		{"UNC", hook(`\\server\share\x.ps1`), false, `\\server\share\x.ps1`},
+		{"relative in project", hook(`scripts\check.ps1`), true, filepath.Join(project, `scripts\check.ps1`)},
+		{"relative in user source", hook(`scripts\check.ps1`), false, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &configAgent{c: &configScan{s: &pluginScan{home: winHome, goos: model.PlatformWindows}}}
+			ref := userRef(winHome + `\.claude\settings.json`)
+			if tc.inProject {
+				ref = projectRef(project, project+`\.claude\settings.json`)
+			}
+			got, ok := a.scriptPath(ref, tc.line)
+			if got != tc.want || ok != (tc.want != "") {
+				t.Errorf("scriptPath = %q, %v, want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+// The script comes from the field the agent runs on the scanned OS.
+func TestAgentConfig_HookLineField(t *testing.T) {
+	const all = `{"command": "/opt/c.sh", "bash": "/opt/b.sh", "osx": "/opt/o.sh", "linux": "/opt/l.sh", "powershell": "C:\\p.ps1", "windows": "C:\\w.ps1"}`
+	tests := []struct {
+		name, goos, hook string
+		want             commandLine
+	}{
+		{"bash first on linux", model.PlatformLinux, all, commandLine{text: "/opt/b.sh", single: true}},
+		{"bash first on macOS", model.PlatformDarwin, all, commandLine{text: "/opt/b.sh", single: true}},
+		{"osx on macOS", model.PlatformDarwin, `{"command": "/opt/c.sh", "osx": "/opt/o.sh", "linux": "/opt/l.sh"}`, commandLine{text: "/opt/o.sh", single: true}},
+		{"linux on linux", model.PlatformLinux, `{"command": "/opt/c.sh", "osx": "/opt/o.sh", "linux": "/opt/l.sh"}`, commandLine{text: "/opt/l.sh", single: true}},
+		{"command fallback", model.PlatformLinux, `{"command": "/opt/c.sh", "powershell": "C:\\p.ps1"}`, commandLine{text: "/opt/c.sh", single: true}},
+		{"powershell on Windows", model.PlatformWindows, all, commandLine{text: `C:\p.ps1`, shell: "powershell", single: true}},
+		{"windows on Windows", model.PlatformWindows, `{"command": "c.cmd", "bash": "/opt/b.sh", "windows": "C:\\w.ps1"}`, commandLine{text: `C:\w.ps1`, single: true}},
+		{"shell field", model.PlatformWindows, `{"command": "& C:\\x.ps1", "shell": "powershell"}`, commandLine{text: `& C:\x.ps1`, shell: "powershell", single: true}},
+		{"exec form", model.PlatformLinux, `{"command": "node", "args": ["/opt/x.js"], "bash": "/opt/b.sh"}`, commandLine{argv: []string{"node", "/opt/x.js"}, single: true}},
+		{"args without command", model.PlatformLinux, `{"command": "", "args": ["/opt/x.js"], "bash": "/opt/b.sh"}`, commandLine{text: "/opt/b.sh", single: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &configAgent{c: &configScan{s: &pluginScan{goos: tc.goos}}}
+			if got := a.hookLine(gjson.Parse(tc.hook)); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("hookLine = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentConfig_ScriptStatus(t *testing.T) {
+	build := func(t *testing.T, script string) (*model.AgentConfigScan, *trapExec) {
+		f := newConfigFixture(model.PlatformLinux)
+		project := testHome + "/repos/widgets"
+		f.projects = []string{project}
+		hooks := []string{"~/bin/ok.sh", "~/bin/gone.sh", "~/bin/big.sh", "~/bin/pipe.sh", "~/bin/locked.sh", "/opt/corp/outside.sh", "/opt/x/TOKEN=abc/run.sh"}
+		var handlers []string
+		for _, h := range hooks {
+			handlers = append(handlers, `{"command": "`+h+` --flag"}`)
+		}
+		f.fs.addFile(testHome+"/.claude/settings.json", `{"apiKeyHelper": "~/bin/ok.sh", "hooks": {"E": [{"hooks": [`+strings.Join(handlers, ",")+`]}]}}`)
+		f.fs.addFile(project+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [{"command": "/opt/corp/outside.sh"}, {"command": "bash scripts/check.sh"}]}]}}`)
+		f.fs.addFile(project+"/scripts/check.sh", "check")
+		f.fs.addFile(claudeManagedSettingsNix, `{"hooks": {"E": [{"hooks": [{"command": "/opt/managed/audit.sh"}]}]}}`)
+		f.fs.addFile("/opt/managed/audit.sh", "audit")
+		f.m.SetSymlink("/opt/managed", "/srv/managed")
+		f.fs.addFile(testHome+"/bin/ok.sh", script)
+		f.fs.addFile(testHome+"/bin/big.sh", "x")
+		f.m.SetFileInfo(testHome+"/bin/big.sh", sizedInfo{"big.sh", maxJSONConfigBytes + 1})
+		f.m.SetFileInfo(testHome+"/bin/pipe.sh", pipeFileInfo{"pipe.sh"})
+		f.m.SetFileInfo(testHome+"/bin/locked.sh", sizedInfo{"locked.sh", 10}) // stat succeeds, the read fails
+		f.fs.commit()
+		trap := &trapExec{pluginMock: f.m, t: t, traps: []string{"/opt/corp/outside.sh", "/opt/x/TOKEN=abc/run.sh"}}
+		scan := f.scan(t, trap)
+		if scan == nil {
+			t.Fatal("agent_config section missing")
+		}
+		return scan, trap
+	}
+	scan, trap := build(t, "echo ok")
+	a := agentOf(t, scan, "claude-code")
+	type status struct {
+		path, status, sha string
+		size              int64
+	}
+	of := func(h model.AgentConfigHook) status {
+		return status{h.ScriptPath, h.ScriptStatus, h.ScriptSHA256, h.ScriptSizeBytes}
+	}
+	okHash := sha256Hex([]byte("echo ok"))
+	user := sourceAt(t, a, "~/.claude/settings.json").Hooks
+	want := []status{
+		{"~/bin/ok.sh", model.AgentConfigScriptHashed, okHash, 7},
+		{"~/bin/gone.sh", model.AgentConfigScriptMissing, "", 0},
+		{"~/bin/big.sh", model.AgentConfigScriptTooLarge, "", maxJSONConfigBytes + 1},
+		{"~/bin/pipe.sh", model.AgentConfigScriptNotRegularFile, "", 0},
+		{"~/bin/locked.sh", model.AgentConfigScriptUnreadable, "", 0},
+		{"/opt/corp/outside.sh", model.AgentConfigScriptOutsideAllowedRoots, "", 0},
+		{"/opt/x/TOKEN=[REDACTED]", model.AgentConfigScriptOutsideAllowedRoots, "", 0},
+		{"~/bin/ok.sh", model.AgentConfigScriptHashed, okHash, 7}, // apiKeyHelper command setting
+	}
+	if len(user) != len(want) {
+		t.Fatalf("user hooks = %+v", user)
+	}
+	for i, h := range user {
+		if got := of(h); got != want[i] {
+			t.Errorf("hook %d (%s) script = %+v, want %+v", i, h.CommandDisplay, got, want[i])
+		}
+	}
+	if user[0].CommandSHA256 != sha256Hex([]byte("~/bin/ok.sh --flag")) {
+		t.Errorf("command hash = %s", user[0].CommandSHA256)
+	}
+	project := sourceAt(t, a, "~/repos/widgets/.claude/settings.json").Hooks
+	if got := of(project[0]); got != (status{"/opt/corp/outside.sh", model.AgentConfigScriptOutsideAllowedRoots, "", 0}) {
+		t.Errorf("project outside script = %+v", got)
+	}
+	if got := of(project[1]); got != (status{"~/repos/widgets/scripts/check.sh", model.AgentConfigScriptHashed, sha256Hex([]byte("check")), 5}) {
+		t.Errorf("project script = %+v", got)
+	}
+	managed := sourceAt(t, a, claudeManagedSettingsNix).Hooks
+	if got := of(managed[0]); got != (status{"/opt/managed/audit.sh", model.AgentConfigScriptHashed, sha256Hex([]byte("audit")), 5}) {
+		t.Errorf("managed outside script = %+v", got)
+	}
+	if !slices.ContainsFunc(trap.roots, func(r []string) bool { return reflect.DeepEqual(r, []string{"/opt/managed", "/srv/managed"}) }) {
+		t.Errorf("managed script reader roots = %q", trap.roots)
+	}
+
+	// The command hash covers the command text only, never the script.
+	other, _ := build(t, "echo changed")
+	changed := sourceAt(t, agentOf(t, other, "claude-code"), "~/.claude/settings.json").Hooks[0]
+	if changed.CommandSHA256 != user[0].CommandSHA256 || changed.ScriptSHA256 == user[0].ScriptSHA256 {
+		t.Errorf("hashes: command %s vs %s, script %s vs %s", changed.CommandSHA256, user[0].CommandSHA256, changed.ScriptSHA256, user[0].ScriptSHA256)
+	}
+}
+
+// A script under a macOS protected folder is never resolved or stat'ed, and a
+// managed script on a Windows network share is never opened.
+func TestAgentConfig_ScriptNeverOpened(t *testing.T) {
+	t.Run("protected folder", func(t *testing.T) {
+		if runtime.GOOS != model.PlatformDarwin {
+			t.Skip("protected folders exist on macOS only")
+		}
+		f := newConfigFixture(model.PlatformDarwin)
+		f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [{"command": "~/Documents/hook.sh"}]}]}}`)
+		f.fs.addFile(testHome+"/Documents/hook.sh", "x")
+		f.fs.commit()
+		trap := &trapExec{pluginMock: f.m, t: t, traps: []string{testHome + "/Documents/hook.sh"}}
+		d := NewSkillsDetector(trap).WithSkipper(tcc.New(testHome))
+		r := &SkillsResult{pendingPlugins: &pluginScan{d: d, home: f.home, goos: f.goos}}
+		d.DetectAgentConfig(t.Context(), r)
+		h := sourceAt(t, agentOf(t, r.AgentConfig, "claude-code"), "~/.claude/settings.json").Hooks[0]
+		if h.ScriptPath != "~/Documents/hook.sh" || h.ScriptStatus != model.AgentConfigScriptUnreadable {
+			t.Errorf("script = %+v", h)
+		}
+	})
+	t.Run("network share", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformWindows)
+		f.m.SetEnv("ProgramFiles", `C:\Program Files`)
+		const unc = `\\server\share\hook.ps1`
+		f.fs.addFile(resolveEnvPath(f.m, claudeManagedSettingsWin), `{"hooks": {"E": [{"hooks": [{"command": "\\\\server\\share\\hook.ps1"}]}]}}`)
+		f.fs.commit()
+		trap := &trapExec{pluginMock: f.m, t: t, traps: []string{unc}}
+		h := agentOf(t, f.scan(t, trap), "claude-code").Sources[0].Hooks[0]
+		if h.ScriptPath != unc || h.ScriptStatus != model.AgentConfigScriptUnreadable {
+			t.Errorf("script = %+v", h)
+		}
+	})
+}
+
+// Real symlinks: the guarded reader decides rules files and scripts, and a git
+// folder outside the readable folders gives no remote.
+func TestAgentConfig_ScriptAndRulesSymlinks(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(target, p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, env := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(env, "")
+	}
+	if err := os.MkdirAll(filepath.Join(home, "somedir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(home, "shared", "x.rules"), "rule")
+	write(filepath.Join(home, ".codex", "rules", "real.rules"), "rule")
+	link(filepath.Join(home, "shared", "x.rules"), filepath.Join(home, ".codex", "rules", "linked.rules"))
+	write(filepath.Join(home, "shared", "p.toml"), "policy")
+	write(filepath.Join(outside, "p.toml"), "policy")
+	link(filepath.Join(home, "shared", "p.toml"), filepath.Join(home, ".gemini", "policies", "inside.toml"))
+	link(filepath.Join(outside, "p.toml"), filepath.Join(home, ".gemini", "policies", "out.toml"))
+	link(filepath.Join(home, "gone.toml"), filepath.Join(home, ".gemini", "policies", "dangling.toml"))
+	link(filepath.Join(home, "somedir"), filepath.Join(home, ".gemini", "policies", "dir.toml"))
+
+	write(filepath.Join(home, "bin", "ok.sh"), "ok")
+	link(filepath.Join(home, "somedir"), filepath.Join(home, "bin", "dir.sh"))
+	link(filepath.Join(home, "gone.sh"), filepath.Join(home, "bin", "dangling.sh"))
+	write(filepath.Join(outside, "x.sh"), "x")
+	link(filepath.Join(outside, "x.sh"), filepath.Join(home, "bin", "out.sh"))
+	scripts := []string{"ok.sh", "dir.sh", "dangling.sh", "out.sh"}
+	wantStatus := []string{model.AgentConfigScriptHashed, model.AgentConfigScriptNotRegularFile, model.AgentConfigScriptMissing, model.AgentConfigScriptOutsideAllowedRoots}
+	if runtime.GOOS != model.PlatformWindows {
+		pipe := filepath.Join(home, "pipe")
+		if _, _, code, err := executor.NewReal().RunWithTimeout(t.Context(), 10*time.Second, "mkfifo", pipe); err != nil || code != 0 {
+			t.Fatalf("mkfifo: %d %v", code, err)
+		}
+		link(pipe, filepath.Join(home, "bin", "fifo.sh"))
+		scripts, wantStatus = append(scripts, "fifo.sh"), append(wantStatus, model.AgentConfigScriptNotRegularFile)
+	}
+	var handlers []string
+	for _, name := range scripts {
+		handlers = append(handlers, `{"command": "~/bin/`+name+`"}`)
+	}
+	write(filepath.Join(home, ".claude", "settings.json"), `{"hooks": {"E": [{"hooks": [`+strings.Join(handlers, ",")+`]}]}}`)
+
+	inside, linked := filepath.Join(home, "repos", "widgets"), filepath.Join(home, "repos", "linked")
+	write(filepath.Join(inside, ".git", "config"), "[remote \"origin\"]\n\turl = https://git.example.com/test-org/widgets.git\n")
+	write(filepath.Join(outside, "linked.git", "config"), "[remote \"origin\"]\n\turl = https://git.example.com/test-org/linked.git\n")
+	write(filepath.Join(linked, ".git"), "gitdir: "+filepath.Join(outside, "linked.git")+"\n")
+	for _, p := range []string{inside, linked} {
+		write(filepath.Join(p, ".claude", "settings.json"), `{"permissions": {"defaultMode": "plan"}}`)
+	}
+
+	d := NewSkillsDetector(executor.NewReal()).WithSkipper(tcc.New(home))
+	r := &SkillsResult{pendingPlugins: &pluginScan{d: d, home: home, goos: model.PlatformLinux, configProjects: []string{inside, linked}}}
+	d.DetectAgentConfig(t.Context(), r)
+	if r.AgentConfig == nil {
+		t.Fatal("section missing")
+	}
+	// Only user sources: on macOS the guard refuses the linux /etc paths, which
+	// resolve under /private.
+	userOnly := func(a model.AgentConfig) model.AgentConfig {
+		a.Sources = slices.DeleteFunc(slices.Clone(a.Sources), func(s model.AgentConfigSource) bool { return s.Scope != model.AgentConfigScopeUser })
+		return a
+	}
+	wantSources(t, userOnly(agentOf(t, r.AgentConfig, "codex")), "user file ~/.codex/rules/real.rules read")
+	gemini := userOnly(agentOf(t, r.AgentConfig, "gemini-cli"))
+	wantSources(t, gemini, "user file ~/.gemini/policies/inside.toml read", "user file ~/.gemini/policies/out.toml read")
+	if got := rulesSetting(t, gemini.Sources[0]); got.Value != sha256Hex([]byte("policy")) {
+		t.Errorf("linked policy inside home = %+v", got)
+	}
+	if got := rulesSetting(t, gemini.Sources[1]); !reflect.DeepEqual(got, model.AgentConfigSetting{Key: "policy_sha256"}) {
+		t.Errorf("linked policy outside home = %+v, want the key alone", got)
+	}
+
+	claude := agentOf(t, r.AgentConfig, "claude-code")
+	hooks := sourceAt(t, claude, "~/.claude/settings.json").Hooks
+	for i, name := range scripts {
+		if h := hooks[i]; h.ScriptPath != "~/bin/"+name || h.ScriptStatus != wantStatus[i] {
+			t.Errorf("%s script = %q %s, want %s", name, h.ScriptPath, h.ScriptStatus, wantStatus[i])
+		}
+	}
+	if got := sourceAt(t, claude, "~/repos/widgets/.claude/settings.json").GitRemoteURL; got != "https://git.example.com/test-org/widgets.git" {
+		t.Errorf("remote = %q", got)
+	}
+	if got := sourceAt(t, claude, "~/repos/linked/.claude/settings.json").GitRemoteURL; got != "" {
+		t.Errorf("remote through a git folder outside the readable folders = %q", got)
 	}
 }

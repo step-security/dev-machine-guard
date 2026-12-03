@@ -985,7 +985,7 @@ var projectMarkerDirs = map[string][]string{
 // it already made.
 var projectConfigMarkers = map[string]struct{ files, dirs []string }{
 	".claude": {files: []string{"settings.json", "settings.local.json"}},
-	".codex":  {files: []string{"hooks.json", "config.toml"}},
+	".codex":  {files: []string{"hooks.json", "config.toml"}, dirs: []string{"rules"}},
 	".cursor": {files: []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"}},
 	".gemini": {files: []string{"settings.json"}},
 	".github": {dirs: []string{"hooks", "copilot"}},

@@ -69,6 +69,15 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		for _, s := range a.Sources {
 			seen["scope:"+s.Scope], seen["channel:"+s.Channel], seen["state:"+s.State] = true, true, true
 			seen[s.Scope+" "+s.State] = true
+			if s.ProjectPath != "" {
+				seen["project path"] = true
+			}
+			if s.GitRemoteURL != "" {
+				seen["git remote"] = true
+			}
+			if s.SourceModifiedAt != 0 {
+				seen["modified"] = true
+			}
 			for _, set := range s.Settings {
 				if set.Value == "" && len(set.Values) == 0 {
 					seen["key only"] = true
@@ -76,9 +85,15 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 				if set.ValuesCut {
 					seen["values cut"] = true
 				}
+				if set.Key == "rules_sha256" || set.Key == "policy_sha256" {
+					seen["rules file"] = true
+				}
 			}
 			for _, h := range s.Hooks {
 				seen["handler:"+h.HandlerType], seen["kind:"+h.Kind] = true, true
+				if h.ScriptStatus != "" {
+					seen["script:"+h.ScriptStatus] = true
+				}
 			}
 		}
 	}
@@ -91,6 +106,9 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		"kind:" + AgentConfigHookKindHook, "kind:" + AgentConfigHookKindCommandSetting,
 		"project " + AgentConfigStateUnreadable, "complete", "two reasons",
 		"reason:" + AgentConfigPartialProjectLimit, "reason:" + AgentConfigPartialSizeLimit, "reason:" + AgentConfigPartialTimeLimit,
+		"project path", "git remote", "modified", "rules file",
+		"script:" + AgentConfigScriptHashed, "script:" + AgentConfigScriptMissing, "script:" + AgentConfigScriptTooLarge,
+		"script:" + AgentConfigScriptNotRegularFile, "script:" + AgentConfigScriptOutsideAllowedRoots, "script:" + AgentConfigScriptUnreadable,
 	} {
 		if !seen[want] {
 			t.Errorf("golden does not cover %s", want)
@@ -117,6 +135,8 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 		t.Errorf("projects scanned %d over found %d", scan.ProjectsScanned, scan.ProjectsFound)
 	}
 	reasons := []string{AgentConfigPartialProjectLimit, AgentConfigPartialSizeLimit, AgentConfigPartialTimeLimit}
+	statuses := []string{AgentConfigScriptHashed, AgentConfigScriptMissing, AgentConfigScriptTooLarge,
+		AgentConfigScriptNotRegularFile, AgentConfigScriptOutsideAllowedRoots, AgentConfigScriptUnreadable}
 	rank := map[string]int{AgentConfigScopeManaged: 0, AgentConfigScopeUser: 1, AgentConfigScopeProject: 2}
 	if !slices.IsSortedFunc(scan.Agents, func(a, b AgentConfig) int { return strings.Compare(a.Agent, b.Agent) }) {
 		t.Error("agents not sorted")
@@ -142,8 +162,14 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 					t.Errorf("%s: %s before %s", a.Agent, p.Path, s.Path)
 				}
 			}
-			if len(s.Path) > 1024 {
+			if len(s.Path) > 1024 || len(s.ProjectPath) > 1024 || len(s.GitRemoteURL) > 512 {
 				t.Errorf("%s: path over the cap", a.Agent)
+			}
+			if project := s.Scope == AgentConfigScopeProject; project != (s.ProjectPath != "") || !project && s.GitRemoteURL != "" {
+				t.Errorf("%s: %s project fields %q %q", a.Agent, s.Path, s.ProjectPath, s.GitRemoteURL)
+			}
+			if s.SourceModifiedAt < 0 || s.Channel == AgentConfigChannelWindowsRegistry && s.SourceModifiedAt != 0 {
+				t.Errorf("%s: %s modified at %d", a.Agent, s.Path, s.SourceModifiedAt)
 			}
 			if s.State == AgentConfigStateUnreadable && len(s.Settings)+len(s.Hooks) != 0 {
 				t.Errorf("%s: unreadable source with content", a.Agent)
@@ -151,6 +177,9 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 			for _, set := range s.Settings {
 				if len(set.Value) > 256 || len(set.Values) > 50 || set.ValuesCut && len(set.Values) != 50 {
 					t.Errorf("%s: setting %s over the cap", a.Agent, set.Key)
+				}
+				if (set.Key == "rules_sha256" || set.Key == "policy_sha256") && set.Value != "" && !sha256HexRE.MatchString(set.Value) {
+					t.Errorf("%s: %s = %q", a.Agent, set.Key, set.Value)
 				}
 			}
 			hooks += len(s.Hooks)
@@ -167,8 +196,14 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 				default:
 					t.Errorf("%s: unknown hook kind %q", a.Agent, h.Kind)
 				}
-				if len(h.Event) > 256 || len(h.Matcher) > 256 || len(h.CommandDisplay) > 256 {
+				if len(h.Event) > 256 || len(h.Matcher) > 256 || len(h.CommandDisplay) > 256 || len(h.ScriptPath) > 1024 {
 					t.Errorf("%s: hook field over the cap", a.Agent)
+				}
+				hashed := h.ScriptStatus == AgentConfigScriptHashed
+				if h.ScriptStatus != "" && (h.HandlerType != "command" || !slices.Contains(statuses, h.ScriptStatus)) ||
+					(h.ScriptPath == "") != (h.ScriptStatus == "") || hashed != sha256HexRE.MatchString(h.ScriptSHA256) ||
+					h.ScriptSHA256 != "" && !hashed || h.ScriptSizeBytes != 0 && !hashed && h.ScriptStatus != AgentConfigScriptTooLarge {
+					t.Errorf("%s: script fields %+v", a.Agent, h)
 				}
 				sum := sha256.Sum256([]byte(h.CommandDisplay))
 				if len(h.CommandDisplay) < 256 && h.CommandSHA256 != hex.EncodeToString(sum[:]) {

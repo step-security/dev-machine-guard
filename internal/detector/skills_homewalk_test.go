@@ -519,6 +519,7 @@ func TestWalk_ConfigMarkers(t *testing.T) {
 		{".claude", "settings.local.json", "file", true},
 		{".codex", "hooks.json", "file", true},
 		{".codex", "config.toml", "file", true},
+		{".codex", "rules", "dir", true},
 		{".cursor", "hooks.json", "file", true},
 		{".cursor", "cli.json", "file", true},
 		{".cursor", "permissions.json", "file", true},
@@ -532,6 +533,8 @@ func TestWalk_ConfigMarkers(t *testing.T) {
 		{".claude", "settings.json", "dir", false},
 		{".github", "copilot-instructions.md", "file", false},
 		{".github", "hooks", "file", false},
+		{".codex", "rules", "file", false},
+		{".codex", "rules", "symlink", false},
 		{".gemini", "other.json", "file", false},
 	}
 	for _, c := range cases {

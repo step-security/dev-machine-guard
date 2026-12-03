@@ -10,14 +10,18 @@ import (
 	"errors"
 	"io/fs"
 	"net/url"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/shlex"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tailscale/hujson"
 	"github.com/tidwall/gjson"
@@ -37,7 +41,9 @@ const (
 	maxConfigValues       = 50
 	maxConfigTextBytes    = 256
 	maxConfigPathBytes    = 1024
+	maxConfigRemoteBytes  = 512
 	maxConfigHandlerBytes = 32
+	maxScriptHashes       = 500 // script and rules files hashed per scan
 )
 
 const (
@@ -76,6 +82,7 @@ type configKey struct {
 	kind        configKeyKind
 	program     string // keyProgram: path of the program when key names an object
 	args        string // keyProgram: path of the argument array
+	single      bool   // keyShell: run by bash on Windows, so single quotes group too
 	managedOnly bool   // read from managed sources only; the agent ignores it elsewhere
 }
 
@@ -108,9 +115,9 @@ var configKeys = map[string][]configKey{
 		kindKeys(keyPath, "env.NODE_EXTRA_CA_CERTS"),
 		kindKeys(keyTLSOff, "env.NODE_TLS_REJECT_UNAUTHORIZED"),
 		kindKeys(keyPresent, "env.ANTHROPIC_CUSTOM_HEADERS", "env.OTEL_EXPORTER_OTLP_HEADERS", "env.ANTHROPIC_AUTH_TOKEN"),
-		kindKeys(keyShell,
-			"apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper",
-			"statusLine.command", "fileSuggestion.command", "env.CLAUDE_CODE_SHELL_PREFIX",
+		kindKeys(keyShell, "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper"),
+		[]configKey{{key: "statusLine.command", kind: keyShell, single: true}},
+		kindKeys(keyShell, "fileSuggestion.command", "env.CLAUDE_CODE_SHELL_PREFIX",
 			"processWrapper", "env.CLAUDE_CODE_PROCESS_WRAPPER"),
 		[]configKey{
 			{key: "sandbox.ripgrep.command", kind: keyProgram, args: "sandbox.ripgrep.args"},
@@ -139,14 +146,14 @@ var configKeys = map[string][]configKey{
 		kindKeys(keyURL, "proxyUrl", "sandbox.userPolicy.network.proxy.url"),
 		[]configKey{
 			{key: "copilotInferenceUrl", kind: keyURL, managedOnly: true},
-			{key: "statusLine.command", kind: keyShell},
+			{key: "statusLine.command", kind: keyShell, single: true},
 			{key: "telemetry.headersProvider", kind: keyProgram, program: "telemetry.headersProvider.path", args: "telemetry.headersProvider.args"},
 		},
 	),
 	configAgentCursor: slices.Concat(
 		kindKeys(keyPlain, "approvalMode", "permissions.allow", "permissions.deny", "sandbox.mode", "terminalAllowlist", "autoRun", "type",
 			"bedrock.enabled"),
-		kindKeys(keyShell, "statusLine.command", "awsAuthRefresh"),
+		[]configKey{{key: "statusLine.command", kind: keyShell, single: true}, {key: "awsAuthRefresh", kind: keyShell}},
 	),
 	configAgentGemini: slices.Concat(
 		kindKeys(keyPlain, "general.defaultApprovalMode", "tools.allowed", "tools.sandbox", "hooksConfig.enabled",
@@ -219,8 +226,9 @@ func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsRe
 			result.AgentConfig = nil
 		}
 	}()
+	s.scriptHashes, s.scriptReads = nil, 0
 	c := &configScan{
-		s: s, projects: s.configProjects,
+		s: s, projects: s.configProjects, remotes: map[string]string{},
 		forms: homeForms(s.home, s.d.resolvePath(s.home), s.goos), fold: s.goos == model.PlatformWindows,
 	}
 	scan := c.run(d.configAgents)
@@ -232,9 +240,10 @@ func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsRe
 
 type configScan struct {
 	s        *pluginScan
-	projects []string // the agent settings project list
-	forms    []string // home folder spellings, longest first
-	fold     bool     // Windows: ASCII case-insensitive, either slash
+	projects []string          // the agent settings project list
+	remotes  map[string]string // git remote per project root, read once for every agent
+	forms    []string          // home folder spellings, longest first
+	fold     bool              // Windows: ASCII case-insensitive, either slash
 }
 
 // run reads the managed and user sources of every agent first, then each
@@ -307,10 +316,10 @@ func (c *configScan) claude(a *configAgent) func(string) {
 	managed := s.managedSettingsPath()
 	dropIns := filepath.Join(filepath.Dir(managed), "managed-settings.d")
 	root := filepath.Clean(claudeConfigDir(s.d.exec, s.home))
-	gd := s.guarded(root, filepath.Dir(managed))
-	a.file(gd, model.AgentConfigScopeManaged, managed, jsoncDoc)
-	for _, p := range c.jsonFiles(gd, dropIns) {
-		a.file(gd, model.AgentConfigScopeManaged, p, jsoncDoc)
+	gd := a.guard(root, filepath.Dir(managed))
+	a.file(managedRef(managed), jsoncDoc)
+	for _, p := range c.listFiles(gd, dropIns, jsonFile) {
+		a.file(managedRef(p), jsoncDoc)
 	}
 	c.profile(a, "com.anthropic.claudecode", plainProfile, false)
 	if s.goos == model.PlatformWindows {
@@ -320,10 +329,10 @@ func (c *configScan) claude(a *configAgent) func(string) {
 			})
 		}
 	}
-	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
+	a.file(userRef(filepath.Join(root, "settings.json")), jsoncDoc)
 	return func(p string) {
 		for _, name := range []string{"settings.json", "settings.local.json"} {
-			a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".claude", name), jsoncDoc)
+			a.file(projectRef(p, filepath.Join(p, ".claude", name)), jsoncDoc)
 		}
 	}
 }
@@ -336,19 +345,22 @@ func (c *configScan) codex(a *configAgent) func(string) {
 	}
 	system := s.codexSystemConfigPath()
 	sysDir := filepath.Dir(system)
-	gd := s.guarded(home, sysDir)
-	a.file(gd, model.AgentConfigScopeManaged, system, tomlDoc)
-	a.file(gd, model.AgentConfigScopeManaged, filepath.Join(sysDir, "requirements.toml"), tomlDoc)
-	a.file(gd, model.AgentConfigScopeManaged, filepath.Join(sysDir, "hooks.json"), jsoncDoc)
+	a.guard(home, sysDir)
+	a.file(managedRef(system), tomlDoc)
+	a.file(managedRef(filepath.Join(sysDir, "requirements.toml")), tomlDoc)
+	a.file(managedRef(filepath.Join(sysDir, "hooks.json")), jsoncDoc)
+	a.rules(managedRef(""), filepath.Join(sysDir, "rules"), "rules_sha256", codexRulesFile)
 	c.profile(a, "com.openai.codex", codexProfile, false)
 	if s.goos == model.PlatformWindows {
 		c.codexRequirementsPath(a)
 	}
-	a.file(gd, model.AgentConfigScopeUser, filepath.Join(home, "config.toml"), tomlDoc)
-	a.file(gd, model.AgentConfigScopeUser, filepath.Join(home, "hooks.json"), jsoncDoc)
+	a.file(userRef(filepath.Join(home, "config.toml")), tomlDoc)
+	a.file(userRef(filepath.Join(home, "hooks.json")), jsoncDoc)
+	a.rules(userRef(""), filepath.Join(home, "rules"), "rules_sha256", codexRulesFile)
 	return func(p string) {
-		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".codex", "config.toml"), tomlDoc)
-		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".codex", "hooks.json"), jsoncDoc)
+		a.file(projectRef(p, filepath.Join(p, ".codex", "config.toml")), tomlDoc)
+		a.file(projectRef(p, filepath.Join(p, ".codex", "hooks.json")), jsoncDoc)
+		a.rules(projectRef(p, ""), filepath.Join(p, ".codex", "rules"), "rules_sha256", codexRulesFile)
 	}
 }
 
@@ -362,19 +374,19 @@ func (c *configScan) codexRequirementsPath(a *configAgent) {
 	if !found {
 		return
 	}
-	path := key + `\RequirementsPath`
+	ref := registryRef(key + `\RequirementsPath`)
 	if err != nil || !localDrivePath(v) {
-		a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, path, gjson.Result{}, false, false)
+		a.add(ref, gjson.Result{}, false, false)
 		return
 	}
 	file := filepath.Clean(v)
 	data, absent, code := s.readMetadata(s.guarded(filepath.Dir(file)), file)
 	if absent || code != "" {
-		a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, path, gjson.Result{}, false, false)
+		a.add(ref, gjson.Result{}, false, false)
 		return
 	}
 	doc, ok := tomlDoc(data)
-	a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, path, doc, ok, false)
+	a.add(ref, doc, ok, false)
 }
 
 // localDrivePath accepts X:\... or X:/... only, never UNC or relative paths.
@@ -394,14 +406,14 @@ func (c *configScan) cursor(a *configAgent) func(string) {
 		managedDir = "/etc/cursor"
 	}
 	root := filepath.Join(s.home, ".cursor")
-	gd := s.guarded(root, managedDir)
-	a.file(gd, model.AgentConfigScopeManaged, filepath.Join(managedDir, "hooks.json"), jsoncDoc)
+	a.guard(root, managedDir)
+	a.file(managedRef(filepath.Join(managedDir, "hooks.json")), jsoncDoc)
 	for _, name := range []string{"hooks.json", "cli-config.json", "permissions.json", "sandbox.json"} {
-		a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, name), jsoncDoc)
+		a.file(userRef(filepath.Join(root, name)), jsoncDoc)
 	}
 	return func(p string) {
 		for _, name := range []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"} {
-			a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".cursor", name), jsoncDoc)
+			a.file(projectRef(p, filepath.Join(p, ".cursor", name)), jsoncDoc)
 		}
 	}
 }
@@ -418,11 +430,13 @@ func (c *configScan) gemini(a *configAgent) func(string) {
 		managed = "/etc/gemini-cli/settings.json"
 	}
 	root := filepath.Join(s.home, ".gemini")
-	gd := s.guarded(root, filepath.Dir(managed))
-	a.file(gd, model.AgentConfigScopeManaged, managed, jsoncDoc)
-	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
+	a.guard(root, filepath.Dir(managed))
+	a.file(managedRef(managed), jsoncDoc)
+	a.rules(managedRef(""), filepath.Join(filepath.Dir(managed), "policies"), "policy_sha256", geminiPolicyFile)
+	a.file(userRef(filepath.Join(root, "settings.json")), jsoncDoc)
+	a.rules(userRef(""), filepath.Join(root, "policies"), "policy_sha256", geminiPolicyFile)
 	return func(p string) {
-		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".gemini", "settings.json"), jsoncDoc)
+		a.file(projectRef(p, filepath.Join(p, ".gemini", "settings.json")), jsoncDoc)
 	}
 }
 
@@ -439,10 +453,10 @@ func (c *configScan) copilot(a *configAgent) func(string) {
 		managed, policyDir = "/etc/github-copilot/managed-settings.json", "/etc/github-copilot/policy.d"
 	}
 	root := copilotConfigRoot(s.d.exec, s.home)
-	gd := s.guarded(root, filepath.Dir(managed), policyDir)
-	a.file(gd, model.AgentConfigScopeManaged, managed, jsoncDoc)
-	for _, p := range c.jsonFiles(gd, policyDir) {
-		a.file(gd, model.AgentConfigScopeManaged, p, jsoncDoc)
+	gd := a.guard(root, filepath.Dir(managed), policyDir)
+	a.file(managedRef(managed), jsoncDoc)
+	for _, p := range c.listFiles(gd, policyDir, jsonFile) {
+		a.file(managedRef(p), jsoncDoc)
 	}
 	c.profile(a, "com.github.copilot", flatProfile, false)
 	switch s.goos {
@@ -457,7 +471,7 @@ func (c *configScan) copilot(a *configAgent) func(string) {
 		c.profile(a, "com.microsoft.VSCode", vscodePolicyProfile, true)
 	default:
 		const policy = "/etc/vscode/policy.json"
-		data, absent, code := s.readMetadata(s.guarded(filepath.Dir(policy)), policy)
+		data, fi, absent, code := s.readMetadataInfo(s.guarded(filepath.Dir(policy)), policy)
 		if !absent {
 			doc, ok := gjson.Result{}, false
 			if code == "" {
@@ -465,12 +479,14 @@ func (c *configScan) copilot(a *configAgent) func(string) {
 					doc, ok = vscodePolicyDoc(doc)
 				}
 			}
-			a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelFile, policy, doc, ok, true)
+			ref := managedRef(policy)
+			ref.modified = modUnix(fi)
+			a.add(ref, doc, ok, true)
 		}
 	}
-	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
-	for _, p := range c.jsonFiles(gd, filepath.Join(root, "hooks")) {
-		a.file(gd, model.AgentConfigScopeUser, p, jsoncDoc)
+	a.file(userRef(filepath.Join(root, "settings.json")), jsoncDoc)
+	for _, p := range c.listFiles(gd, filepath.Join(root, "hooks"), jsonFile) {
+		a.file(userRef(p), jsoncDoc)
 	}
 	for _, variant := range []string{"Code", "Code - Insiders"} {
 		userRoot := s.vscodeUserRoot(variant)
@@ -488,11 +504,11 @@ func (c *configScan) copilot(a *configAgent) func(string) {
 		}
 	}
 	return func(p string) {
-		for _, f := range c.jsonFiles(gd, filepath.Join(p, ".github", "hooks")) {
-			a.file(gd, model.AgentConfigScopeProject, f, jsoncDoc)
+		for _, f := range c.listFiles(gd, filepath.Join(p, ".github", "hooks"), jsonFile) {
+			a.file(projectRef(p, f), jsoncDoc)
 		}
 		for _, name := range []string{"settings.json", "settings.local.json"} {
-			a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".github", "copilot", name), jsoncDoc)
+			a.file(projectRef(p, filepath.Join(p, ".github", "copilot", name)), jsoncDoc)
 		}
 	}
 }
@@ -523,11 +539,11 @@ func (c *configScan) copilotRegistry(a *configAgent) {
 		return
 	}
 	if failed {
-		a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, key, gjson.Result{}, false, false)
+		a.add(registryRef(key), gjson.Result{}, false, false)
 		return
 	}
 	doc, ok := jsonResult(values)
-	a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, key, doc, ok, false)
+	a.add(registryRef(key), doc, ok, false)
 }
 
 // vscodeSettings reads a VS Code settings file through ex, the reader from
@@ -542,30 +558,50 @@ func (c *configScan) vscodeSettings(a *configAgent, ex executor.Executor, path s
 		return
 	}
 	doc, ok := gjson.Result{}, false
-	if err == nil && fi.Mode().IsRegular() && fi.Size() <= maxJSONConfigBytes {
-		if data, err := ex.ReadFile(path); err == nil && len(data) <= maxJSONConfigBytes {
-			doc, ok = jsoncDoc(data)
+	ref := userRef(path)
+	if err == nil {
+		ref.modified = modUnix(fi)
+		if fi.Mode().IsRegular() && fi.Size() <= maxJSONConfigBytes {
+			if data, err := ex.ReadFile(path); err == nil && len(data) <= maxJSONConfigBytes {
+				doc, ok = jsoncDoc(data)
+			}
 		}
 	}
-	a.add(model.AgentConfigScopeUser, model.AgentConfigChannelFile, path, doc, ok, true)
+	a.add(ref, doc, ok, true)
 }
 
-// jsonFiles lists the non-hidden *.json files of a drop-in folder, sorted. A
-// folder that cannot be listed adds no source.
-func (c *configScan) jsonFiles(gd *SkillsDetector, dir string) []string {
+// listFiles lists the entries of dir that keep accepts, sorted. A folder that
+// cannot be listed adds no source.
+func (c *configScan) listFiles(gd *SkillsDetector, dir string, keep func(name string, e os.DirEntry) bool) []string {
 	entries, code := c.s.listDir(gd, dir)
 	if code != "" {
 		return nil
 	}
 	var out []string
 	for _, name := range sortedEntryNames(entries) {
-		if !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".json") {
-			if e := dirEntryByName(entries, name); e != nil && !e.IsDir() {
-				out = append(out, filepath.Join(dir, name))
-			}
+		if e := dirEntryByName(entries, name); e != nil && keep(name, e) {
+			out = append(out, filepath.Join(dir, name))
 		}
 	}
 	return out
+}
+
+// jsonFile accepts a non-hidden *.json drop-in file. A symlinked entry is
+// listed and the guarded read decides.
+func jsonFile(name string, e os.DirEntry) bool {
+	return !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".json") && !e.IsDir()
+}
+
+// codexRulesFile accepts what Codex loads from a rules folder: a regular
+// *.rules file, hidden ones included. Codex skips a symlinked rules file.
+func codexRulesFile(name string, e os.DirEntry) bool {
+	return e.Type().IsRegular() && strings.HasSuffix(name, ".rules") && name != ".rules"
+}
+
+// geminiPolicyFile accepts what Gemini loads from a policies folder: any
+// *.toml entry that is not a folder.
+func geminiPolicyFile(name string, e os.DirEntry) bool {
+	return !e.IsDir() && strings.HasSuffix(name, ".toml")
 }
 
 // profileDecoder turns a managed preferences plist into a settings document.
@@ -590,10 +626,11 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 	}
 	gd := s.guarded(roots...)
 	for _, f := range files {
-		data, absent, code := s.readMetadata(gd, f.path)
+		data, fi, absent, code := s.readMetadataInfo(gd, f.path)
 		if absent {
 			continue
 		}
+		ref := sourceRef{scope: model.AgentConfigScopeManaged, channel: model.AgentConfigChannelMacOSProfile, path: f.wire, modified: modUnix(fi)}
 		var m map[string]any
 		readable := code == ""
 		if readable {
@@ -601,7 +638,7 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 			readable = err == nil
 		}
 		if !readable {
-			a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelMacOSProfile, f.wire, gjson.Result{}, false, vscode)
+			a.add(ref, gjson.Result{}, false, vscode)
 			continue
 		}
 		if m == nil {
@@ -609,7 +646,7 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 		}
 		doc, ok, present := decode(m)
 		if present {
-			a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelMacOSProfile, f.wire, doc, ok, vscode)
+			a.add(ref, doc, ok, vscode)
 		}
 	}
 }
@@ -747,24 +784,57 @@ func jsonOrString(v string) any {
 type configAgent struct {
 	c       *configScan
 	keys    []configKey
-	sizeCut bool // a source or hook was dropped to fit a cap
-	timeCut bool // the budget ran out before every source was read
+	gd      *SkillsDetector // reader over the agent's folders, home and the projects
+	roots   []string        // the folders gd may read
+	sizeCut bool            // a source or hook was dropped to fit a cap
+	timeCut bool            // the budget ran out before every source was read
 	out     model.AgentConfig
+}
+
+// sourceRef names a source: its scope, channel and path, the project root of a
+// project source, and the modified time of a file or plist (Unix seconds).
+type sourceRef struct {
+	scope, channel, path string
+	project              string
+	modified             int64
+}
+
+func managedRef(path string) sourceRef {
+	return sourceRef{scope: model.AgentConfigScopeManaged, channel: model.AgentConfigChannelFile, path: path}
+}
+
+func userRef(path string) sourceRef {
+	return sourceRef{scope: model.AgentConfigScopeUser, channel: model.AgentConfigChannelFile, path: path}
+}
+
+func projectRef(project, path string) sourceRef {
+	return sourceRef{scope: model.AgentConfigScopeProject, channel: model.AgentConfigChannelFile, path: path, project: project}
+}
+
+func registryRef(path string) sourceRef {
+	return sourceRef{scope: model.AgentConfigScopeManaged, channel: model.AgentConfigChannelWindowsRegistry, path: path}
+}
+
+// guard sets the agent's reader over its folders plus home and the projects.
+func (a *configAgent) guard(roots ...string) *SkillsDetector {
+	a.gd, a.roots = a.c.s.guarded(roots...), a.c.s.guardRoots(roots...)
+	return a.gd
 }
 
 // file reads one settings file. A missing file adds nothing; one that exists
 // but cannot be read is unreadable.
-func (a *configAgent) file(gd *SkillsDetector, scope, path string, decode func([]byte) (gjson.Result, bool)) {
-	data, absent, code := a.c.s.readMetadata(gd, path)
+func (a *configAgent) file(ref sourceRef, decode func([]byte) (gjson.Result, bool)) {
+	data, fi, absent, code := a.c.s.readMetadataInfo(a.gd, ref.path)
 	if absent {
 		return
 	}
+	ref.modified = modUnix(fi)
 	var doc gjson.Result
 	ok := false
 	if code == "" {
 		doc, ok = decode(data)
 	}
-	a.add(scope, model.AgentConfigChannelFile, path, doc, ok, false)
+	a.add(ref, doc, ok, false)
 }
 
 // registry reads one policy value as a source named by its value path.
@@ -778,32 +848,69 @@ func (a *configAgent) registry(key, name string, vscode bool, decode func(string
 	if err == nil {
 		doc, ok = decode(v)
 	}
-	a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, key+`\`+name, doc, ok, vscode)
+	a.add(registryRef(key+`\`+name), doc, ok, vscode)
+}
+
+// rules reports each rules or policy file in dir as its own source with one
+// setting: key and the SHA-256 of the file. A file listed but not hashed (too
+// large, outside the readable folders, the read budget spent or a read error)
+// is sent with the key alone, so the file is still known to exist.
+func (a *configAgent) rules(ref sourceRef, dir, key string, keep func(string, os.DirEntry) bool) {
+	s := a.c.s
+	for _, p := range a.c.listFiles(a.gd, dir, keep) {
+		meta := s.hashFile(a.gd, p, &s.scriptHashes, &s.scriptReads, maxScriptHashes)
+		set := model.AgentConfigSetting{Key: key}
+		switch meta.status {
+		case model.AgentConfigScriptMissing, model.AgentConfigScriptNotRegularFile:
+			continue
+		case model.AgentConfigScriptHashed:
+			set.Value = meta.hash
+		}
+		ref.path, ref.modified = p, meta.modified
+		src := a.source(ref)
+		src.State, src.Settings = model.AgentConfigStateRead, []model.AgentConfigSetting{set}
+		a.keep(ref, src)
+	}
+}
+
+// source is the record for ref with nothing read yet.
+func (a *configAgent) source(ref sourceRef) model.AgentConfigSource {
+	return model.AgentConfigSource{
+		Scope: ref.scope, Channel: ref.channel, Path: cutUTF8(a.c.tilde(ref.path), maxConfigPathBytes),
+		State: model.AgentConfigStateUnreadable, SourceModifiedAt: ref.modified,
+		Settings: []model.AgentConfigSetting{}, Hooks: []model.AgentConfigHook{},
+	}
 }
 
 // add records a source. A readable project or VS Code source is kept only when
 // it holds a listed key (or, for projects, a hook); an unreadable one is
 // always kept.
-func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vscode bool) {
-	src := model.AgentConfigSource{
-		Scope: scope, Channel: channel, Path: cutUTF8(a.c.tilde(path), maxConfigPathBytes),
-		State: model.AgentConfigStateUnreadable, Settings: []model.AgentConfigSetting{}, Hooks: []model.AgentConfigHook{},
-	}
+func (a *configAgent) add(ref sourceRef, doc gjson.Result, ok, vscode bool) {
+	src := a.source(ref)
 	if ok {
 		src.State = model.AgentConfigStateRead
-		src.Settings = a.settings(doc, scope)
+		src.Settings = a.settings(doc, ref.scope)
 		if !vscode {
-			src.Hooks = append(a.hooks(doc), a.commandSettings(doc, scope)...)
+			src.Hooks = append(a.hooks(doc, ref), a.commandSettings(doc, ref)...)
 		}
 	}
-	if ok && (vscode || scope == model.AgentConfigScopeProject) && len(src.Settings) == 0 && len(src.Hooks) == 0 {
+	if ok && (vscode || ref.scope == model.AgentConfigScopeProject) && len(src.Settings) == 0 && len(src.Hooks) == 0 {
 		return
 	}
-	if ok && a.out.Agent == configAgentClaude && scope == model.AgentConfigScopeManaged && emptyObject(doc) {
+	if ok && a.out.Agent == configAgentClaude && ref.scope == model.AgentConfigScopeManaged && emptyObject(doc) {
 		return // Claude treats an empty managed document as absent and applies the next managed source
 	}
-	// A read that ran into the deadline may be refused or incomplete, so it is
-	// not sent and the agent is marked time limited.
+	a.keep(ref, src)
+}
+
+// keep sends a source, with the project root and its git remote for a project
+// source. A read that ran into the deadline may be refused or incomplete, so
+// it is not sent and the agent is marked time limited.
+func (a *configAgent) keep(ref sourceRef, src model.AgentConfigSource) {
+	if ref.scope == model.AgentConfigScopeProject {
+		src.ProjectPath = cutUTF8(a.c.tilde(ref.project), maxConfigPathBytes)
+		src.GitRemoteURL = a.c.gitRemote(a.gd, ref.project)
+	}
 	if a.c.s.ctx.Err() != nil {
 		a.timeCut = true
 		return
@@ -994,7 +1101,7 @@ func (a *configAgent) text(v string) string {
 // hooks lists the hooks declared in doc in file order: hooks.<event>[] holds
 // either groups (a matcher plus a hooks[] of handlers) or handlers directly.
 // Event values that are not lists, such as Codex trust state, are skipped.
-func (a *configAgent) hooks(doc gjson.Result) []model.AgentConfigHook {
+func (a *configAgent) hooks(doc gjson.Result, ref sourceRef) []model.AgentConfigHook {
 	out := []model.AgentConfigHook{}
 	doc.Get("hooks").ForEach(func(event, items gjson.Result) bool {
 		if !items.IsArray() {
@@ -1007,13 +1114,13 @@ func (a *configAgent) hooks(doc gjson.Result) []model.AgentConfigHook {
 			handlers := item.Get("hooks")
 			if !handlers.IsArray() {
 				if isHookHandler(item) {
-					out = append(out, a.hook(event.String(), item.Get("matcher").String(), item))
+					out = append(out, a.hook(ref, event.String(), item.Get("matcher").String(), item))
 				}
 				return true
 			}
 			handlers.ForEach(func(_, h gjson.Result) bool {
 				if h.IsObject() && isHookHandler(h) {
-					out = append(out, a.hook(event.String(), item.Get("matcher").String(), h))
+					out = append(out, a.hook(ref, event.String(), item.Get("matcher").String(), h))
 				}
 				return true
 			})
@@ -1026,15 +1133,17 @@ func (a *configAgent) hooks(doc gjson.Result) []model.AgentConfigHook {
 
 // commandSettings lists the keys whose value is a command the agent runs, in
 // table order, as hook entries.
-func (a *configAgent) commandSettings(doc gjson.Result, scope string) []model.AgentConfigHook {
+func (a *configAgent) commandSettings(doc gjson.Result, ref sourceRef) []model.AgentConfigHook {
 	var out []model.AgentConfigHook
 	for _, k := range a.keys {
-		if !k.kind.command() || k.managedOnly && scope != model.AgentConfigScopeManaged {
+		if !k.kind.command() || k.managedOnly && ref.scope != model.AgentConfigScopeManaged {
 			continue
 		}
 		eachKey(doc, k.key, func(name string, get func(string) gjson.Result) {
-			if text, ok := k.commandText(get); ok {
-				out = append(out, a.hookText(model.AgentConfigHookKindCommandSetting, name, "", "command", text))
+			if text, line, ok := k.commandText(get); ok {
+				h := a.hookText(model.AgentConfigHookKindCommandSetting, name, "", "command", text)
+				a.script(&h, ref, line)
+				out = append(out, h)
 			}
 		})
 	}
@@ -1042,17 +1151,18 @@ func (a *configAgent) commandSettings(doc gjson.Result, scope string) []model.Ag
 }
 
 // commandText is a command setting's text: shell text as written, or an
-// argument vector joined with its boundaries kept. A program key gives
-// nothing unless its program is a non-empty string, so a provider turned off
-// with false is not a command.
-func (k configKey) commandText(get func(string) gjson.Result) (string, bool) {
+// argument vector joined with its boundaries kept. line is the command as the
+// agent runs it. A program key gives nothing unless its program is a non-empty
+// string, so a provider turned off with false is not a command.
+func (k configKey) commandText(get func(string) gjson.Result) (text string, line commandLine, ok bool) {
 	switch k.kind {
 	case keyShell:
 		v := get(k.key)
-		return v.Str, v.Type == gjson.String && v.Str != ""
+		return v.Str, commandLine{text: v.Str, single: k.single}, v.Type == gjson.String && v.Str != ""
 	case keyArgv:
 		v := get(k.key)
-		return joinArgv(argvOf(v)), v.IsArray()
+		argv := argvOf(v)
+		return joinArgv(argv), commandLine{argv: argv}, v.IsArray()
 	case keyProgram:
 		path := k.key
 		if k.program != "" {
@@ -1060,16 +1170,18 @@ func (k configKey) commandText(get func(string) gjson.Result) (string, bool) {
 		}
 		p := get(path)
 		if p.Type != gjson.String || p.Str == "" {
-			return "", false
+			return "", commandLine{}, false
 		}
+		argv := []string{p.Str}
 		if k.args != "" {
 			if args := get(k.args); args.IsArray() {
-				return joinArgv(append([]string{p.Str}, argvOf(args)...)), true
+				argv = append(argv, argvOf(args)...)
+				return joinArgv(argv), commandLine{argv: argv}, true
 			}
 		}
-		return p.Str, true
+		return p.Str, commandLine{argv: argv}, true
 	}
-	return "", false
+	return "", commandLine{}, false
 }
 
 // argvOf lists the elements of a JSON array as strings.
@@ -1138,7 +1250,7 @@ func isHookHandler(h gjson.Result) bool {
 	return false
 }
 
-func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentConfigHook {
+func (a *configAgent) hook(ref sourceRef, event, matcher string, h gjson.Result) model.AgentConfigHook {
 	handlerType := normalizeHandlerType(h.Get("type").String())
 	var text string
 	switch handlerType {
@@ -1171,7 +1283,40 @@ func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentCon
 			text = h.Get("prompt").String()
 		}
 	}
-	return a.hookText(model.AgentConfigHookKindHook, event, matcher, handlerType, text)
+	out := a.hookText(model.AgentConfigHookKindHook, event, matcher, handlerType, text)
+	if handlerType == "command" {
+		a.script(&out, ref, a.hookLine(h))
+	}
+	return out
+}
+
+// hookLine is the command a command handler runs on the scanned OS: exec form
+// when a non-empty command has an args array, else the first per-shell field
+// the agent uses there.
+func (a *configAgent) hookLine(h gjson.Result) commandLine {
+	line := commandLine{shell: h.Get("shell").String(), single: true}
+	cmd, args := h.Get("command"), h.Get("args")
+	if cmd.Type == gjson.String && cmd.Str != "" && args.IsArray() {
+		line.argv = append([]string{cmd.Str}, argvOf(args)...)
+		return line
+	}
+	fields := []string{"bash", "linux", "command"}
+	switch a.c.s.goos {
+	case model.PlatformWindows:
+		fields = []string{"powershell", "windows", "command"}
+	case model.PlatformDarwin:
+		fields[1] = "osx"
+	}
+	for _, f := range fields {
+		if v := h.Get(f).String(); v != "" {
+			line.text = v
+			if f == "powershell" {
+				line.shell = "powershell"
+			}
+			break
+		}
+	}
+	return line
 }
 
 // hookURL is an HTTP hook URL as sent: user info, query and fragment dropped,
@@ -1269,6 +1414,352 @@ func (a *configAgent) dropLastProject() bool {
 	}
 	a.out.Sources, a.sizeCut = slices.Delete(a.out.Sources, drop, drop+1), true
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// Script files
+// ---------------------------------------------------------------------------
+
+// commandLine is a command as the agent runs it, before home to ~ and
+// redaction: an argument vector started without a shell, or shell text.
+type commandLine struct {
+	argv   []string // program then arguments, each kept whole
+	text   string   // shell text
+	shell  string   // "powershell": a leading & or . runs the next token
+	single bool     // Windows: single quotes group too (bash and PowerShell)
+}
+
+// script sets the script fields of a command entry when the command names a
+// script file.
+func (a *configAgent) script(h *model.AgentConfigHook, ref sourceRef, line commandLine) {
+	path, ok := a.scriptPath(ref, line)
+	if !ok {
+		return
+	}
+	meta := a.readScript(ref, path)
+	h.ScriptPath = cutUTF8(redact.String(a.c.tilde(path)), maxConfigPathBytes)
+	h.ScriptStatus = meta.status
+	switch meta.status {
+	case model.AgentConfigScriptHashed:
+		h.ScriptSHA256, h.ScriptSizeBytes = meta.hash, meta.size
+	case model.AgentConfigScriptTooLarge:
+		h.ScriptSizeBytes = meta.size
+	}
+}
+
+// scriptPath names the script file a command runs: the file a known
+// interpreter is given, else the program itself. Shell text that chains
+// commands names none. A relative path names a file only in a project source,
+// resolved against the project root, and a bare program name is a PATH lookup.
+func (a *configAgent) scriptPath(ref sourceRef, line commandLine) (string, bool) {
+	project := ref.scope == model.AgentConfigScopeProject
+	tokens := line.argv
+	if line.argv == nil {
+		tokens = a.c.splitCommand(line)
+	} else if project {
+		tokens = make([]string, len(line.argv))
+		for i, t := range line.argv {
+			tokens[i] = strings.ReplaceAll(t, "${CLAUDE_PROJECT_DIR}", ref.project) // no shell expands an exec-form argument
+		}
+	}
+	path, interpreted := scriptCandidate(tokens)
+	if path == "" {
+		return "", false
+	}
+	win := a.c.s.goos == model.PlatformWindows
+	if line.argv == nil {
+		path = a.c.expandPath(path, ref)
+	}
+	switch {
+	case win && isAbsPath(path) || !win && strings.HasPrefix(path, "/"):
+	case project && (interpreted || strings.ContainsRune(path, '/') || win && strings.ContainsRune(path, '\\')):
+		path = filepath.Join(ref.project, path)
+	default:
+		return "", false
+	}
+	return filepath.Clean(path), true
+}
+
+// splitCommand splits shell text into tokens, or returns nil when the text
+// chains commands. Windows text splits on spaces and tabs with no escape
+// character, so C:\Users\a\hook.ps1 stays whole.
+func (c *configScan) splitCommand(line commandLine) []string {
+	t := line.text
+	if strings.ContainsAny(t, ";|`") || strings.Contains(t, "&&") || strings.Contains(t, "$(") {
+		return nil
+	}
+	var tokens []string
+	if c.s.goos == model.PlatformWindows {
+		tokens = splitWindows(t, line.single)
+	} else if split, err := shlex.Split(t); err == nil {
+		tokens = split
+	} else {
+		tokens = strings.Fields(t)
+	}
+	if line.shell == "powershell" && len(tokens) > 0 && (tokens[0] == "&" || tokens[0] == ".") {
+		tokens = tokens[1:]
+	}
+	return tokens
+}
+
+// splitWindows splits on spaces and tabs. Double quotes group, and single
+// quotes too when single is set; a backslash is a path separator.
+func splitWindows(text string, single bool) []string {
+	var out []string
+	var b strings.Builder
+	var quote byte
+	in := false
+	for i := 0; i < len(text); i++ {
+		switch ch := text[i]; {
+		case quote != 0 && ch == quote:
+			quote = 0
+		case quote != 0:
+			b.WriteByte(ch)
+		case ch == '"' || single && ch == '\'':
+			quote, in = ch, true
+		case ch == ' ' || ch == '\t':
+			if in {
+				out, in = append(out, b.String()), false
+				b.Reset()
+			}
+		default:
+			b.WriteByte(ch)
+			in = true
+		}
+	}
+	if in {
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// scriptCandidate picks the script from a command's tokens. For a known
+// interpreter it is the file the interpreter is given (interpreted is set),
+// or none when the code is inline; otherwise it is the program itself.
+func scriptCandidate(tokens []string) (path string, interpreted bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	args := tokens[1:]
+	switch base := programBase(tokens[0]); base {
+	case "pwsh", "powershell":
+		for i, t := range args {
+			f := strings.ToLower(strings.TrimLeft(t, "-"))
+			switch {
+			case !strings.HasPrefix(t, "-") || f == "":
+			case strings.HasPrefix("file", f):
+				if i+1 < len(args) {
+					return args[i+1], true
+				}
+				return "", false
+			case strings.HasPrefix("command", f) || f == "ec" || strings.HasPrefix("encodedcommand", f):
+				return "", false
+			}
+		}
+		for _, t := range args {
+			if strings.HasSuffix(strings.ToLower(t), ".ps1") {
+				return t, true
+			}
+		}
+		return "", false
+	case "sh", "bash", "zsh", "dash":
+		return interpreterArg(args, func(t string) bool { return flagCluster(t, "c") })
+	case "python", "python3", "py":
+		return interpreterArg(args, func(t string) bool { return strings.HasPrefix(t, "-c") || strings.HasPrefix(t, "-m") })
+	case "node", "deno", "bun":
+		if base != "node" && len(args) > 0 && args[0] == "run" {
+			args = args[1:]
+		}
+		return interpreterArg(args, func(t string) bool {
+			name, _, _ := strings.Cut(t, "=")
+			return t == "-e" || t == "-p" || name == "--eval" || name == "--print"
+		})
+	case "ruby", "perl":
+		return interpreterArg(args, func(t string) bool { return flagCluster(t, "eE") })
+	}
+	return tokens[0], false
+}
+
+// interpreterArg is the first argument that is not a flag, or none when a flag
+// that runs inline code comes first.
+func interpreterArg(args []string, inline func(string) bool) (string, bool) {
+	for _, t := range args {
+		if !strings.HasPrefix(t, "-") {
+			return t, true
+		}
+		if inline(t) {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// flagCluster reports whether t is a single-dash flag cluster holding one of
+// letters, such as -c, -lc or -ne.
+func flagCluster(t, letters string) bool {
+	return len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.ContainsAny(t[1:], letters)
+}
+
+// programBase is a program's name without folder, .exe or letter case.
+func programBase(t string) string {
+	if i := strings.LastIndexAny(t, `/\`); i >= 0 {
+		t = t[i+1:]
+	}
+	return strings.TrimSuffix(strings.ToLower(t), ".exe")
+}
+
+// expandPath rewrites what a shell expands at the start of a script path:
+// the home folder, the project folder in a project source, and on Windows the
+// Git Bash drive form /c/....
+func (c *configScan) expandPath(p string, ref sourceRef) string {
+	s := c.s
+	win := s.goos == model.PlatformWindows
+	type prefix struct {
+		text, root string
+		fold       bool
+	}
+	prefixes := []prefix{{"~", s.home, false}, {"$HOME", s.home, false}, {"${HOME}", s.home, false}}
+	if win {
+		prefixes = append(prefixes, prefix{"%USERPROFILE%", s.home, true}, prefix{"$env:USERPROFILE", s.home, true})
+	}
+	if ref.scope == model.AgentConfigScopeProject {
+		prefixes = append(prefixes, prefix{"$CLAUDE_PROJECT_DIR", ref.project, false}, prefix{"${CLAUDE_PROJECT_DIR}", ref.project, false})
+	}
+	for _, pf := range prefixes {
+		n := len(pf.text)
+		if len(p) <= n || p[n] != '/' && !(win && p[n] == '\\') {
+			continue
+		}
+		if p[:n] == pf.text || pf.fold && strings.EqualFold(p[:n], pf.text) {
+			return pf.root + p[n:]
+		}
+	}
+	if win && len(p) > 3 && p[0] == '/' && isASCIILetter(p[1]) && p[2] == '/' {
+		return strings.ToUpper(p[1:2]) + `:\` + strings.ReplaceAll(p[3:], "/", `\`)
+	}
+	return p
+}
+
+// readScript hashes the script at path. A file inside the agent's readable
+// folders is read through the agent's reader. A managed source may name a file
+// elsewhere: it is read through a reader confined to the file's own folder,
+// and on Windows only on a local drive, since a network read ignores the
+// deadline. A user or project source naming a file elsewhere is not read.
+func (a *configAgent) readScript(ref sourceRef, path string) hookModuleMeta {
+	s := a.c.s
+	if s.d.skipper.WithinProtected(path) {
+		return hookModuleMeta{status: model.AgentConfigScriptUnreadable}
+	}
+	gd := a.gd
+	if !slices.ContainsFunc(a.roots, func(root string) bool { return a.c.within(path, root) }) {
+		switch {
+		case ref.scope != model.AgentConfigScopeManaged:
+			return hookModuleMeta{status: model.AgentConfigScriptOutsideAllowedRoots}
+		case s.goos == model.PlatformWindows && !localDrivePath(path):
+			return hookModuleMeta{status: model.AgentConfigScriptUnreadable}
+		}
+		gd = s.d.componentReader(filepath.Dir(path))
+	}
+	return s.hashFile(gd, path, &s.scriptHashes, &s.scriptReads, maxScriptHashes)
+}
+
+// within reports whether path is root or lies below it, lexically.
+func (c *configScan) within(path, root string) bool {
+	if root == "" {
+		return false
+	}
+	root = strings.TrimRight(root, `/\`)
+	if len(path) < len(root) || !c.sameText(path[:len(root)], root) {
+		return false
+	}
+	return len(path) == len(root) || path[len(root)] == '/' || c.fold && path[len(root)] == '\\'
+}
+
+// ---------------------------------------------------------------------------
+// Git remote
+// ---------------------------------------------------------------------------
+
+// gitTransportRE matches a git remote helper URL such as ext::cmd.
+var gitTransportRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*::`)
+
+// gitRemote is the origin URL of the git repository at root, read from its
+// config file through gd, once per root. A .git file is followed to its git
+// folder, and a worktree's commondir to the shared config; a hop outside the
+// readable folders gives no remote.
+func (c *configScan) gitRemote(gd *SkillsDetector, root string) string {
+	if v, ok := c.remotes[root]; ok {
+		return v
+	}
+	v := c.readGitRemote(gd, root)
+	c.remotes[root] = v
+	return v
+}
+
+func (c *configScan) readGitRemote(gd *SkillsDetector, root string) string {
+	s := c.s
+	gitDir := filepath.Join(root, ".git")
+	switch st, _, _ := s.stat(gd, gitDir); st {
+	case fileDir:
+	case fileRegular:
+		data, _, code := s.readMetadata(gd, gitDir)
+		dir, ok := parseGitDirFile(data)
+		if code != "" || !ok {
+			return ""
+		}
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		gitDir = filepath.Clean(dir)
+	default:
+		return ""
+	}
+	configDir := gitDir
+	if data, absent, code := s.readMetadata(gd, filepath.Join(gitDir, "commondir")); !absent && code == "" {
+		if common := strings.TrimSpace(string(data)); common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(gitDir, common)
+			}
+			configDir = filepath.Clean(common)
+		}
+	}
+	data, absent, code := s.readMetadata(gd, filepath.Join(configDir, "config"))
+	if absent || code != "" {
+		return ""
+	}
+	if _, origins, ok := parseGitConfig(data); ok && len(origins) > 0 {
+		return c.gitRemoteURL(origins[0])
+	}
+	return ""
+}
+
+// gitRemoteURL is a remote as sent. A scheme URL loses user info, query and
+// fragment; the user@host:path form keeps host and path, and the user only
+// when it is git; a local path is kept. A remote helper URL, a control byte
+// or a host that fails userHostMatches gives no remote.
+func (c *configScan) gitRemoteURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsFunc(raw, unicode.IsControl) || gitTransportRE.MatchString(raw) {
+		return ""
+	}
+	out := raw
+	if strings.Contains(raw, "://") {
+		var ok bool
+		if out, ok = cleanURL(raw); !ok {
+			return ""
+		}
+	} else if m := scpLikeRE.FindStringSubmatch(raw); m != nil {
+		if !userHostMatches(raw, m[1]) {
+			return ""
+		}
+		out = sanitizeLocation(raw)
+		if strings.HasPrefix(raw, "git@") {
+			out = "git@" + out
+		}
+	}
+	if out == "" {
+		return ""
+	}
+	return cutUTF8(redact.String(c.tilde(out)), maxConfigRemoteBytes)
 }
 
 // ---------------------------------------------------------------------------
