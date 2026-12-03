@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!-- user settings -->
+<?maven-hint keep?>
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <!-- local overrides -->
+  <profiles>
+    <profile>
+      <id>corp</id>
+      <properties>
+        <note><![CDATA[a < b & c]]></note>
+      </properties>
+    </profile>
+  </profiles>
+</settings>
+<!-- end -->

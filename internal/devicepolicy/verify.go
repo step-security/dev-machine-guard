@@ -40,6 +40,15 @@ const (
 	TargetNPM             = "npm"
 	TargetPyPI            = "pypi"
 	TargetGo              = "go"
+	TargetJava            = "java"
+)
+
+// JavaMavenOwnershipTarget is the local ownership identity of the Maven
+// settings beneath the public package_config/java policy. It is never used for
+// fetches or reports.
+const (
+	JavaMavenOwnershipTarget = "java-maven"
+	JavaMavenOwnershipValue  = "stepsecurity-java-maven"
 )
 
 // Go component targets are local ownership identities beneath the public

@@ -1,0 +1,35 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror>
+      <id>corp</id>
+      <url>https://repo.corp.example/maven</url>
+      <mirrorOf>internal-repo</mirrorOf>
+    </mirror>
+    <!-- Stepsecurity Java Maven dmg mirror begin -->
+    <mirror>
+      <id>stepsecurity-00000000000000000000000000000000</id>
+      <url>https://registry.example.invalid/java</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+    <!-- Stepsecurity Java Maven dmg mirror end -->
+  </mirrors>
+  <servers>
+    <server>
+      <id>corp</id>
+      <username>dev</username>
+      <password>corp-password</password>
+    </server>
+    <!-- Stepsecurity Java Maven dmg server begin -->
+    <server>
+      <id>stepsecurity-00000000000000000000000000000000</id>
+      <username>step-security</username>
+      <password>fixture::dev:TESTSERIAL</password>
+    </server>
+    <!-- Stepsecurity Java Maven dmg server end -->
+  </servers>
+  <profiles>
+    <profile>
+      <id>corp</id>
+    </profile>
+  </profiles>
+</settings>

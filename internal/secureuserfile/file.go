@@ -61,16 +61,18 @@ type File struct {
 	maxBytes     int64
 	pending      *secureFileSnapshot
 	requiredPath string
+	shared       bool
 }
 
 type secureFileSnapshot struct {
-	data      []byte
-	existed   bool
-	mode      os.FileMode
-	leaf      string
-	chain     []secureSymlinkHop
-	committed os.FileInfo
-	removed   bool
+	data          []byte
+	existed       bool
+	mode          os.FileMode
+	leaf          string
+	chain         []secureSymlinkHop
+	committed     os.FileInfo
+	committedData []byte
+	removed       bool
 }
 
 type secureSymlinkHop struct {
@@ -215,6 +217,13 @@ func removeCreatedParent(parent *os.Root, component string, created os.FileInfo)
 
 // EnsureParent creates missing parent components without traversing symlinks.
 func (h *Home) EnsureParent(relativePath string) error {
+	return h.ensureParent(relativePath, false)
+}
+
+// ensureParent with keepExisting leaves an existing final parent's mode or DACL
+// as it is and refuses one checkExistingParent finds unsafe, instead of
+// rewriting a directory the user owns.
+func (h *Home) ensureParent(relativePath string, keepExisting bool) error {
 	clean, err := cleanSecureRelativePath(relativePath)
 	if err != nil {
 		return err
@@ -275,7 +284,8 @@ func (h *Home) EnsureParent(relativePath string) error {
 				return errors.Join(err, removeCreatedParent(current, component, createdInfo))
 			}
 		}
-		if err := h.VerifyOwner(handle, component); err != nil {
+		existingParent := !created && i == len(components)-1
+		if err := h.verifyParentOwner(handle, component, existingParent && keepExisting); err != nil {
 			_ = handle.Close()
 			_ = next.Close()
 			if created {
@@ -283,7 +293,13 @@ func (h *Home) EnsureParent(relativePath string) error {
 			}
 			return err
 		}
-		if !created && h.goos == model.PlatformWindows && i == len(components)-1 {
+		if existingParent && keepExisting {
+			if err := checkExistingParent(h, handle); err != nil {
+				_ = handle.Close()
+				_ = next.Close()
+				return err
+			}
+		} else if existingParent && h.goos == model.PlatformWindows {
 			secure, err := h.metadata.secure(handle, h, mode)
 			if err == nil && !secure {
 				err = repairSecureMetadata(h, handle, mode, true)
@@ -334,6 +350,19 @@ func (h *Home) pinDirectory(parent *os.Root, component string) (*os.Root, *os.Fi
 		return nil, nil, fmt.Errorf("secure user file: parent %q changed while pinning: %w", component, ErrTargetUnusable)
 	}
 	return child, handle, nil
+}
+
+// verifyParentOwner checks the owner of a parent directory. The existing final
+// parent of a shared file may instead belong to BUILTIN\Administrators, which
+// is what an elevated Windows process makes it, when its DACL passes
+// checkExistingParent: that DACL already trusts Administrators, so their
+// ownership grants nobody new access. Files keep the strict owner check.
+func (h *Home) verifyParentOwner(dir *os.File, component string, existingShared bool) error {
+	err := h.VerifyOwner(dir, component)
+	if err != nil && existingShared && errors.Is(err, ErrTargetUnusable) && ownedByAdministrators(dir) {
+		return checkExistingParent(h, dir)
+	}
+	return err
 }
 
 // VerifyOwner checks that an opened target belongs to the resolved user.
@@ -445,7 +474,18 @@ func (f *File) ParentPresent() (bool, error) {
 
 // EnsureParent creates and pins this file's parent directories.
 func (f *File) EnsureParent() error {
-	return f.home.EnsureParent(f.relativePath)
+	return f.home.ensureParent(f.relativePath, f.shared)
+}
+
+// SharedWithOtherWriters marks a file that other writers also edit. An existing
+// parent keeps its owner and permissions (an unsafe one is refused, never
+// repaired), a rollback restores only over the exact file and bytes this
+// writer committed, never over a later edit, and a symlinked leaf is refused
+// like the other writers refuse it, so the file and its scratch files stay in
+// the checked parent. Only backups of the exact generated name are removed.
+func (f *File) SharedWithOtherWriters() {
+	f.shared = true
+	f.requiredPath = f.relativePath
 }
 
 func (f *File) log(format string, args ...any) {
@@ -554,7 +594,8 @@ func (f *File) pinParent(parent string) (*os.Root, error) {
 	if parent == "." {
 		return current, nil
 	}
-	for _, component := range strings.Split(parent, string(filepath.Separator)) {
+	components := strings.Split(parent, string(filepath.Separator))
+	for i, component := range components {
 		info, err := current.Lstat(component)
 		if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 			_ = current.Close()
@@ -568,7 +609,7 @@ func (f *File) pinParent(parent string) (*os.Root, error) {
 			_ = current.Close()
 			return nil, err
 		}
-		if err := f.home.VerifyOwner(handle, component); err != nil {
+		if err := f.home.verifyParentOwner(handle, component, f.shared && i == len(components)-1); err != nil {
 			_ = handle.Close()
 			_ = next.Close()
 			_ = current.Close()
@@ -740,6 +781,31 @@ func (f *File) readCurrentWithOwner(rt *secureResolvedTarget, verifyOwner bool) 
 }
 
 func (f *File) Commit(data []byte, mode os.FileMode) error {
+	return f.commitLeaf(data, mode, nil)
+}
+
+var errLeafChanged = errors.New("secure user file: leaf changed before replacement")
+
+// CommitIfUnchanged is Commit for a file other tools edit without DMG's lock.
+// Immediately before the rename it checks that the leaf still holds source
+// (still absent when sourceExisted is false). If not, it writes nothing and
+// reports false so the caller can replan. An edit that lands between that
+// check and the rename is still replaced.
+func (f *File) CommitIfUnchanged(source []byte, sourceExisted bool, data []byte, mode os.FileMode) (bool, error) {
+	err := f.commitLeaf(data, mode, func(rt *secureResolvedTarget) error {
+		current, existed, _, err := f.readCurrent(rt)
+		if err == nil && (existed != sourceExisted || !bytes.Equal(current, source)) {
+			err = errLeafChanged
+		}
+		return err
+	})
+	if errors.Is(err, errLeafChanged) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (f *File) commitLeaf(data []byte, mode os.FileMode, unchanged func(*secureResolvedTarget) error) error {
 	if mode.Perm()&^os.FileMode(0o600) != 0 {
 		return fmt.Errorf("secure user file: file mode must be no broader than 0600: %w", ErrTargetUnusable)
 	}
@@ -764,7 +830,7 @@ func (f *File) Commit(data []byte, mode os.FileMode) error {
 			f.log("secure user file: backup of %q failed: %v", rt.base, err)
 		}
 	}
-	out, err := f.commit(rt, data, mode)
+	out, err := f.commit(rt, data, mode, unchanged)
 	if err != nil {
 		if out.renamed {
 			return f.afterFailedRollback(rt, snap, err)
@@ -772,6 +838,7 @@ func (f *File) Commit(data []byte, mode os.FileMode) error {
 		return err
 	}
 	snap.committed = out.committed
+	snap.committedData = data
 	readback, exists, _, err := f.readCurrent(rt)
 	if err != nil || !exists || !bytes.Equal(readback, data) {
 		if err == nil {
@@ -978,6 +1045,11 @@ func (f *File) RestoreSnapshot() error {
 			return fmt.Errorf("secure user file: inspect before restore: %w", err)
 		}
 	}
+	if f.shared && !snap.removed {
+		if err := f.stillCommitted(rt, snap); err != nil {
+			return err
+		}
+	}
 	return f.restoreFrom(rt, snap)
 }
 
@@ -988,7 +1060,11 @@ func (f *File) restoreFrom(rt *secureResolvedTarget, snap *secureFileSnapshot) e
 		}
 		return nil
 	}
-	if _, err := f.commit(rt, snap.data, snap.mode); err != nil {
+	var unchanged func(*secureResolvedTarget) error
+	if f.shared && !snap.removed {
+		unchanged = func(rt *secureResolvedTarget) error { return f.stillCommitted(rt, snap) }
+	}
+	if _, err := f.commit(rt, snap.data, snap.mode, unchanged); err != nil {
 		return err
 	}
 	data, exists, _, err := f.readCurrent(rt)
@@ -1009,6 +1085,12 @@ func (f *File) restoreFrom(rt *secureResolvedTarget, snap *secureFileSnapshot) e
 }
 
 func (f *File) afterFailedRollback(rt *secureResolvedTarget, snap *secureFileSnapshot, cause error) error {
+	if f.shared {
+		if err := f.stillCommitted(rt, snap); err != nil {
+			f.log("secure user file: rollback skipped: %v", err)
+			return fmt.Errorf("secure user file: %v: %w", cause, ErrWriteUnverified)
+		}
+	}
 	if err := f.restoreFrom(rt, snap); err != nil {
 		f.log("secure user file: rollback failed: %v", err)
 		return fmt.Errorf("secure user file: %v: %w", cause, ErrWriteUnverified)
@@ -1016,12 +1098,29 @@ func (f *File) afterFailedRollback(rt *secureResolvedTarget, snap *secureFileSna
 	return cause
 }
 
+// stillCommitted fails unless the leaf is still the file and bytes this writer
+// committed, so a rollback never overwrites another writer's later edit.
+func (f *File) stillCommitted(rt *secureResolvedTarget, snap *secureFileSnapshot) error {
+	data, exists, _, err := f.readCurrent(rt)
+	if err != nil {
+		return err
+	}
+	li, err := rt.child.Lstat(rt.base)
+	if !exists || err != nil || snap.committed == nil || !os.SameFile(li, snap.committed) || !bytes.Equal(data, snap.committedData) {
+		return fmt.Errorf("secure user file: leaf changed since commit: %w", ErrTargetUnusable)
+	}
+	return nil
+}
+
 type secureCommitOutcome struct {
 	committed os.FileInfo
 	renamed   bool
 }
 
-func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode) (secureCommitOutcome, error) {
+// commit stages data in a temp sibling and renames it over the leaf. A non-nil
+// unchanged runs immediately before the rename; its error leaves the leaf as
+// it is.
+func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode, unchanged func(*secureResolvedTarget) error) (secureCommitOutcome, error) {
 	tmp, tmpName, err := f.createExclusive(rt, rt.base+".dmg-tmp-", "")
 	if err != nil {
 		return secureCommitOutcome{}, err
@@ -1051,6 +1150,11 @@ func (f *File) commit(rt *secureResolvedTarget, data []byte, mode os.FileMode) (
 	}
 	if err := tmp.Close(); err != nil {
 		return secureCommitOutcome{}, fmt.Errorf("secure user file: close temp: %w", err)
+	}
+	if unchanged != nil {
+		if err := unchanged(rt); err != nil {
+			return secureCommitOutcome{}, err
+		}
 	}
 	if err := rt.child.Rename(tmpName, rt.base); err != nil {
 		return secureCommitOutcome{}, fmt.Errorf("secure user file: rename into place: %w", err)
@@ -1124,8 +1228,6 @@ func (f *File) rotateBackups(rt *secureResolvedTarget) {
 		return
 	}
 	defer dir.Close()
-	prefix := rt.base + f.backupPrefix
-	tmpPrefix := rt.base + ".dmg-tmp-"
 	type backupFile struct {
 		name  string
 		mtime int64
@@ -1146,7 +1248,7 @@ func (f *File) rotateBackups(rt *secureResolvedTarget) {
 		entries, readErr := dir.ReadDir(256)
 		for _, entry := range entries {
 			name := entry.Name()
-			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") || strings.HasPrefix(name, tmpPrefix) {
+			if !f.isBackup(rt.base, name) {
 				continue
 			}
 			info, err := rt.child.Lstat(name)
@@ -1191,39 +1293,139 @@ func (f *File) PurgeBackups() error {
 }
 
 func (f *File) purgeBackups(rt *secureResolvedTarget) error {
-	dir, err := rt.child.Open(".")
-	if err != nil {
-		return fmt.Errorf("secure user file: open parent for backup purge: %w", err)
-	}
-	defer dir.Close()
-	prefix := rt.base + f.backupPrefix
-	tmpPrefix := rt.base + ".dmg-tmp-"
 	var firstErr error
-	for {
-		entries, readErr := dir.ReadDir(256)
-		for _, entry := range entries {
-			name := entry.Name()
-			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") || strings.HasPrefix(name, tmpPrefix) {
-				continue
-			}
-			info, err := rt.child.Lstat(name)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
+	err := f.eachScratch(rt, func(name string, temp bool) bool {
+		if !temp {
 			if err := rt.child.Remove(name); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
+		return true
+	})
+	if firstErr != nil {
+		return firstErr
+	}
+	return err
+}
+
+// HasScratch reports whether this file's backups or interrupted temporary
+// siblings remain, without changing anything.
+func (f *File) HasScratch() (bool, error) {
+	rt, err := f.resolveLeaf()
+	if err != nil {
+		return false, err
+	}
+	defer rt.close()
+	found := false
+	err = f.eachScratch(rt, func(string, bool) bool {
+		found = true
+		return false
+	})
+	return found, err
+}
+
+// PurgeTemps removes temporary siblings an interrupted commit left behind. Each
+// must be a regular file owned by the target user. Call it only while holding
+// a lock that excludes every writer of this file: a live commit's temporary
+// sibling has the same name shape.
+func (f *File) PurgeTemps() error {
+	rt, err := f.resolveLeaf()
+	if err != nil {
+		return err
+	}
+	defer rt.close()
+	var firstErr error
+	err = f.eachScratch(rt, func(name string, temp bool) bool {
+		if !temp {
+			return true
+		}
+		// A sibling not verifiably ours is left as it is.
+		if err := f.removeOwned(rt, name); err != nil && !errors.Is(err, ErrTargetUnusable) && firstErr == nil {
+			firstErr = err
+		}
+		return true
+	})
+	return errors.Join(err, firstErr)
+}
+
+// eachScratch calls fn with every regular backup or commit temporary sibling of
+// the leaf until fn returns false.
+func (f *File) eachScratch(rt *secureResolvedTarget, fn func(name string, temp bool) bool) error {
+	dir, err := rt.child.Open(".")
+	if err != nil {
+		return fmt.Errorf("secure user file: open parent for scratch scan: %w", err)
+	}
+	defer dir.Close()
+	tmpPrefix := rt.base + ".dmg-tmp-"
+	for {
+		entries, readErr := dir.ReadDir(256)
+		for _, entry := range entries {
+			name := entry.Name()
+			temp := strings.HasPrefix(name, tmpPrefix) && isRandomSuffix(name[len(tmpPrefix):])
+			if !temp && !f.isBackup(rt.base, name) {
+				continue
+			}
+			if info, err := rt.child.Lstat(name); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if !fn(name, temp) {
+				return nil
+			}
+		}
 		if errors.Is(readErr, io.EOF) {
-			return firstErr
+			return nil
 		}
 		if readErr != nil {
-			if firstErr != nil {
-				return firstErr
-			}
-			return readErr
+			return fmt.Errorf("secure user file: scratch scan: %w", readErr)
 		}
 	}
+}
+
+// isBackup matches a backup of base. For a shared file it matches only the
+// generated name, so a user's own file with a similar name is never removed.
+func (f *File) isBackup(base, name string) bool {
+	prefix := base + f.backupPrefix
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") || strings.HasPrefix(name, base+".dmg-tmp-") {
+		return false
+	}
+	return !f.shared || isRandomSuffix(strings.TrimSuffix(name[len(prefix):], ".bak"))
+}
+
+// isRandomSuffix matches the suffix randomSuffix generates for temporary and
+// backup names.
+func isRandomSuffix(suffix string) bool {
+	if len(suffix) != 16 {
+		return false
+	}
+	for _, c := range suffix {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *File) removeOwned(rt *secureResolvedTarget, name string) error {
+	file, err := rt.child.OpenFile(name, os.O_RDONLY|nonblockOpenFlag(), 0)
+	if err != nil {
+		return fmt.Errorf("secure user file: open temporary sibling: %w", err)
+	}
+	hi, err := file.Stat()
+	if err == nil {
+		err = f.home.VerifyOwner(file, name)
+	}
+	_ = file.Close()
+	if err != nil {
+		return err
+	}
+	li, err := rt.child.Lstat(name)
+	if err != nil || !li.Mode().IsRegular() || !os.SameFile(li, hi) {
+		return fmt.Errorf("secure user file: temporary sibling changed during purge: %w", ErrTargetUnusable)
+	}
+	if err := rt.child.Remove(name); err != nil {
+		return fmt.Errorf("secure user file: remove temporary sibling: %w", err)
+	}
+	return nil
 }
 
 func randomSuffix() (string, error) {

@@ -56,3 +56,22 @@ func TestLockUnavailableIsTheOnlyUnlockedPath(t *testing.T) {
 		})
 	}
 }
+
+func TestLockOpenBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"peer holds the file without sharing", windows.ERROR_SHARING_VIOLATION, true},
+		{"wrapped, not bare", fmt.Errorf("open: %w", windows.ERROR_SHARING_VIOLATION), true},
+		{"byte-range contention is not an open failure", windows.ERROR_LOCK_VIOLATION, false},
+		{"access denied is a real fault", windows.ERROR_ACCESS_DENIED, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lockOpenBusy(tc.err); got != tc.want {
+				t.Fatalf("lockOpenBusy(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}

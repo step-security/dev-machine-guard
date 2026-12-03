@@ -414,3 +414,39 @@ func TestMavenConfigSettingsDocumentEnd(t *testing.T) {
 		})
 	}
 }
+
+// Only elements inside verified ownership markers hide their ID; an unmarked
+// entry keeps its label whatever its ID looks like.
+func TestMavenConfigManagedLabels(t *testing.T) {
+	const id = "stepsecurity-0123456789abcdef0123456789abcdef"
+	pair := func(lane, mirrorMarker string) string {
+		return `<mirrors><mirror><id>corp</id><mirrorOf>internal</mirrorOf></mirror>` +
+			mirrorMarker + `<mirror><id>` + id + `</id><url>https://registry.example.invalid/java</url><mirrorOf>central</mirrorOf></mirror>` + MavenMarker(lane, "mirror", "end") + `</mirrors>` +
+			`<servers>` + MavenMarker(lane, "server", "begin") + `<server><id>` + id + `</id><username>step-security</username><password>CANARY_TOKEN</password></server>` + MavenMarker(lane, "server", "end") + `</servers>`
+	}
+	tests := []struct {
+		name           string
+		body           string
+		mirror, server string
+	}{
+		{"verified dmg pair", pair(MavenLaneDMG, MavenMarker(MavenLaneDMG, "mirror", "begin")), "managed", "managed"},
+		{"verified mdm pair", pair(MavenLaneMDM, MavenMarker(MavenLaneMDM, "mirror", "begin")), "managed", "managed"},
+		{"broken markers keep labels", pair(MavenLaneDMG, ""), id, id},
+		{"unmarked managed-looking id", `<mirrors><mirror><id>corp</id></mirror><mirror><id>` + id + `</id></mirror></mirrors><servers><server><id>` + id + `</id></server></servers>`, id, id},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, scope := mavenConfigTest(t)
+			path := filepath.Join(scope.Home, ".m2", "settings.xml")
+			m.SetFile(path, []byte(`<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">`+tc.body+`</settings>`))
+			maven, _ := NewMavenConfigDetector(m).Detect(context.Background(), scope).Finish()
+			got := rubySettings(rubyFile(t, maven, "maven", "user", path))
+			if got["mirrors.0.id"] != "corp" || got["mirrors.1.id"] != tc.mirror || got["servers.0.id"] != tc.server {
+				t.Errorf("labels = %q %q %q, want corp %q %q", got["mirrors.0.id"], got["mirrors.1.id"], got["servers.0.id"], tc.mirror, tc.server)
+			}
+			if data, _ := json.Marshal(maven); strings.Contains(string(data), "CANARY") {
+				t.Errorf("credential survived: %s", data)
+			}
+		})
+	}
+}
