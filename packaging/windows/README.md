@@ -132,6 +132,98 @@ redeploy with `AUTOUPDATE=1`, or repair in place with
 `msiexec /i <msi> /qn REINSTALL=ALL REINSTALLMODE=omus AUTOUPDATE=1`
 (`msiexec /f` ignores properties, so a plain `/f` repair can't change it).
 
+## On-device firewall and `INSTALLONDEVICEFIREWALL`
+
+On MSI installs the agent installs, upgrades and removes the StepSecurity
+on-device firewall (the `StepSecurityOnDeviceFirewall` service, installed to
+`%ProgramFiles%\StepSecurity\OnDeviceFirewall\`, the same place the
+PowerShell loader uses). **The firewall is never downloaded at run time:** it
+comes inside the MSI and, later, with DMG's own self-update.
+
+| `INSTALLONDEVICEFIREWALL` | Effect (install, upgrade, repair) |
+|---------------------------|--------|
+| `1` (or `true`) | `"install_on_device_firewall": true` in the machine config; the MSI copies the firewall zip it carries into `seed\<version>\` and remembers the choice (`HKLM\Software\StepSecurity` `InstallOnDeviceFirewall` = `1`) |
+| unset | nothing changes: a host where it was turned on keeps it, and its later repairs and upgrades keep copying the firewall zip (the remembered choice) |
+| `0` (or `false`) | `"install_on_device_firewall": false`; the zip and the remembered choice are removed; nothing new is installed (a firewall already installed stays until the console removes it) |
+
+`install_on_device_firewall` is also accepted as a `bootstrap.json` key and by
+`configure --install-on-device-firewall=BOOL`, but the firewall zip is copied
+only by the MSI property: turn it on with `INSTALLONDEVICEFIREWALL=1`. Off and
+removal go through the console.
+
+- **What the MSI carries.** Each DMG release's MSIs bake in the Windows
+  firewall release pinned in `packaging/windows/firewall-version` (the zip of
+  the MSI's architecture, byte for byte, with its `.sha256` and
+  `.sha256.sig`); the release notes name its version. The release workflow
+  (`Get-PinnedFirewall.ps1`) downloads exactly that tag, never "the newest",
+  and fails the release if it is missing or fails a check. The file pins no
+  tag until the first Windows firewall release is published; until then DMG
+  releases ship without the firewall. Each new firewall release is pinned by
+  a PR that changes that file (test the script with
+  `pwsh packaging/windows/tests/Test-GetPinnedFirewall.ps1`). The MSI never
+  installs the service itself: the agent verifies and installs it.
+- **An MSI without the firewall.** On an MSI built with no firewall pinned,
+  `INSTALLONDEVICEFIREWALL=1` is a no-op: nothing is remembered,
+  `install_on_device_firewall` is not turned on, and the verbose install
+  log says that this MSI does not include the on-device firewall. The same
+  goes for `configure --install-on-device-firewall=true` on an MSI install
+  with no firewall zip to install.
+- **When it starts.** The MSI's install action starts the SYSTEM update task
+  right away on a host with the firewall turned on, and the update task's
+  firewall step waits for `msiexec` to finish, then installs it: the firewall
+  runs within a few minutes of the install. Otherwise it is the next hourly
+  tick (or 15 minutes after a boot). To start it by hand:
+  `schtasks /run /tn "StepSecurity Dev Machine Guard (Update)"`.
+- **Verification.** The bundled zip is checked like a download would be,
+  with no network: its sha256 (and its `.sha256`), the StepSecurity release
+  key's signature over it (`.sha256.sig`), a zip holding only the firewall
+  exe, an Authenticode signature by the agent's own publisher, and the
+  version the exe reports. Failures are reported with the same
+  `on_device_firewall_*` codes as the loaders; a later success clears the
+  error in the console.
+- **Upgrades.** On a host with the firewall turned on, self-update adds the
+  firewall zip of each new DMG release to that version (`versions\<v>\`),
+  downloaded from the same place as the agent (the DMG GitHub release, or
+  your `update_mirror_url`) and verified the same way; the next update tick
+  upgrades the firewall from it. Hosts without the firewall never download
+  it. A firewall zip that fails verification or cannot be downloaded never
+  holds up the agent's update: the new DMG version is staged without it,
+  keeping the firewall zip of the version the host ran, and the failure is
+  reported with the `on_device_firewall_*` code for it. A version whose
+  firewall zip goes missing later (quarantined, or
+  `INSTALLONDEVICEFIREWALL=0`) stays a valid agent version; the firewall
+  step then installs the seed's zip, and logs and reports which file was
+  gone (`on_device_firewall_bundle_fallback`). With
+  `AUTOUPDATE=0`, the firewall changes only with a new MSI.
+- **Turning it on for a host that has already self-updated.** A DMG version
+  that self-update staged while the firewall was off carries no firewall
+  zip, and is not given one later. Until the next DMG release is staged
+  (with the zip), such a host installs the firewall the MSI carries, from
+  `seed\<MSI version>\`. That is the firewall baked into the MSI you
+  deployed, possibly older than the one in the DMG version the host runs.
+  To start with the newest firewall, turn it on by deploying the **current**
+  MSI with `INSTALLONDEVICEFIREWALL=1` (an upgrade, or a repair of the
+  current MSI), not an older MSI.
+- **The API.** The agent still asks the API (`latest-firewall`) on each
+  update tick, for a removal requested in the console; that call downloads
+  nothing.
+- **Minimum MSI.** It installs only when the installed MSI
+  (`HKLM\Software\StepSecurity` `AgentVersion`) is at least the first
+  firewall-aware release, because an older MSI's uninstall cannot remove the
+  firewall again. A device on an older MSI reports
+  `on_device_firewall_msi_too_old` (once a day): redeploy the current MSI.
+  A host whose MSI carries no firewall zip reports
+  `on_device_firewall_bundle_missing`.
+- **Removal.** Remove it from the console (the on-device firewall removal
+  setting, per device or for the organization): the next update tick removes
+  it. `msiexec /x` removes it too. MSI repairs and upgrades leave it running.
+- **Intune.** Detection is `AgentVersion`, so changing only the install
+  command of an existing app does nothing: publish a new app version (or
+  repair in place with `REINSTALL=ALL REINSTALLMODE=omus
+  INSTALLONDEVICEFIREWALL=1`).
+- **Loader hosts.** On a machine that also has a PowerShell loader install,
+  the MSI's agent owns the firewall and the loader leaves it alone.
+
 ## How tenants pass credentials
 
 Two equivalent paths — pick one in your SCCM Application's install

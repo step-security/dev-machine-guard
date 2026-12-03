@@ -1,0 +1,7 @@
+# The on-device firewall release the Windows MSIs bake in and the DMG release
+# attaches for self-update: one tag of
+# https://github.com/step-security/on-device-firewall-releases of the form
+# v<major>.<minor>.<patch>-win (for example v0.1.0-win), on a line of its own.
+# The release workflow downloads and verifies exactly this tag (it never picks
+# the newest), and fails if the tag is missing or fails any check. With no tag
+# line, DMG releases ship without the on-device firewall. Change it by a PR.

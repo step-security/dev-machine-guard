@@ -64,6 +64,7 @@ func helperUpdater() int {
 		Client: &Client{
 			HTTP: http.DefaultClient, APIEndpoint: g("DMG_SU_API"), CustomerID: "cust", APIKey: "key",
 			AgentVersion: self.String(), Arch: testArch,
+			Firewall: g("DMG_SU_FIREWALL") == "1",
 		},
 		AutoUpdate: true,
 		// Authenticode is C2's own test; here every staged exe "verifies".
@@ -87,8 +88,11 @@ func helperUpdater() int {
 			return err
 		},
 		FreeBytes: FreeBytes,
-		Now:       time.Now,
-		Logf:      func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
+		FirewallFault: func(kind FirewallFault, err error) {
+			fmt.Fprintf(os.Stderr, "firewall fault %d: %v\n", kind, err)
+		},
+		Now:  time.Now,
+		Logf: func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
 	}
 	return Run(context.Background(), d)
 }
@@ -121,6 +125,8 @@ type h1Env struct {
 	api  *fakeAPI
 	lock string
 	logs []string
+	// firewall runs the ticks as a host with the on-device firewall on.
+	firewall bool
 }
 
 // scenario prepares an install and names the outcome it must converge to.
@@ -223,7 +229,12 @@ func (e *h1Env) tick(fault, trace string) (exit int) {
 // childEnv is what the updater subprocess adds to its environment (the
 // smoke self-check it starts inherits it).
 func (e *h1Env) childEnv(fault, trace string) []string {
+	fw := "0"
+	if e.firewall {
+		fw = "1"
+	}
 	return append([]string{},
+		"DMG_SU_FIREWALL="+fw,
 		envRole+"=updater", envHelper+"=1",
 		"DMG_SU_API="+e.api.URL(), "DMG_SU_SELF="+h1Base,
 		"DMG_SU_INSTALL="+e.L.InstallRoot, "DMG_SU_DATA="+e.L.DataRoot,
@@ -448,6 +459,125 @@ func scenarios() []scenario {
 	}
 }
 
+// Firewall zips of the kill matrix's firewall scenarios.
+var (
+	h1BaseFirewall   = []byte("on-device firewall zip of " + h1Base)
+	h1TargetFirewall = []byte("on-device firewall zip of " + h1Target)
+)
+
+// firewallScenario is the "update" scenario on a host with the on-device
+// firewall on, h1Base's version dir holding its firewall files and h1Target
+// carrying a zip that fault breaks (nil: a good one). The agent's outcome
+// must be "update"'s whatever fault does; only which zip h1Target ends up
+// with differs (its own, or h1Base's carried forward).
+func firewallScenario(name string, fault func(f *fakeAPI)) scenario {
+	wantZip := h1TargetFirewall
+	if fault != nil {
+		wantZip = h1BaseFirewall
+	}
+	sc := scenarios()[0]
+	update := sc.converged
+	sc.name = name
+	sc.setup = func(e *h1Env) {
+		e.firewall = true
+		dir := e.L.VersionDir(mustV(h1Base))
+		m, err := updatestate.ReadManifest(dir)
+		must(e.t, err)
+		for name, body := range map[string][]byte{
+			updatestate.FirewallZipFile: h1BaseFirewall,
+			updatestate.FirewallSumFile: []byte(sum(h1BaseFirewall)),
+			updatestate.FirewallSigFile: []byte("sig"),
+		} {
+			must(e.t, os.WriteFile(filepath.Join(dir, name), body, 0o644))
+			m.Files[name] = sum(body)
+		}
+		must(e.t, updatestate.WriteManifest(dir, *m))
+		e.api.addFirewall(h1Target, testArch, h1TargetFirewall)
+		if fault != nil {
+			e.api.mu.Lock()
+			fault(e.api)
+			e.api.mu.Unlock()
+		}
+	}
+	sc.converged = func(e *h1Env, st *updatestate.State) bool {
+		if !update(e, st) {
+			return false
+		}
+		got, err := os.ReadFile(filepath.Join(e.L.VersionDir(mustV(h1Target)), updatestate.FirewallZipFile))
+		if err != nil || string(got) != string(wantZip) {
+			e.dumpLogs()
+			e.t.Fatalf("%s: converged with firewall zip %q (%v), want %q", name, got, err, wantZip)
+		}
+		return true
+	}
+	return sc
+}
+
+// firewallScenarios are firewallScenario with each firewall zip fault.
+func firewallScenarios() []scenario {
+	remote := firewallRemote(h1Target, testArch)
+	return []scenario{
+		firewallScenario("firewall-ok", nil),
+		firewallScenario("firewall-bad-signature", func(f *fakeAPI) { f.badSig[remote] = true }),
+		firewallScenario("firewall-checksum-mismatch", func(f *fakeAPI) { f.checksumOver[remote] = sum([]byte("other zip")) }),
+		firewallScenario("firewall-not-served", func(f *fakeAPI) { f.notServed[remote] = true }),
+	}
+}
+
+// cleanOutcome is what a clean run of a scenario does, tick by tick: the
+// tick's exit code, the update events the backend got, and the agent
+// pointers after it.
+func cleanOutcome(t *testing.T, sc scenario) []string {
+	t.Helper()
+	e := newH1Env(t)
+	sc.setup(e)
+	var out []string
+	for i := 0; i < cleanTicks+2; i++ {
+		e.api.mu.Lock()
+		n := len(e.api.events)
+		e.api.mu.Unlock()
+		code := e.tick("", "")
+		e.api.mu.Lock()
+		var evs []string
+		for _, ev := range e.api.events[n:] {
+			evs = append(evs, fmt.Sprint(ev["update_event"], " ", ev["update_from"], "->", ev["update_to"]))
+		}
+		e.api.mu.Unlock()
+		st := e.state()
+		out = append(out, fmt.Sprintf("tick %d: exit %d, events %v, current %s, previous %s, probation %v",
+			i, code, evs, st.Current, st.Previous, st.Probation != nil))
+		if sc.converged(e, st) {
+			if e.firewall {
+				// The firewall scenarios break the zip or not; the logs
+				// show the fault was hit (or not) in the child.
+				faulted := strings.Contains(strings.Join(e.logs, "\n"), "firewall fault ")
+				if faulted != (sc.name != "firewall-ok") {
+					e.dumpLogs()
+					t.Fatalf("%s: firewall fault hit = %v", sc.name, faulted)
+				}
+			}
+			return out
+		}
+	}
+	e.dumpLogs()
+	t.Fatalf("clean %s run did not converge", sc.name)
+	return nil
+}
+
+// A firewall zip fault never changes the agent's update: tick for tick, the
+// same exit codes, events and pointers as on a host without the firewall.
+func TestKillMatrixFirewallFaultsKeepAgentOutcome(t *testing.T) {
+	want := cleanOutcome(t, scenarios()[0])
+	for _, sc := range firewallScenarios() {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := cleanOutcome(t, sc); !slices.Equal(got, want) {
+				t.Fatalf("agent outcome with the firewall on:\n%s\nwithout:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
 // traceScenario runs sc cleanly to convergence and returns each tick's
 // checkpoints.
 func traceScenario(t *testing.T, sc scenario) [][]string {
@@ -479,7 +609,10 @@ func TestKillMatrix(t *testing.T) {
 		t.Skip("kill matrix is long")
 	}
 	actions := []string{"kill", "err", "hang", "diskfull", "panic"}
-	for _, sc := range scenarios() {
+	// With the firewall on, a good zip and a zip that downloads but fails
+	// its sha256 (the firewall scenarios that pass different checkpoints).
+	all := append(scenarios(), firewallScenarios()[0], firewallScenarios()[2])
+	for _, sc := range all {
 		ticks := traceScenario(t, sc)
 		total := 0
 		for ti, cps := range ticks {

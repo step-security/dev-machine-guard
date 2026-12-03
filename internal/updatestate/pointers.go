@@ -132,6 +132,47 @@ func (l Layout) FindSeed() (Version, bool) {
 	return best, found
 }
 
+// ConfirmedVersion is the version the update tick treats as confirmed:
+// current, or previous while current is on probation. The bootstrap runs
+// that version's updater, and the on-device firewall is installed from that
+// version's firewall zip, so neither follows a version still on trial (a
+// probation rollback then never moves them). "" when there is none.
+func ConfirmedVersion(current, previous, probation string) string {
+	if probation != "" && probation == current {
+		return previous
+	}
+	return current
+}
+
+// ConfirmedVersion is ConfirmedVersion of these pointers.
+func (p *Pointers) ConfirmedVersion() string {
+	return ConfirmedVersion(p.Current, p.Previous, p.Probation)
+}
+
+// ConfirmedVersion is ConfirmedVersion of this state.
+func (s *State) ConfirmedVersion() string {
+	probation := ""
+	if s.Probation != nil {
+		probation = s.Probation.Version
+	}
+	return ConfirmedVersion(s.Current, s.Previous, probation)
+}
+
+// ConfirmedVersionDir is versions\<confirmed version> from state.json, or ""
+// when the state can't be read or names no version. It does not check the
+// directory: callers verify what they read from it.
+func (l Layout) ConfirmedVersionDir() string {
+	p, _, err := LoadPointers(l.StateFile())
+	if err != nil || p == nil {
+		return ""
+	}
+	v, err := ParseVersion(p.ConfirmedVersion())
+	if err != nil {
+		return ""
+	}
+	return l.VersionDir(v)
+}
+
 // RunChoice is one launchable directory in the bootstrap's run order.
 type RunChoice struct {
 	Version Version
