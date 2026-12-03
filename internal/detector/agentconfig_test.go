@@ -2305,6 +2305,13 @@ func TestAgentConfig_ScriptPath(t *testing.T) {
 		{"env alone", sh("env"), false, ""},
 		{"exec form env", argv("/usr/bin/env", "node", "/opt/x.js"), false, "/opt/x.js"},
 		{"exec form assignment is the program", argv("FOO=1", "/opt/x.sh"), false, ""},
+		{"python flag value", sh("python3 -W ignore ./hooks/check.py"), true, project + "/hooks/check.py"},
+		{"python attached flag value", sh("python3 -Wignore /opt/check.py"), false, "/opt/check.py"},
+		{"node flag value", sh("node --require ./a.js b.js"), true, project + "/b.js"},
+		{"bash flag value", sh("bash -o pipefail /opt/x.sh"), false, "/opt/x.sh"},
+		{"bash plus flag value", sh("bash +o posix /opt/x.sh"), false, "/opt/x.sh"},
+		{"bash flag value then inline", sh("bash -o pipefail -c x"), true, ""},
+		{"ruby flag value", sh("ruby -I lib /opt/x.rb"), false, "/opt/x.rb"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
