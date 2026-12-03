@@ -485,6 +485,7 @@ func TestAgentConfig_HookText(t *testing.T) {
 		{"exec form other args", `{"command": "node", "args": ["/x/b.js"]}`, "command", "node /x/b.js"},
 		{"exec form no args", `{"command": "my tool", "args": []}`, "command", "'my tool'"},
 		{"exec form spaced args", `{"command": "node", "args": ["a b", "--k=v w"]}`, "command", "node 'a b' --k='v w'"},
+		{"exec form user with apostrophe", `{"command": "curl", "args": ["-u", "admin:it's a secret", "https://example.com"]}`, "command", "curl -u [REDACTED] https://example.com"},
 		{"exec form and shell field", `{"command": "node", "args": ["a.js"], "bash": "b.sh"}`, "command", "node a.js\nb.sh"},
 		{"args with empty command", `{"command": "", "args": ["x"], "bash": "b.sh"}`, "command", "b.sh"},
 		{"args with no command", `{"args": ["x"], "bash": "b.sh"}`, "command", "b.sh"},

@@ -288,14 +288,16 @@ var rules = []rule{
 	// cluster (`-su user:pass`, `-fsSLu user:pass`). A quoted segment continues
 	// the value only at its start or right after the colon (`'a:b c'`,
 	// `a:"b c"`), so a quote that closes an enclosing `sh -c '...'` ends it;
-	// a backslash-escaped character continues it (`-u admin:hello\ world`).
+	// a single-quoted segment keeps the shell's escaped apostrophe
+	// (`'it'\''s'`), and a backslash-escaped character continues the value
+	// (`-u admin:hello\ world`).
 	// notUserCredential leaves values that are not user:password, so
 	// `git push -u origin`, `sort -u -t: x`, `date -u +%H:%M`,
 	// `tool -u https://x` and `python -u C:\x.py` stay;
 	// `docker run -u 1000:1000` is masked too.
 	{
 		name:  "cli_user_flag",
-		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-U[ \t]+|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'[^']*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'[^']*')?(?:\\.|[^\s"'\\])*)?)`),
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-U[ \t]+|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'(?:[^']|'\\'')*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'(?:[^']|'\\'')*')?(?:\\.|[^\s"'\\])*)?)`),
 		group: 3,
 		skip:  notUserCredential,
 	},

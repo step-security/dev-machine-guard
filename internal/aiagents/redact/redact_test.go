@@ -777,6 +777,8 @@ func TestStringMasksKeysQuotedValuesUserFlagsAndWebhooks(t *testing.T) {
 		{"user flag escaped space", `curl -u admin:hello\ world x`, "curl -u [REDACTED] x"},
 		{"long user flag escaped space", `curl --user admin:hello\ world x`, "curl --user [REDACTED] x"},
 		{"user flag escaped quote", `curl -u admin:pa\"ss x`, "curl -u [REDACTED] x"},
+		{"user flag escaped apostrophe", `curl -u 'admin:it'\''s a secret' x`, "curl -u [REDACTED] x"},
+		{"user flag escaped apostrophe after the colon", `curl -u admin:'it'\''s a secret' x`, "curl -u [REDACTED] x"},
 		{"domain user", `tool -u DOMAIN\user:pass x`, "tool -u [REDACTED] x"},
 		{"assignment escaped space", `API_TOKEN=hello\ world x`, "API_TOKEN=[REDACTED] x"},
 		{"user flag in a cluster", "curl -su admin:hunter2 x", "curl -su [REDACTED] x"},
