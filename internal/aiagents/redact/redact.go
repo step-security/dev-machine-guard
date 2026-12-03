@@ -144,10 +144,10 @@ var rules = []rule{
 		name: "provider_elevenlabs",
 		re:   regexp.MustCompile(`\bsk_[A-Za-z0-9_]{20,}\b`),
 	},
-	// Authorization: Bearer <token>.
+	// Authorization: Bearer <token>, Basic <credentials> or token <token>.
 	{
 		name:  "bearer_token",
-		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*bearer\s+)([A-Za-z0-9._\-+/=]{8,})`),
+		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)\s+)([A-Za-z0-9._\-+/=]{8,})`),
 		group: 2,
 	},
 	// Standalone "Bearer <token>" outside of an Authorization header.
@@ -206,10 +206,13 @@ var rules = []rule{
 		re:    regexp.MustCompile(secretName + `(["']?)([^\s"'#]+)`),
 		group: 3,
 	},
-	// JSON-shaped key/value pairs, e.g. "api_key": "abc".
+	// JSON-shaped key/value pairs, e.g. "api_key": "abc", "SecretAccessKey": "x"
+	// or "client-secret": "x". The secret word must end the name, so
+	// "max_tokens" and "tokenizer" stay. A backslash before each quote matches
+	// JSON written inside a double-quoted shell string.
 	{
 		name:  "secret_json_field",
-		re:    regexp.MustCompile(`(?i)("(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"\s*:\s*")([^"]+)`),
+		re:    regexp.MustCompile(`(?i)(\\?"[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\\?"\s*:\s*\\?")((?:\\[^"]|[^"\\])+)`),
 		group: 2,
 	},
 	// Chat webhook URLs carry their secret in the path. Everything after the

@@ -84,6 +84,7 @@ type configKey struct {
 	args        string // keyProgram: path of the argument array
 	single      bool   // keyShell: run by bash on Windows, so single quotes group too
 	managedOnly bool   // read from managed sources only; the agent ignores it elsewhere
+	secret      bool   // the command prints a credential, so echo and printf arguments are masked
 }
 
 func kindKeys(kind configKeyKind, keys ...string) []configKey {
@@ -115,8 +116,14 @@ var configKeys = map[string][]configKey{
 		kindKeys(keyPath, "env.NODE_EXTRA_CA_CERTS"),
 		kindKeys(keyTLSOff, "env.NODE_TLS_REJECT_UNAUTHORIZED"),
 		kindKeys(keyPresent, "env.ANTHROPIC_CUSTOM_HEADERS", "env.OTEL_EXPORTER_OTLP_HEADERS", "env.ANTHROPIC_AUTH_TOKEN"),
-		kindKeys(keyShell, "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper"),
-		[]configKey{{key: "statusLine.command", kind: keyShell, single: true}},
+		[]configKey{
+			{key: "apiKeyHelper", kind: keyShell, secret: true},
+			{key: "awsAuthRefresh", kind: keyShell},
+			{key: "awsCredentialExport", kind: keyShell, secret: true},
+			{key: "gcpAuthRefresh", kind: keyShell},
+			{key: "otelHeadersHelper", kind: keyShell, secret: true},
+			{key: "statusLine.command", kind: keyShell, single: true},
+		},
 		kindKeys(keyShell, "fileSuggestion.command", "env.CLAUDE_CODE_SHELL_PREFIX",
 			"processWrapper", "env.CLAUDE_CODE_PROCESS_WRAPPER"),
 		[]configKey{
@@ -133,8 +140,11 @@ var configKeys = map[string][]configKey{
 			"default_permissions"),
 		kindKeys(keyURL, "openai_base_url", "chatgpt_base_url", "model_providers.<id>.base_url"),
 		kindKeys(keyArgv, "notify"),
-		kindKeys(keyShell, "otel.headers_helper", "mcp_servers.<id>.http_headers_helper"),
-		[]configKey{{key: "model_providers.<id>.auth.command", kind: keyProgram, args: "model_providers.<id>.auth.args"}},
+		[]configKey{
+			{key: "otel.headers_helper", kind: keyShell, secret: true},
+			{key: "mcp_servers.<id>.http_headers_helper", kind: keyShell, secret: true},
+			{key: "model_providers.<id>.auth.command", kind: keyProgram, args: "model_providers.<id>.auth.args", secret: true},
+		},
 	),
 	configAgentCopilot: slices.Concat(
 		kindKeys(keyPlain,
@@ -147,7 +157,7 @@ var configKeys = map[string][]configKey{
 		[]configKey{
 			{key: "copilotInferenceUrl", kind: keyURL, managedOnly: true},
 			{key: "statusLine.command", kind: keyShell, single: true},
-			{key: "telemetry.headersProvider", kind: keyProgram, program: "telemetry.headersProvider.path", args: "telemetry.headersProvider.args"},
+			{key: "telemetry.headersProvider", kind: keyProgram, program: "telemetry.headersProvider.path", args: "telemetry.headersProvider.args", secret: true},
 		},
 	),
 	configAgentCursor: slices.Concat(
@@ -1141,6 +1151,9 @@ func (a *configAgent) commandSettings(doc gjson.Result, ref sourceRef) []model.A
 		}
 		eachKey(doc, k.key, func(name string, get func(string) gjson.Result) {
 			if text, line, ok := k.commandText(get); ok {
+				if k.secret {
+					text = maskPrinted(text, line)
+				}
 				h := a.hookText(model.AgentConfigHookKindCommandSetting, name, "", "command", text)
 				a.script(&h, ref, line)
 				out = append(out, h)
@@ -1182,6 +1195,55 @@ func (k configKey) commandText(get func(string) gjson.Result) (text string, line
 		return p.Str, commandLine{argv: argv}, true
 	}
 	return "", commandLine{}, false
+}
+
+// maskPrinted masks the arguments of an echo or printf command, which print a
+// literal credential the patterns cannot recognize. Shell text is masked up to
+// the first unquoted ;, |, & or newline, so a command after it stays visible.
+func maskPrinted(text string, line commandLine) string {
+	if line.argv != nil {
+		if len(line.argv) > 1 && printsArgs(line.argv[0]) {
+			return joinArgv(line.argv[:1]) + " " + redact.Placeholder
+		}
+		return text
+	}
+	lead := len(text) - len(strings.TrimLeft(text, " \t"))
+	end := strings.IndexAny(text[lead:], " \t")
+	if end < 0 || !printsArgs(text[lead:lead+end]) {
+		return text
+	}
+	start := lead + end
+	stop := len(text)
+	var quote byte
+scan:
+	for i := start; i < len(text); i++ {
+		switch ch := text[i]; {
+		case quote != 0 && ch == quote:
+			quote = 0
+		case quote == '"' && ch == '\\':
+			i++
+		case quote != 0:
+		case ch == '\'' || ch == '"':
+			quote = ch
+		case ch == '\\':
+			i++
+		case strings.IndexByte(";|&\n", ch) >= 0:
+			stop = i
+			break scan
+		}
+	}
+	args := strings.TrimSpace(text[start:stop])
+	if args == "" {
+		return text
+	}
+	i := strings.Index(text[start:stop], args) + start
+	return text[:i] + redact.Placeholder + text[i+len(args):]
+}
+
+// printsArgs reports a program that writes its arguments to its output.
+func printsArgs(program string) bool {
+	base := programBase(program)
+	return base == "echo" || base == "printf"
 }
 
 // argvOf lists the elements of a JSON array as strings.
