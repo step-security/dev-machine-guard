@@ -1,10 +1,12 @@
 {
   "agent_config": {
-    "repositories_scanned": 2,
+    "projects_found": 3,
+    "projects_scanned": 2,
     "agents": [
       {
         "agent": "claude-code",
-        "truncated": false,
+        "partial_scan": false,
+        "partial_scan_reasons": [],
         "sources": [
           {
             "scope": "managed",
@@ -121,6 +123,62 @@
             "state": "read",
             "settings": [
               {
+                "key": "permissions.allow",
+                "values": [
+                  "Bash(npm run task00)",
+                  "Bash(npm run task01)",
+                  "Bash(npm run task02)",
+                  "Bash(npm run task03)",
+                  "Bash(npm run task04)",
+                  "Bash(npm run task05)",
+                  "Bash(npm run task06)",
+                  "Bash(npm run task07)",
+                  "Bash(npm run task08)",
+                  "Bash(npm run task09)",
+                  "Bash(npm run task10)",
+                  "Bash(npm run task11)",
+                  "Bash(npm run task12)",
+                  "Bash(npm run task13)",
+                  "Bash(npm run task14)",
+                  "Bash(npm run task15)",
+                  "Bash(npm run task16)",
+                  "Bash(npm run task17)",
+                  "Bash(npm run task18)",
+                  "Bash(npm run task19)",
+                  "Bash(npm run task20)",
+                  "Bash(npm run task21)",
+                  "Bash(npm run task22)",
+                  "Bash(npm run task23)",
+                  "Bash(npm run task24)",
+                  "Bash(npm run task25)",
+                  "Bash(npm run task26)",
+                  "Bash(npm run task27)",
+                  "Bash(npm run task28)",
+                  "Bash(npm run task29)",
+                  "Bash(npm run task30)",
+                  "Bash(npm run task31)",
+                  "Bash(npm run task32)",
+                  "Bash(npm run task33)",
+                  "Bash(npm run task34)",
+                  "Bash(npm run task35)",
+                  "Bash(npm run task36)",
+                  "Bash(npm run task37)",
+                  "Bash(npm run task38)",
+                  "Bash(npm run task39)",
+                  "Bash(npm run task40)",
+                  "Bash(npm run task41)",
+                  "Bash(npm run task42)",
+                  "Bash(npm run task43)",
+                  "Bash(npm run task44)",
+                  "Bash(npm run task45)",
+                  "Bash(npm run task46)",
+                  "Bash(npm run task47)",
+                  "Bash(npm run task48)",
+                  "Bash(npm run task49)"
+                ],
+                "values_cut": true
+              },
+              {
                 "key": "permissions.deny",
                 "values": [
                   "Bash(curl *)"
@@ -136,12 +194,21 @@
                 "command_sha256": "31f5a6be5b69f3fa1051c887e85130f686034ea06414dc4a18fb41e14ce5357b"
               }
             ]
+          },
+          {
+            "scope": "project",
+            "channel": "file",
+            "path": "~/src/widgets/.claude/settings.local.json",
+            "state": "unreadable",
+            "settings": [],
+            "hooks": []
           }
         ]
       },
       {
         "agent": "codex",
-        "truncated": false,
+        "partial_scan": false,
+        "partial_scan_reasons": [],
         "sources": [
           {
             "scope": "managed",
@@ -196,7 +263,10 @@
       },
       {
         "agent": "cursor",
-        "truncated": true,
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "size_limit"
+        ],
         "sources": [
           {
             "scope": "user",
@@ -256,12 +326,19 @@
       },
       {
         "agent": "gemini-cli",
-        "truncated": false,
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "time_limit"
+        ],
         "sources": []
       },
       {
         "agent": "github-copilot",
-        "truncated": false,
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "project_limit",
+          "time_limit"
+        ],
         "sources": [
           {
             "scope": "managed",

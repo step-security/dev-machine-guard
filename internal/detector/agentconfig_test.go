@@ -108,7 +108,7 @@ func sourceAt(t *testing.T, a model.AgentConfig, path string) model.AgentConfigS
 }
 
 func hookOf(event, matcher, handlerType, text string) model.AgentConfigHook {
-	display, _ := cutUTF8(text, maxConfigTextBytes)
+	display := cutUTF8(text, maxConfigTextBytes)
 	return model.AgentConfigHook{Event: event, Matcher: matcher, HandlerType: handlerType, CommandDisplay: display, CommandSHA256: sha256Hex([]byte(text))}
 }
 
@@ -414,7 +414,7 @@ func TestAgentConfig_WindowsRegistry(t *testing.T) {
 		f.m.SetCommand(fmt.Sprintf("\n%s\n    %s    %s    %s\n", key, name, typ, data), "", 0, "reg", "query", key, "/v", name)
 	}
 	regQuery(`HKLM\Software\Policies\Microsoft\VSCode`, "ChatHooks", "REG_BINARY", "01")
-	wantSources(t, agentOf(t, f.run(t), "github-copilot"))
+	wantSources(t, agentOf(t, f.run(t), "github-copilot"), `managed windows_registry HKLM\Software\Policies\Microsoft\VSCode\ChatHooks unreadable`)
 }
 
 func TestAgentConfig_CodexRequirementsPath(t *testing.T) {
@@ -461,6 +461,17 @@ func TestAgentConfig_HookText(t *testing.T) {
 		{"empty text", `{"type": "prompt"}`, "prompt", ""},
 		{"empty mcp", `{"type": "mcp_tool"}`, "mcp_tool", ""},
 		{"long query", `{"type": "http", "url": "https://example.com/hook?q=` + strings.Repeat("a", 5000) + `#f"}`, "http", "https://example.com/hook"},
+		{"exec form", `{"command": "node", "args": ["/x/a.js"]}`, "command", "node /x/a.js"},
+		{"exec form other args", `{"command": "node", "args": ["/x/b.js"]}`, "command", "node /x/b.js"},
+		{"exec form no args", `{"command": "my tool", "args": []}`, "command", "'my tool'"},
+		{"exec form spaced args", `{"command": "node", "args": ["a b", "--k=v w"]}`, "command", "node 'a b' --k='v w'"},
+		{"exec form and shell field", `{"command": "node", "args": ["a.js"], "bash": "b.sh"}`, "command", "node a.js\nb.sh"},
+		{"args with empty command", `{"command": "", "args": ["x"], "bash": "b.sh"}`, "command", "b.sh"},
+		{"args with no command", `{"args": ["x"], "bash": "b.sh"}`, "command", "b.sh"},
+		{"args with number command", `{"command": 7, "args": ["x"]}`, "command", "7"},
+		{"unknown exec form", `{"type": "script", "command": "run", "args": ["a b"]}`, "script", "run 'a b'"},
+		{"unknown args url fallback", `{"type": "script", "command": "", "args": ["x"], "url": "https://example.com/h?k=1"}`, "script", "https://example.com/h"},
+		{"unknown args prompt fallback", `{"type": "script", "args": ["x"], "prompt": "p"}`, "script", "p"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -475,15 +486,18 @@ func TestAgentConfig_HookText(t *testing.T) {
 			}
 		})
 	}
-	long := strings.Repeat("x", 40)
-	if got, cut := normalizeHandlerType(long); len(got) != 32 || !cut {
-		t.Errorf("40-byte type = %q cut=%v", got, cut)
+	if got := normalizeHandlerType(strings.Repeat("x", 40)); len(got) != 32 {
+		t.Errorf("40-byte type = %q", got)
 	}
 
 	f := newConfigFixture(model.PlatformLinux)
 	f.fs.addFile(testHome+"/.cursor/hooks.json", `{"hooks": {"E": [{"matcher": "Read"}, {}, {"matcher": "Edit(/Users/testuser/src/**)", "command": "c"}, {"matcher": "token=`+fakeToken+`", "command": "d"}]}}`)
 	f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"matcher": "x", "hooks": [{}, {"command": "c"}]}]}}`)
+	f.fs.addFile(testHome+"/.gemini/settings.json", `{"hooks": {"E": [{"hooks": [{"type": "command", "command": "node", "args": ["a b"]}]}]}}`)
 	scan := f.run(t)
+	if got := agentOf(t, scan, "gemini-cli").Sources[0].Hooks; len(got) != 1 || got[0] != hookOf("E", "", "command", "node 'a b'") {
+		t.Errorf("gemini exec form = %+v", got)
+	}
 	if got := agentOf(t, scan, "cursor").Sources[0].Hooks; len(got) != 2 || got[0] != hookOf("E", "Edit(~/src/**)", "command", "c") || strings.Contains(got[1].Matcher, "FAKE") {
 		t.Errorf("flat hooks = %+v", got)
 	}
@@ -583,20 +597,32 @@ func TestAgentConfig_Values(t *testing.T) {
 }
 
 func TestAgentConfig_Caps(t *testing.T) {
-	t.Run("hooks and values", func(t *testing.T) {
+	t.Run("hooks", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
-		var handlers, rules []string
+		var handlers []string
 		for i := range 120 {
 			handlers = append(handlers, fmt.Sprintf(`{"command": "c%d"}`, i))
 		}
+		f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [`+strings.Join(handlers, ",")+`]}]}}`)
+		a := agentOf(t, f.run(t), "claude-code")
+		if len(a.Sources[0].Hooks) != 100 {
+			t.Errorf("hooks=%d", len(a.Sources[0].Hooks))
+		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
+	})
+	t.Run("values", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		var rules []string
 		for i := range 60 {
 			rules = append(rules, fmt.Sprintf(`"Bash(r%d)"`, i))
 		}
-		f.fs.addFile(testHome+"/.claude/settings.json", `{"permissions": {"allow": [`+strings.Join(rules, ",")+`]}, "hooks": {"E": [{"hooks": [`+strings.Join(handlers, ",")+`]}]}}`)
+		f.fs.addFile(testHome+"/.claude/settings.json", `{"permissions": {"allow": [`+strings.Join(rules, ",")+`], "deny": ["Bash(rm)"]}}`)
 		a := agentOf(t, f.run(t), "claude-code")
-		if !a.Truncated || len(a.Sources[0].Hooks) != 100 || len(a.Sources[0].Settings[0].Values) != 50 {
-			t.Errorf("truncated=%v hooks=%d values=%d", a.Truncated, len(a.Sources[0].Hooks), len(a.Sources[0].Settings[0].Values))
+		allow, deny := a.Sources[0].Settings[0], a.Sources[0].Settings[1]
+		if len(allow.Values) != 50 || !allow.ValuesCut || allow.Values[49] != "Bash(r49)" || deny.ValuesCut {
+			t.Errorf("allow=%d cut=%v deny cut=%v", len(allow.Values), allow.ValuesCut, deny.ValuesCut)
 		}
+		wantPartial(t, a)
 	})
 	t.Run("hook cap empties a project source", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
@@ -604,15 +630,14 @@ func TestAgentConfig_Caps(t *testing.T) {
 		for i := range 100 {
 			handlers = append(handlers, fmt.Sprintf(`{"command": "c%d"}`, i))
 		}
-		project := filepath.Join(testHome, "p")
-		f.projects = []string{project}
+		project, broken := filepath.Join(testHome, "p"), filepath.Join(testHome, "q")
+		f.projects = []string{project, broken}
 		f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [`+strings.Join(handlers, ",")+`]}]}}`)
 		f.fs.addFile(project+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [{"command": "late"}]}]}}`)
+		f.fs.addFile(broken+"/.claude/settings.json", `{broken`)
 		a := agentOf(t, f.run(t), "claude-code")
-		wantSources(t, a, "user file ~/.claude/settings.json read")
-		if !a.Truncated {
-			t.Error("truncated not set")
-		}
+		wantSources(t, a, "user file ~/.claude/settings.json read", "project file ~/q/.claude/settings.json unreadable")
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
 	})
 	t.Run("sources", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
@@ -622,9 +647,27 @@ func TestAgentConfig_Caps(t *testing.T) {
 			f.fs.addFile(p+"/.gemini/settings.json", `{"hooksConfig": {"enabled": true}}`)
 		}
 		a := agentOf(t, f.run(t), "gemini-cli")
-		if !a.Truncated || len(a.Sources) != 250 || a.Sources[249].Path != "~/r/p249/.gemini/settings.json" {
-			t.Errorf("truncated=%v sources=%d last=%s", a.Truncated, len(a.Sources), a.Sources[len(a.Sources)-1].Path)
+		if len(a.Sources) != 250 || a.Sources[249].Path != "~/r/p249/.gemini/settings.json" {
+			t.Errorf("sources=%d last=%s", len(a.Sources), a.Sources[len(a.Sources)-1].Path)
 		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
+	})
+	t.Run("sources without hooks go first", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		for i := range 260 {
+			p := filepath.Join(testHome, "r", fmt.Sprintf("p%03d", i))
+			f.projects = append(f.projects, p)
+			content := `{"hooksConfig": {"enabled": true}}`
+			if i >= 250 {
+				content = `{"hooks": {"E": [{"hooks": [{"command": "c"}]}]}}`
+			}
+			f.fs.addFile(p+"/.gemini/settings.json", content)
+		}
+		a := agentOf(t, f.run(t), "gemini-cli")
+		if len(a.Sources) != 250 || a.Sources[239].Path != "~/r/p239/.gemini/settings.json" || a.Sources[249].Path != "~/r/p259/.gemini/settings.json" {
+			t.Errorf("sources=%d at 239=%s last=%s", len(a.Sources), a.Sources[239].Path, a.Sources[len(a.Sources)-1].Path)
+		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
 	})
 	t.Run("size", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
@@ -640,9 +683,28 @@ func TestAgentConfig_Caps(t *testing.T) {
 		}
 		a := agentOf(t, f.run(t), "gemini-cli")
 		data, _ := json.Marshal(a)
-		if !a.Truncated || len(data) > maxConfigAgentBytes || len(a.Sources) == 0 || len(a.Sources) == 60 {
-			t.Errorf("truncated=%v bytes=%d sources=%d", a.Truncated, len(data), len(a.Sources))
+		if len(data) > maxConfigAgentBytes || len(a.Sources) == 0 || len(a.Sources) == 60 {
+			t.Errorf("bytes=%d sources=%d", len(data), len(a.Sources))
 		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
+	})
+	t.Run("size keeps the source with hooks", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		big := strings.Repeat("y", 250)
+		for i := range 60 {
+			p := filepath.Join(testHome, "r", fmt.Sprintf("p%02d", i))
+			f.projects = append(f.projects, p)
+			hooks := ""
+			if i == 59 {
+				hooks = `"hooks": {"E": [{"hooks": [{"command": "c"}]}]}, `
+			}
+			f.fs.addFile(p+"/.gemini/settings.json", `{`+hooks+`"tools": {"allowed": [`+strings.Repeat(`"`+big+`",`, 49)+`"x"]}}`)
+		}
+		a := agentOf(t, f.run(t), "gemini-cli")
+		if last := a.Sources[len(a.Sources)-1]; last.Path != "~/r/p59/.gemini/settings.json" || len(last.Hooks) != 1 || len(a.Sources) == 60 {
+			t.Errorf("sources=%d last=%+v", len(a.Sources), last)
+		}
+		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
 	})
 	t.Run("field cuts", func(t *testing.T) {
 		tests := []struct{ name, file string }{
@@ -655,18 +717,18 @@ func TestAgentConfig_Caps(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newConfigFixture(model.PlatformLinux)
 				f.fs.addFile(testHome+"/.claude/settings.json", tc.file)
-				if a := agentOf(t, f.run(t), "claude-code"); !a.Truncated {
-					t.Errorf("truncated not set: %+v", a)
-				}
+				wantPartial(t, agentOf(t, f.run(t), "claude-code"))
 			})
 		}
 		f := newConfigFixture(model.PlatformLinux)
 		deep := filepath.Join(testHome, strings.Repeat("d", 1100))
 		f.projects = []string{deep}
 		f.fs.addFile(deep+"/.gemini/settings.json", `{"hooksConfig": {"enabled": true}}`)
-		if a := agentOf(t, f.run(t), "gemini-cli"); !a.Truncated || len(a.Sources[0].Path) != maxConfigPathBytes {
-			t.Errorf("path cut: truncated=%v len=%d", a.Truncated, len(a.Sources[0].Path))
+		a := agentOf(t, f.run(t), "gemini-cli")
+		if len(a.Sources[0].Path) != maxConfigPathBytes {
+			t.Errorf("path cut: len=%d", len(a.Sources[0].Path))
 		}
+		wantPartial(t, a)
 	})
 	t.Run("multibyte display cut hashes the full text", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
@@ -674,9 +736,10 @@ func TestAgentConfig_Caps(t *testing.T) {
 		f.fs.addFile(testHome+"/.claude/settings.json", `{"hooks": {"E": [{"hooks": [{"command": "`+text+`"}]}]}}`)
 		a := agentOf(t, f.run(t), "claude-code")
 		h := a.Sources[0].Hooks[0]
-		if h.CommandDisplay != strings.Repeat("a", 255) || h.CommandSHA256 != sha256Hex([]byte(text)) || !a.Truncated {
-			t.Errorf("display=%d bytes hash=%s truncated=%v", len(h.CommandDisplay), h.CommandSHA256, a.Truncated)
+		if h.CommandDisplay != strings.Repeat("a", 255) || h.CommandSHA256 != sha256Hex([]byte(text)) {
+			t.Errorf("display=%d bytes hash=%s", len(h.CommandDisplay), h.CommandSHA256)
 		}
+		wantPartial(t, a)
 	})
 }
 
@@ -699,12 +762,51 @@ func TestAgentConfig_UnreadableAndListings(t *testing.T) {
 	f.fs.commit()
 	scan := f.scan(t, &listFailMock{f.m, failing})
 
-	wantSources(t, agentOf(t, scan, "claude-code"), "user file ~/.claude/settings.json unreadable")
+	wantSources(t, agentOf(t, scan, "claude-code"),
+		"user file ~/.claude/settings.json unreadable", "project file ~/repos/widgets/.claude/settings.json unreadable")
 	wantSources(t, agentOf(t, scan, "gemini-cli"), "user file ~/.gemini/settings.json unreadable")
 	wantSources(t, agentOf(t, scan, "github-copilot"))
 	if src := agentOf(t, scan, "claude-code").Sources[0]; src.Settings == nil || src.Hooks == nil {
 		t.Errorf("unreadable lists must be [], got %+v", src)
 	}
+}
+
+// A VS Code source or profile that exists but cannot be read is reported
+// unreadable; a missing one adds nothing. A profile with no values is an empty
+// document.
+func TestAgentConfig_UnreadableVSCodeAndProfiles(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.detected = map[string]bool{"github-copilot": true}
+	vscode := testHome + "/.config/Code/User"
+	f.fs.addFile(vscode+"/settings.json", `{"chat.useHooks": `)
+	f.fs.mkdir(vscode + "/profiles/dir/settings.json")
+	f.fs.addFileBytes(vscode+"/profiles/large/settings.json", make([]byte, maxJSONConfigBytes+1))
+	f.fs.mkdir(vscode + "/profiles/missing")
+	f.fs.addFile(vscode+"/profiles/other/settings.json", `{"editor.fontSize": 12}`)
+	f.fs.addFile("/etc/vscode/policy.json", `[1]`)
+	wantSources(t, agentOf(t, f.run(t), "github-copilot"),
+		"managed file /etc/vscode/policy.json unreadable",
+		"user file ~/.config/Code/User/profiles/dir/settings.json unreadable",
+		"user file ~/.config/Code/User/profiles/large/settings.json unreadable",
+		"user file ~/.config/Code/User/settings.json unreadable",
+	)
+
+	f = newConfigFixture(model.PlatformDarwin)
+	f.fs.addFile(prefsMac+"/com.microsoft.VSCode.plist", "not a plist")
+	f.plist(t, prefsMac+"/testuser/com.microsoft.VSCode.plist", map[string]any{})
+	f.plist(t, prefsMac+"/com.github.copilot.plist", map[string]any{})
+	a := agentOf(t, f.run(t), "github-copilot")
+	wantSources(t, a,
+		"managed macos_profile "+prefsMac+"/com.github.copilot.plist read",
+		"managed macos_profile "+prefsMac+"/com.microsoft.VSCode.plist unreadable",
+	)
+	if got := a.Sources[0]; len(got.Settings)+len(got.Hooks) != 0 {
+		t.Errorf("empty dict = %+v", got)
+	}
+
+	f = newConfigFixture(model.PlatformDarwin)
+	f.fs.addFile(prefsMac+"/com.anthropic.claudecode.plist", `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"></plist>`)
+	wantSources(t, agentOf(t, f.run(t), "claude-code"), "managed macos_profile "+prefsMac+"/com.anthropic.claudecode.plist read")
 }
 
 type listFailMock struct {
@@ -821,7 +923,7 @@ func TestAgentConfig_FromSkillsPhase(t *testing.T) {
 	if result.pendingPlugins == nil {
 		t.Fatal("pending plugin scan cleared")
 	}
-	if result.AgentConfig == nil || result.AgentConfig.RepositoriesScanned != 1 {
+	if result.AgentConfig == nil || result.AgentConfig.ProjectsScanned != 1 {
 		t.Fatalf("agent config = %+v", result.AgentConfig)
 	}
 	wantSources(t, agentOf(t, result.AgentConfig, "gemini-cli"), "project file ~/repos/widgets/.gemini/settings.json read")
@@ -911,7 +1013,7 @@ func TestAgentConfig_SettingsOnlyReposLeaveSkillsAlone(t *testing.T) {
 	if base.plugins != more.plugins {
 		t.Errorf("plugins changed:\n%s\n%s", base.plugins, more.plugins)
 	}
-	if more.config == nil || more.config.RepositoriesScanned != 5 {
+	if more.config == nil || more.config.ProjectsScanned != 5 {
 		t.Fatalf("agent config = %+v", more.config)
 	}
 	wantSources(t, agentOf(t, more.config, "claude-code"),
@@ -919,9 +1021,7 @@ func TestAgentConfig_SettingsOnlyReposLeaveSkillsAlone(t *testing.T) {
 	wantSources(t, agentOf(t, more.config, "codex"), "project file ~/repos/cfg-b/.codex/config.toml read")
 	wantSources(t, agentOf(t, more.config, "github-copilot"), "project file ~/repos/cfg-c/.github/hooks/a.json read")
 	for _, a := range more.config.Agents {
-		if a.Truncated {
-			t.Errorf("%s truncated with no cut", a.Agent)
-		}
+		wantPartial(t, a)
 	}
 }
 
@@ -944,14 +1044,12 @@ func TestAgentConfig_CutSkillsProjectKeepsSettings(t *testing.T) {
 	d := NewSkillsDetector(m)
 	result := d.DetectSkills(t.Context(), extra, []string{repos})
 	d.DetectAgentConfig(t.Context(), &result)
-	if result.AgentConfig == nil || result.AgentConfig.RepositoriesScanned != maxProjects+1 {
+	if result.AgentConfig == nil || result.AgentConfig.ProjectsScanned != maxProjects+1 {
 		t.Fatalf("agent config = %+v", result.AgentConfig)
 	}
 	claude := agentOf(t, result.AgentConfig, "claude-code")
 	wantSources(t, claude, "project file ~/repos/skilled/.claude/settings.json read")
-	if !claude.Truncated {
-		t.Error("truncated not set after the skills list was cut")
-	}
+	wantPartial(t, claude, model.AgentConfigPartialProjectLimit)
 }
 
 func stripDurations(t *testing.T, data []byte) string {
@@ -998,8 +1096,8 @@ func TestAgentConfig_SettingsOnlyRepoOutsideHome(t *testing.T) {
 	wantSources(t, agentOf(t, result.AgentConfig, "cursor"), "project file /work/widgets/.cursor/hooks.json read")
 }
 
-// A cut project list still reports, with every agent marked truncated.
-func TestAgentConfig_ProjectCapMarksTruncated(t *testing.T) {
+// A cut project list still reports, with every agent marked partial.
+func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 	t.Run("skills list", func(t *testing.T) {
 		m, fs := newPluginMock()
 		m.SetHomeDir(testHome)
@@ -1017,7 +1115,7 @@ func TestAgentConfig_ProjectCapMarksTruncated(t *testing.T) {
 		d := NewSkillsDetector(m)
 		result := d.DetectSkills(t.Context(), nil, nil)
 		d.DetectAgentConfig(t.Context(), &result)
-		assertAllTruncated(t, result.AgentConfig, maxProjects)
+		assertAllProjectLimited(t, result.AgentConfig, maxProjects)
 	})
 	t.Run("settings-only list", func(t *testing.T) {
 		m, fs := newPluginMock()
@@ -1034,19 +1132,26 @@ func TestAgentConfig_ProjectCapMarksTruncated(t *testing.T) {
 		if result.Info.Truncated || result.Info.WalkRootsFound != 0 {
 			t.Errorf("skills info changed: %+v", result.Info)
 		}
-		assertAllTruncated(t, result.AgentConfig, maxProjects)
+		assertAllProjectLimited(t, result.AgentConfig, maxProjects)
 	})
 }
 
-func assertAllTruncated(t *testing.T, scan *model.AgentConfigScan, repos int) {
+func assertAllProjectLimited(t *testing.T, scan *model.AgentConfigScan, projects int) {
 	t.Helper()
-	if scan == nil || scan.RepositoriesScanned != repos || len(scan.Agents) < 2 {
+	if scan == nil || scan.ProjectsScanned != projects || len(scan.Agents) < 2 {
 		t.Fatalf("agent config = %+v", scan)
 	}
 	for _, a := range scan.Agents {
-		if !a.Truncated {
-			t.Errorf("%s not truncated", a.Agent)
-		}
+		wantPartial(t, a, model.AgentConfigPartialProjectLimit)
+	}
+}
+
+// wantPartial checks the partial flag and its reasons; no reason means the
+// agent is complete.
+func wantPartial(t *testing.T, a model.AgentConfig, reasons ...string) {
+	t.Helper()
+	if a.PartialScan != (len(reasons) > 0) || !reflect.DeepEqual(a.PartialScanReasons, append([]string{}, reasons...)) {
+		t.Errorf("%s partial=%v reasons=%q, want %q", a.Agent, a.PartialScan, a.PartialScanReasons, reasons)
 	}
 }
 
@@ -1148,18 +1253,19 @@ func TestAgentConfig_GuardedRoots(t *testing.T) {
 
 // The VS Code settings under ~/Library are read by their known paths even
 // though the guarded reader refuses that tree, and a symlinked settings file is
-// not followed into another protected folder or out of home.
+// not followed into another protected folder or out of home: it is reported
+// unreadable.
 func TestAgentConfig_VSCodeMacLibrary(t *testing.T) {
 	const content = `{"chat.useHooks": false}`
 	tests := []struct {
 		name   string
 		target func(home, outside string) string // symlink target; "" writes a plain file
-		want   bool
-		darwin bool // the protected tree exists on macOS only
+		want   string                            // source state
+		darwin bool                              // the protected tree exists on macOS only
 	}{
-		{"plain file", func(string, string) string { return "" }, true, false},
-		{"link into Documents", func(home, _ string) string { return filepath.Join(home, "Documents", "x.json") }, false, true},
-		{"link out of home", func(_, outside string) string { return filepath.Join(outside, "x.json") }, false, false},
+		{"plain file", func(string, string) string { return "" }, model.AgentConfigStateRead, false},
+		{"link into Documents", func(home, _ string) string { return filepath.Join(home, "Documents", "x.json") }, model.AgentConfigStateUnreadable, true},
+		{"link out of home", func(_, outside string) string { return filepath.Join(outside, "x.json") }, model.AgentConfigStateUnreadable, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1196,8 +1302,12 @@ func TestAgentConfig_VSCodeMacLibrary(t *testing.T) {
 			s := &pluginScan{d: d, ctx: t.Context(), home: home, goos: model.PlatformDarwin}
 			a := &configAgent{c: &configScan{s: s}, keys: configKeys[configAgentCopilot], out: model.AgentConfig{Sources: []model.AgentConfigSource{}}}
 			(&configScan{s: s}).vscodeSettings(a, s.vscodeReader(user), settings)
-			if got := len(a.out.Sources) == 1 && a.out.Sources[0].Settings[0].Value == "false"; got != tc.want {
-				t.Errorf("read = %v, want %v; sources = %+v", got, tc.want, a.out.Sources)
+			if len(a.out.Sources) != 1 || a.out.Sources[0].State != tc.want {
+				t.Fatalf("sources = %+v, want one %s", a.out.Sources, tc.want)
+			}
+			if got := a.out.Sources[0].Settings; tc.want == model.AgentConfigStateRead && (len(got) != 1 || got[0].Value != "false") ||
+				tc.want == model.AgentConfigStateUnreadable && len(got) != 0 {
+				t.Errorf("settings = %+v", got)
 			}
 		})
 	}

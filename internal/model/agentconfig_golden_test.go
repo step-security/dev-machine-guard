@@ -54,17 +54,27 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 	seen := map[string]bool{}
 	for _, a := range scan.Agents {
 		seen["agent:"+a.Agent] = true
-		if a.Truncated {
-			seen["truncated"] = true
+		if !a.PartialScan {
+			seen["complete"] = true
+		}
+		for _, r := range a.PartialScanReasons {
+			seen["reason:"+r] = true
+		}
+		if len(a.PartialScanReasons) > 1 {
+			seen["two reasons"] = true
 		}
 		if len(a.Sources) == 0 {
 			seen["no sources"] = true
 		}
 		for _, s := range a.Sources {
 			seen["scope:"+s.Scope], seen["channel:"+s.Channel], seen["state:"+s.State] = true, true, true
+			seen[s.Scope+" "+s.State] = true
 			for _, set := range s.Settings {
 				if set.Value == "" && len(set.Values) == 0 {
 					seen["key only"] = true
+				}
+				if set.ValuesCut {
+					seen["values cut"] = true
 				}
 			}
 			for _, h := range s.Hooks {
@@ -77,7 +87,9 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		"scope:" + AgentConfigScopeManaged, "scope:" + AgentConfigScopeUser, "scope:" + AgentConfigScopeProject,
 		"channel:" + AgentConfigChannelFile, "channel:" + AgentConfigChannelMacOSProfile, "channel:" + AgentConfigChannelWindowsRegistry,
 		"state:" + AgentConfigStateRead, "state:" + AgentConfigStateUnreadable,
-		"handler:command", "handler:http", "handler:prompt", "truncated", "no sources", "key only",
+		"handler:command", "handler:http", "handler:prompt", "no sources", "key only", "values cut",
+		"project " + AgentConfigStateUnreadable, "complete", "two reasons",
+		"reason:" + AgentConfigPartialProjectLimit, "reason:" + AgentConfigPartialSizeLimit, "reason:" + AgentConfigPartialTimeLimit,
 	} {
 		if !seen[want] {
 			t.Errorf("golden does not cover %s", want)
@@ -100,11 +112,24 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 	if loginRE.Match(raw) {
 		t.Error("golden holds a home folder")
 	}
+	if scan.ProjectsScanned > scan.ProjectsFound {
+		t.Errorf("projects scanned %d over found %d", scan.ProjectsScanned, scan.ProjectsFound)
+	}
+	reasons := []string{AgentConfigPartialProjectLimit, AgentConfigPartialSizeLimit, AgentConfigPartialTimeLimit}
 	rank := map[string]int{AgentConfigScopeManaged: 0, AgentConfigScopeUser: 1, AgentConfigScopeProject: 2}
 	if !slices.IsSortedFunc(scan.Agents, func(a, b AgentConfig) int { return strings.Compare(a.Agent, b.Agent) }) {
 		t.Error("agents not sorted")
 	}
 	for _, a := range scan.Agents {
+		if a.PartialScan != (len(a.PartialScanReasons) > 0) || !slices.IsSorted(a.PartialScanReasons) ||
+			len(slices.Compact(slices.Clone(a.PartialScanReasons))) != len(a.PartialScanReasons) {
+			t.Errorf("%s: partial=%v reasons=%q", a.Agent, a.PartialScan, a.PartialScanReasons)
+		}
+		for _, r := range a.PartialScanReasons {
+			if !slices.Contains(reasons, r) {
+				t.Errorf("%s: unknown reason %q", a.Agent, r)
+			}
+		}
 		hooks := 0
 		if len(a.Sources) > 250 {
 			t.Errorf("%s: %d sources", a.Agent, len(a.Sources))
@@ -123,7 +148,7 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 				t.Errorf("%s: unreadable source with content", a.Agent)
 			}
 			for _, set := range s.Settings {
-				if len(set.Value) > 256 || len(set.Values) > 50 {
+				if len(set.Value) > 256 || len(set.Values) > 50 || set.ValuesCut && len(set.Values) != 50 {
 					t.Errorf("%s: setting %s over the cap", a.Agent, set.Key)
 				}
 			}

@@ -26,12 +26,20 @@ const (
 	AgentConfigStateUnreadable = "unreadable"
 )
 
+// Partial scan reasons: why an agent's sources may be incomplete.
+const (
+	AgentConfigPartialProjectLimit = "project_limit" // project discovery or the project list was cut
+	AgentConfigPartialSizeLimit    = "size_limit"    // sources, hooks or encoded size over the cap
+	AgentConfigPartialTimeLimit    = "time_limit"    // the read budget ran out before every source was read
+)
+
 // AgentConfigScan lists, per AI coding agent, the settings sources found on
 // the device with the posture keys and hooks written in them. It reports file
 // contents only: it does not say whether a hook runs or which value applies.
 type AgentConfigScan struct {
-	RepositoriesScanned int           `json:"repositories_scanned"`
-	Agents              []AgentConfig `json:"agents"`
+	ProjectsFound   int           `json:"projects_found"`   // project folders found before the cap
+	ProjectsScanned int           `json:"projects_scanned"` // project folders read
+	Agents          []AgentConfig `json:"agents"`
 }
 
 // AgentCount is the number of agents reported; zero for a nil scan.
@@ -43,9 +51,10 @@ func (s *AgentConfigScan) AgentCount() int {
 }
 
 type AgentConfig struct {
-	Agent     string              `json:"agent"`
-	Truncated bool                `json:"truncated"`
-	Sources   []AgentConfigSource `json:"sources"`
+	Agent              string              `json:"agent"`
+	PartialScan        bool                `json:"partial_scan"`
+	PartialScanReasons []string            `json:"partial_scan_reasons"` // sorted; [] when not partial
+	Sources            []AgentConfigSource `json:"sources"`
 }
 
 type AgentConfigSource struct {
@@ -60,9 +69,10 @@ type AgentConfigSource struct {
 // AgentConfigSetting holds one allowlisted key as written. Scalars use Value;
 // lists and objects use Values.
 type AgentConfigSetting struct {
-	Key    string   `json:"key"`
-	Value  string   `json:"value,omitempty"`
-	Values []string `json:"values,omitempty"`
+	Key       string   `json:"key"`
+	Value     string   `json:"value,omitempty"`
+	Values    []string `json:"values,omitempty"`
+	ValuesCut bool     `json:"values_cut,omitempty"` // more than 50 entries; the rest are not sent
 }
 
 type AgentConfigHook struct {

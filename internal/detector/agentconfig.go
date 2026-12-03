@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -151,14 +153,19 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 		{configAgentGemini, c.gemini},
 		{configAgentCopilot, c.copilot},
 	}
-	scan := &model.AgentConfigScan{RepositoriesScanned: len(c.projects), Agents: []model.AgentConfig{}}
+	scan := &model.AgentConfigScan{ProjectsFound: len(c.projects), ProjectsScanned: len(c.projects), Agents: []model.AgentConfig{}}
 	for _, r := range readers {
 		a := &configAgent{c: c, out: model.AgentConfig{Agent: r.name, Sources: []model.AgentConfigSource{}}, keys: configKeys[r.name]}
 		r.read(a)
 		a.finalize()
+		reasons := []string{} // appended in sorted order
 		if s.projectsCut {
-			a.out.Truncated = true // project sources beyond the cut are missing
+			reasons = append(reasons, model.AgentConfigPartialProjectLimit) // project sources beyond the cut are missing
 		}
+		if a.sizeCut {
+			reasons = append(reasons, model.AgentConfigPartialSizeLimit)
+		}
+		a.out.PartialScan, a.out.PartialScanReasons = len(reasons) > 0, reasons
 		found := detected[r.name]
 		if r.name == configAgentCopilot && !found {
 			root := copilotConfigRoot(s.d.exec, s.home)
@@ -333,11 +340,14 @@ func (c *configScan) copilot(a *configAgent) {
 	default:
 		const policy = "/etc/vscode/policy.json"
 		data, absent, code := s.readMetadata(s.guarded(filepath.Dir(policy)), policy)
-		if !absent && code == "" {
-			if doc, ok := jsoncDoc(data); ok {
-				doc, ok = vscodePolicyDoc(doc)
-				a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelFile, policy, doc, ok, true)
+		if !absent {
+			doc, ok := gjson.Result{}, false
+			if code == "" {
+				if doc, ok = jsoncDoc(data); ok {
+					doc, ok = vscodePolicyDoc(doc)
+				}
 			}
+			a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelFile, policy, doc, ok, true)
 		}
 	}
 	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
@@ -399,21 +409,22 @@ func (c *configScan) copilotRegistry(a *configAgent) {
 }
 
 // vscodeSettings reads a VS Code settings file through ex, the reader from
-// vscodeReader. A VS Code file is reported only when it holds a listed key, so
-// a failure drops it.
+// vscodeReader. A missing file adds nothing; one that exists but is not a
+// regular file, is too large or cannot be read or parsed is unreadable.
 func (c *configScan) vscodeSettings(a *configAgent, ex executor.Executor, path string) {
 	if c.s.ctx.Err() != nil {
 		return
 	}
 	fi, err := ex.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxJSONConfigBytes {
+	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
-	data, err := ex.ReadFile(path)
-	if err != nil || len(data) > maxJSONConfigBytes {
-		return
+	doc, ok := gjson.Result{}, false
+	if err == nil && fi.Mode().IsRegular() && fi.Size() <= maxJSONConfigBytes {
+		if data, err := ex.ReadFile(path); err == nil && len(data) <= maxJSONConfigBytes {
+			doc, ok = jsoncDoc(data)
+		}
 	}
-	doc, ok := jsoncDoc(data)
 	a.add(model.AgentConfigScopeUser, model.AgentConfigChannelFile, path, doc, ok, true)
 }
 
@@ -462,14 +473,17 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 			continue
 		}
 		var m map[string]any
-		if code == "" {
-			if _, err := plist.Unmarshal(data, &m); err != nil {
-				m = nil
-			}
+		readable := code == ""
+		if readable {
+			_, err := plist.Unmarshal(data, &m)
+			readable = err == nil
 		}
-		if m == nil {
+		if !readable {
 			a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelMacOSProfile, f.wire, gjson.Result{}, false, vscode)
 			continue
+		}
+		if m == nil {
+			m = map[string]any{} // a plist with no root value
 		}
 		doc, ok, present := decode(m)
 		if present {
@@ -609,10 +623,11 @@ func jsonOrString(v string) any {
 
 // configAgent collects the sources of one agent.
 type configAgent struct {
-	c      *configScan
-	keys   []string
-	notify bool // Codex: top-level notify is a hook
-	out    model.AgentConfig
+	c       *configScan
+	keys    []string
+	notify  bool // Codex: top-level notify is a hook
+	sizeCut bool // a source or hook was dropped to fit a cap
+	out     model.AgentConfig
 }
 
 // file reads one settings file. A missing file adds nothing; one that exists
@@ -644,15 +659,12 @@ func (a *configAgent) registry(key, name string, vscode bool, decode func(string
 	a.add(model.AgentConfigScopeManaged, model.AgentConfigChannelWindowsRegistry, key+`\`+name, doc, ok, vscode)
 }
 
-// add records a source. Project and VS Code sources are kept only when they
-// hold a listed key (or, for projects, a hook); an unreadable one is dropped.
+// add records a source. A readable project or VS Code source is kept only when
+// it holds a listed key (or, for projects, a hook); an unreadable one is
+// always kept.
 func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vscode bool) {
-	selective := vscode || scope == model.AgentConfigScopeProject
-	if !ok && selective {
-		return
-	}
 	src := model.AgentConfigSource{
-		Scope: scope, Channel: channel, Path: a.cut(a.c.tilde(path), maxConfigPathBytes),
+		Scope: scope, Channel: channel, Path: cutUTF8(a.c.tilde(path), maxConfigPathBytes),
 		State: model.AgentConfigStateUnreadable, Settings: []model.AgentConfigSetting{}, Hooks: []model.AgentConfigHook{},
 	}
 	if ok {
@@ -662,7 +674,7 @@ func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vsc
 			src.Hooks = a.hooks(doc)
 		}
 	}
-	if selective && len(src.Settings) == 0 && len(src.Hooks) == 0 {
+	if ok && (vscode || scope == model.AgentConfigScopeProject) && len(src.Settings) == 0 && len(src.Hooks) == 0 {
 		return
 	}
 	a.out.Sources = append(a.out.Sources, src)
@@ -690,7 +702,7 @@ func (a *configAgent) settings(doc gjson.Result) []model.AgentConfigSetting {
 				}
 				return true
 			})
-			set.Values = a.values(values)
+			set.Values, set.ValuesCut = a.values(values)
 		case r.IsObject():
 			type entry struct{ k, v string }
 			var entries []entry
@@ -703,7 +715,7 @@ func (a *configAgent) settings(doc gjson.Result) []model.AgentConfigSetting {
 			for _, e := range entries {
 				values = append(values, e.k+"="+e.v)
 			}
-			set.Values = a.values(values)
+			set.Values, set.ValuesCut = a.values(values)
 		case r.Type == gjson.String:
 			set.Value = a.text(r.Str)
 		default:
@@ -714,31 +726,25 @@ func (a *configAgent) settings(doc gjson.Result) []model.AgentConfigSetting {
 	return out
 }
 
-func (a *configAgent) values(in []string) []string {
+// values sends the first maxConfigValues entries; cut reports that more were
+// written.
+func (a *configAgent) values(in []string) (out []string, cut bool) {
 	if len(in) == 0 {
-		return nil
+		return nil, false
 	}
 	if len(in) > maxConfigValues {
-		in, a.out.Truncated = in[:maxConfigValues], true
+		in, cut = in[:maxConfigValues], true
 	}
-	out := make([]string, 0, len(in))
+	out = make([]string, 0, len(in))
 	for _, v := range in {
 		out = append(out, a.text(v))
 	}
-	return out
+	return out, cut
 }
 
 // text is a value as sent: home folder to ~, secrets redacted, then cut.
 func (a *configAgent) text(v string) string {
-	return a.cut(redact.String(a.c.tilde(v)), maxConfigTextBytes)
-}
-
-func (a *configAgent) cut(v string, n int) string {
-	out, cut := cutUTF8(v, n)
-	if cut {
-		a.out.Truncated = true
-	}
-	return out
+	return cutUTF8(redact.String(a.c.tilde(v)), maxConfigTextBytes)
 }
 
 // hooks lists the hooks declared in doc in file order: hooks.<event>[] holds
@@ -772,14 +778,41 @@ func (a *configAgent) hooks(doc gjson.Result) []model.AgentConfigHook {
 		return true
 	})
 	if notify := doc.Get("notify"); a.notify && notify.IsArray() {
-		var argv []string
-		notify.ForEach(func(_, v gjson.Result) bool {
-			argv = append(argv, quoteArg(v.String()))
-			return true
-		})
-		out = append(out, a.hookText("notify", "", "command", strings.Join(argv, " ")))
+		out = append(out, a.hookText("notify", "", "command", joinArgv(argvOf(notify))))
 	}
 	return out
+}
+
+// argvOf lists the elements of a JSON array as strings.
+func argvOf(arr gjson.Result) []string {
+	var out []string
+	arr.ForEach(func(_, v gjson.Result) bool {
+		out = append(out, v.String())
+		return true
+	})
+	return out
+}
+
+// joinArgv joins an argument vector with quoteArg, so the text keeps the
+// boundaries of the arguments the program receives.
+func joinArgv(argv []string) string {
+	out := make([]string, len(argv))
+	for i, v := range argv {
+		out[i] = quoteArg(v)
+	}
+	return strings.Join(out, " ")
+}
+
+// commandText is a handler's command text. A non-empty command string with an
+// args array is exec form: the agent starts the program with those arguments
+// and no shell, so each argument is kept whole. Any other command is used as
+// written.
+func commandText(h gjson.Result) string {
+	cmd, args := h.Get("command"), h.Get("args")
+	if cmd.Type != gjson.String || cmd.Str == "" || !args.IsArray() {
+		return cmd.String()
+	}
+	return joinArgv(append([]string{cmd.Str}, argvOf(args)...))
 }
 
 // quoteArg single-quotes an argument that holds whitespace or a quote, so the
@@ -817,16 +850,17 @@ func isHookHandler(h gjson.Result) bool {
 }
 
 func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentConfigHook {
-	handlerType, cut := normalizeHandlerType(h.Get("type").String())
-	if cut {
-		a.out.Truncated = true
-	}
+	handlerType := normalizeHandlerType(h.Get("type").String())
 	var text string
 	switch handlerType {
 	case "command":
 		var parts []string
 		for _, f := range hookCommandFields {
-			if v := h.Get(f).String(); v != "" {
+			v := h.Get(f).String()
+			if f == "command" {
+				v = commandText(h)
+			}
+			if v != "" {
 				parts = append(parts, v)
 			}
 		}
@@ -840,7 +874,7 @@ func (a *configAgent) hook(event, matcher string, h gjson.Result) model.AgentCon
 	case "prompt", "agent":
 		text = h.Get("prompt").String()
 	default:
-		text = h.Get("command").String()
+		text = commandText(h)
 		if text == "" {
 			text = sanitizeLocation(urlBase(h.Get("url").String()))
 		}
@@ -860,16 +894,16 @@ func (a *configAgent) hookText(event, matcher, handlerType, text string) model.A
 		Event:          a.text(event),
 		Matcher:        a.text(matcher),
 		HandlerType:    handlerType,
-		CommandDisplay: a.cut(text, maxConfigTextBytes),
+		CommandDisplay: cutUTF8(text, maxConfigTextBytes),
 		CommandSHA256:  hex.EncodeToString(sum[:]),
 	}
 }
 
 // normalizeHandlerType normalizes a vendor handler type to [a-z0-9_]{1,32}, so a new
-// type is reported rather than rejected. cut reports a length cut.
-func normalizeHandlerType(t string) (string, bool) {
+// type is reported rather than rejected.
+func normalizeHandlerType(t string) string {
 	if t == "" {
-		return "command", false
+		return "command"
 	}
 	b := []byte(strings.ToLower(t))
 	for i, ch := range b {
@@ -877,14 +911,11 @@ func normalizeHandlerType(t string) (string, bool) {
 			b[i] = '_'
 		}
 	}
-	if len(b) > maxConfigHandlerBytes {
-		return string(b[:maxConfigHandlerBytes]), true
-	}
-	return string(b), false
+	return cutUTF8(string(b), maxConfigHandlerBytes)
 }
 
 // finalize orders the sources and applies the per-agent caps. Only project
-// sources are dropped; every cut marks the agent truncated.
+// sources are dropped; a dropped source or hook marks the agent size limited.
 func (a *configAgent) finalize() {
 	rank := map[string]int{model.AgentConfigScopeManaged: 0, model.AgentConfigScopeUser: 1, model.AgentConfigScopeProject: 2}
 	srcs := a.out.Sources
@@ -903,11 +934,12 @@ func (a *configAgent) finalize() {
 	kept := a.out.Sources[:0]
 	for _, src := range a.out.Sources {
 		if room := maxConfigHooks - hooks; len(src.Hooks) > room {
-			src.Hooks, a.out.Truncated = src.Hooks[:room], true
+			src.Hooks, a.sizeCut = src.Hooks[:room], true
 		}
 		hooks += len(src.Hooks)
-		if src.Scope == model.AgentConfigScopeProject && len(src.Hooks) == 0 && len(src.Settings) == 0 {
-			continue
+		if src.Scope == model.AgentConfigScopeProject && src.State == model.AgentConfigStateRead &&
+			len(src.Hooks) == 0 && len(src.Settings) == 0 {
+			continue // emptied by the hook cap
 		}
 		kept = append(kept, src)
 	}
@@ -916,15 +948,28 @@ func (a *configAgent) finalize() {
 	}
 }
 
+// dropLastProject removes the last project source without hooks, else the
+// last project source, so the hooks survive a cap longest.
 func (a *configAgent) dropLastProject() bool {
+	drop := -1
 	for i := len(a.out.Sources) - 1; i >= 0; i-- {
-		if a.out.Sources[i].Scope == model.AgentConfigScopeProject {
-			a.out.Sources = append(a.out.Sources[:i], a.out.Sources[i+1:]...)
-			a.out.Truncated = true
-			return true
+		src := a.out.Sources[i]
+		if src.Scope != model.AgentConfigScopeProject {
+			continue
+		}
+		if len(src.Hooks) == 0 {
+			drop = i
+			break
+		}
+		if drop < 0 {
+			drop = i
 		}
 	}
-	return false
+	if drop < 0 {
+		return false
+	}
+	a.out.Sources, a.sizeCut = slices.Delete(a.out.Sources, drop, drop+1), true
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,14 +1082,14 @@ func lowerASCII(ch byte) byte {
 }
 
 // cutUTF8 cuts v to at most n bytes on a rune boundary.
-func cutUTF8(v string, n int) (string, bool) {
+func cutUTF8(v string, n int) string {
 	if len(v) <= n {
-		return v, false
+		return v
 	}
 	for n > 0 && !utf8.RuneStart(v[n]) {
 		n--
 	}
-	return v[:n], true
+	return v[:n]
 }
 
 func compactJSON(raw string) string {
