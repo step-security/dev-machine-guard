@@ -289,8 +289,9 @@ var rules = []rule{
 		group: 2,
 	},
 	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`,
-	// `--proxy-user user:pass`, `-U user:pass` or after a curl short-flag
-	// cluster (`-su user:pass`, `-fsSLu user:pass`). A quoted segment continues
+	// `--proxy-user user:pass` or after a curl short-flag cluster
+	// (`-su user:pass`, `-fsSLu user:pass`). A bare `-U` is left alone: other
+	// tools use it for a user agent, a package file or a UUID. A quoted segment continues
 	// the value only at its start or right after the colon (`'a:b c'`,
 	// `a:"b c"`), so a quote that closes an enclosing `sh -c '...'` ends it;
 	// a single-quoted segment keeps the shell's escaped apostrophe
@@ -298,11 +299,12 @@ var rules = []rule{
 	// (`-u admin:hello\ world`).
 	// notUserCredential leaves values that are not user:password, so
 	// `git push -u origin`, `sort -u -t: x`, `date -u +%H:%M`,
-	// `tool -u https://x` and `python -u C:\x.py` stay;
+	// `tool -u https://x`, `python -u C:\x.py` and
+	// `docker run -u "$(id -u):$(id -g)"` stay;
 	// `docker run -u 1000:1000` is masked too.
 	{
 		name:  "cli_user_flag",
-		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-U[ \t]+|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'(?:[^']|'\\'')*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'(?:[^']|'\\'')*')?(?:\\.|[^\s"'\\])*)?)`),
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'(?:[^']|'\\'')*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'(?:[^']|'\\'')*')?(?:\\.|[^\s"'\\])*)?)`),
 		group: 3,
 		skip:  notUserCredential,
 	},
@@ -385,10 +387,12 @@ var (
 	schemePrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 	drivePrefix  = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 	attachedUser = regexp.MustCompile(`^[A-Za-z0-9._@%+$-]+:.`)
+	variablePair = regexp.MustCompile(`^\$(?:\w+|\{\w+\}):\$(?:\w+|\{\w+\})["']?$`)
 )
 
 // notUserCredential reports a user flag value that is not user:password: no
-// colon, another flag, a date format (+%H:%M), a URL or a Windows path. A
+// colon, another flag, a date format (+%H:%M), a URL, a Windows path, a
+// command substitution ($(id -u):$(id -g)) or two variables ($UID:$GID). A
 // value written straight after -u must also be a plain user name, a colon and
 // a password, so -url=https://x, -ut: and the -u in $(id -u):$(id -g) stay.
 func notUserCredential(before, v string) bool {
@@ -396,7 +400,9 @@ func notUserCredential(before, v string) bool {
 	if strings.HasSuffix(before, "-u") && !attachedUser.MatchString(v) {
 		return true
 	}
-	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") || schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
+	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") ||
+		strings.HasPrefix(v, "$(") || strings.HasPrefix(v, "`") || variablePair.MatchString(v) ||
+		schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
 }
 
 // Bytes is a convenience wrapper around String for []byte data.
