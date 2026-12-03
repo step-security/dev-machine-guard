@@ -1655,16 +1655,21 @@ func scriptCandidate(tokens []string) (path string, interpreted bool) {
 		}
 		return "", false
 	case "sh", "bash", "zsh", "dash":
-		return interpreterArg(args, true, func(t string) bool { return flagCluster(t, "c") },
-			"-o", "-O", "+o", "+O", "--rcfile", "--init-file")
+		return interpreterArg(args, true, func(t string) bool { return flagCluster(t, "c") }, "--rcfile", "--init-file")
 	case "python", "python3", "py":
 		return interpreterArg(args, false, func(t string) bool { return strings.HasPrefix(t, "-c") || strings.HasPrefix(t, "-m") },
 			"-W", "-X")
 	case "node", "deno", "bun":
 		var valued []string
-		if base == "node" {
-			valued = []string{"-r", "--require", "--import", "--loader", "--experimental-loader"}
-		} else if len(args) > 0 && args[0] == "run" {
+		switch base {
+		case "node":
+			valued = []string{"-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists"}
+		case "bun":
+			valued = []string{"-r", "--preload"}
+		case "deno":
+			valued = []string{"-c", "--config"}
+		}
+		if base != "node" && len(args) > 0 && args[0] == "run" {
 			args = args[1:]
 		}
 		return interpreterArg(args, false, func(t string) bool {
@@ -1679,18 +1684,19 @@ func scriptCandidate(tokens []string) (path string, interpreted bool) {
 
 // interpreterArg is the first argument that is not a flag, or none when a flag
 // that runs inline code comes first. A flag listed in valued, written as its
-// own token, takes the next token as its value. plus also reads +x tokens as
-// flags, as shells do.
-func interpreterArg(args []string, plus bool, inline func(string) bool, valued ...string) (string, bool) {
+// own token, takes the next token as its value. shell reads flags as shells
+// do: +x tokens are flags too, and a cluster ending in o or O (-o, -euo, +O)
+// takes the next token as its option name.
+func interpreterArg(args []string, shell bool, inline func(string) bool, valued ...string) (string, bool) {
 	for i := 0; i < len(args); i++ {
 		t := args[i]
-		if !strings.HasPrefix(t, "-") && !(plus && strings.HasPrefix(t, "+")) {
+		if !strings.HasPrefix(t, "-") && !(shell && strings.HasPrefix(t, "+")) {
 			return t, true
 		}
 		if inline(t) {
 			return "", false
 		}
-		if slices.Contains(valued, t) {
+		if slices.Contains(valued, t) || shell && len(t) > 1 && t[1] != '-' && strings.ContainsAny(t[len(t)-1:], "oO") {
 			i++
 		}
 	}
