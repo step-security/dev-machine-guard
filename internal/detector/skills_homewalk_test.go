@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -437,8 +438,78 @@ func TestDetect_HomeWalkPrunesOverlappingRoots(t *testing.T) {
 	}
 }
 
+// TestWalk_SettingsCandidates: the walk fills the skills and settings lists on
+// their own. A folder with both markers is on both lists, a full list does not
+// stop the walk while the other has room, and settingsCut reports a cut
+// settings list.
+func TestWalk_SettingsCandidates(t *testing.T) {
+	repos := filepath.Join(testHome, "repos")
+	var both, settings []string
+	for i := range 3 {
+		both = append(both, filepath.Join(repos, fmt.Sprintf("b%d", i)))
+		settings = append(settings, filepath.Join(repos, fmt.Sprintf("s%d", i)))
+	}
+	all := slices.Concat(both, settings)
+	tests := []struct {
+		name                               string
+		skillsCap, configCap, dirCap       int
+		unlistable                         bool
+		wantSkills, wantConfig             []string
+		wantCut, wantCapped, wantTruncated bool
+	}{
+		{name: "no cap", wantSkills: both, wantConfig: all},
+		{name: "skills cap", skillsCap: 2, wantSkills: both[:2], wantConfig: all, wantTruncated: true},
+		{name: "settings cap", configCap: 4, wantSkills: both, wantConfig: all[:4], wantCut: true},
+		{name: "both caps", skillsCap: 2, configCap: 4, wantSkills: both[:2], wantConfig: all[:4], wantCut: true, wantCapped: true, wantTruncated: true},
+		{name: "dir cap", dirCap: 6, wantSkills: both[:1], wantConfig: both[:1], wantCut: true, wantCapped: true, wantTruncated: true},
+		{name: "unlistable search root", unlistable: true, wantCut: true, wantTruncated: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origSkills, origConfig, origDirs := maxHomeWalkCandidates, maxConfigWalkCandidates, maxHomeWalkDirs
+			defer func() {
+				maxHomeWalkCandidates, maxConfigWalkCandidates, maxHomeWalkDirs = origSkills, origConfig, origDirs
+			}()
+			if tc.skillsCap > 0 {
+				maxHomeWalkCandidates = tc.skillsCap
+			}
+			if tc.configCap > 0 {
+				maxConfigWalkCandidates = tc.configCap
+			}
+			if tc.dirCap > 0 {
+				maxHomeWalkDirs = tc.dirCap
+			}
+			pm, fs := newPluginMock()
+			for _, p := range both {
+				fs.addSkill(filepath.Join(p, ".claude", "skills", "s"), "SKILL.md", validFrontmatter("s", "d"), nil)
+				fs.addFile(filepath.Join(p, ".claude", "settings.json"), "{}")
+			}
+			for _, p := range settings {
+				fs.addFile(filepath.Join(p, ".gemini", "settings.json"), "{}")
+			}
+			fs.commit()
+			m := &listFailMock{pluginMock: pm, fail: map[string]bool{repos: tc.unlistable}}
+			info, creds := &model.AgentSkillScanInfo{}, &credentials.ProjectCandidates{}
+			skills, config, cut := NewSkillsDetector(m).walkForProjectRoots(t.Context(), []string{repos}, info, creds)
+			if !slices.Equal(skills, tc.wantSkills) || !slices.Equal(config, tc.wantConfig) {
+				t.Errorf("skills = %v, settings = %v, want %v, %v", skills, config, tc.wantSkills, tc.wantConfig)
+			}
+			if cut != tc.wantCut || creds.Capped != tc.wantCapped || info.Truncated != tc.wantTruncated {
+				t.Errorf("settingsCut = %v, Capped = %v, Truncated = %v, want %v, %v, %v", cut, creds.Capped, info.Truncated, tc.wantCut, tc.wantCapped, tc.wantTruncated)
+			}
+			if info.WalkRootsFound != len(tc.wantSkills) {
+				t.Errorf("WalkRootsFound = %d, want %d", info.WalkRootsFound, len(tc.wantSkills))
+			}
+			if n := strings.Count(strings.Join(info.Errors, "\n"), "candidates truncated"); n != min(tc.skillsCap, 1) {
+				t.Errorf("candidate truncation errors = %d in %v", n, info.Errors)
+			}
+		})
+	}
+}
+
 // TestWalk_ConfigMarkers: a repository holding only agent settings or hook
-// files is discovered; symlinked or unlisted files are not markers.
+// files is discovered. A symlinked marker file matches by name; a symlinked
+// marker folder, a folder named like a marker file and an unlisted file do not.
 func TestWalk_ConfigMarkers(t *testing.T) {
 	cases := []struct {
 		marker, child, kind string
@@ -455,7 +526,9 @@ func TestWalk_ConfigMarkers(t *testing.T) {
 		{".gemini", "settings.json", "file", true},
 		{".github", "hooks", "dir", true},
 		{".github", "copilot", "dir", true},
-		{".claude", "settings.json", "symlink", false},
+		{".claude", "settings.json", "symlink", true},
+		{".claude", "settings.json", "linked marker", false},
+		{".github", "hooks", "symlink", false},
 		{".claude", "settings.json", "dir", false},
 		{".github", "copilot-instructions.md", "file", false},
 		{".github", "hooks", "file", false},
@@ -466,8 +539,14 @@ func TestWalk_ConfigMarkers(t *testing.T) {
 			m, fs := newSkillsMock()
 			project := filepath.Join(testHome, "repos", "settings-only")
 			root := filepath.Join(project, c.marker)
-			fs.mkdir(root)
+			if c.kind != "linked marker" {
+				fs.mkdir(root)
+			}
 			switch c.kind {
+			case "linked marker":
+				target := filepath.Join(testHome, "shared", c.marker)
+				fs.addFile(filepath.Join(target, c.child), "{}")
+				fs.addSymlink(root, target)
 			case "file":
 				fs.addFile(filepath.Join(root, c.child), "{}")
 			case "dir":

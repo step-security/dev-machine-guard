@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func (f *configFixture) scan(t *testing.T, exec executor.Executor) *model.AgentC
 	t.Helper()
 	f.fs.commit()
 	d := NewSkillsDetector(exec).WithConfigAgents(f.detected)
-	r := &SkillsResult{pendingPlugins: &pluginScan{d: d, home: f.home, goos: f.goos, projects: f.projects}}
+	r := &SkillsResult{pendingPlugins: &pluginScan{d: d, home: f.home, goos: f.goos, configProjects: f.projects, configProjectsFound: len(f.projects)}}
 	d.DetectAgentConfig(t.Context(), r)
 	return r.AgentConfig
 }
@@ -1013,7 +1014,7 @@ func TestAgentConfig_SettingsOnlyReposLeaveSkillsAlone(t *testing.T) {
 	if base.plugins != more.plugins {
 		t.Errorf("plugins changed:\n%s\n%s", base.plugins, more.plugins)
 	}
-	if more.config == nil || more.config.ProjectsScanned != 5 {
+	if more.config == nil || more.config.ProjectsFound != 4 || more.config.ProjectsScanned != 4 {
 		t.Fatalf("agent config = %+v", more.config)
 	}
 	wantSources(t, agentOf(t, more.config, "claude-code"),
@@ -1026,7 +1027,7 @@ func TestAgentConfig_SettingsOnlyReposLeaveSkillsAlone(t *testing.T) {
 }
 
 // A skills project cut from the skills list by package roots still has its
-// settings read.
+// settings read, and the skills cap does not mark the agent partial.
 func TestAgentConfig_CutSkillsProjectKeepsSettings(t *testing.T) {
 	m, fs := newPluginMock()
 	m.SetHomeDir(testHome)
@@ -1049,7 +1050,54 @@ func TestAgentConfig_CutSkillsProjectKeepsSettings(t *testing.T) {
 	}
 	claude := agentOf(t, result.AgentConfig, "claude-code")
 	wantSources(t, claude, "project file ~/repos/skilled/.claude/settings.json read")
-	wantPartial(t, claude, model.AgentConfigPartialProjectLimit)
+	wantPartial(t, claude)
+	if !result.Info.Truncated {
+		t.Error("skills list not cut")
+	}
+}
+
+// Project roots and usage come from the global config file Claude Code uses: a
+// non-empty .config.json in its config folder, else ~/.claude.json.
+func TestAgentConfig_ClaudeRegistryFile(t *testing.T) {
+	legacy := testHome + "/.claude/.config.json"
+	tests := []struct {
+		name, legacy string
+		want         string // registry file and project read; "" when the section is withheld
+	}{
+		{"config.json", `{"projects": {"/r/a": {}}}`, legacy},
+		{"empty config.json", "", testHome + "/.claude.json"},
+		{"corrupt config.json", `{"projects": `, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs := newPluginMock()
+			m.SetHomeDir(testHome)
+			m.SetGOOS(model.PlatformLinux)
+			fs.addFile(legacy, tc.legacy)
+			fs.addFile(testHome+"/.claude.json", `{"projects": {"/r/b": {}}}`)
+			for _, p := range []string{"/r/a", "/r/b"} {
+				fs.addFile(p+"/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
+			}
+			fs.commit()
+			d := NewSkillsDetector(m)
+			result := d.DetectSkills(t.Context(), nil, nil)
+			d.DetectAgentConfig(t.Context(), &result)
+			if tc.want == "" {
+				if result.AgentConfig != nil {
+					t.Error("section reported from a corrupt registry file")
+				}
+				return
+			}
+			project := map[string]string{legacy: "/r/a"}[tc.want]
+			if project == "" {
+				project = "/r/b"
+			}
+			wantSources(t, agentOf(t, result.AgentConfig, "claude-code"), "project file "+project+"/.claude/settings.json read")
+			if result.usage == nil || len(result.usage.Sources) != 1 || result.usage.Sources[0].SourcePath != tc.want {
+				t.Errorf("usage = %+v, want source %s", result.usage, tc.want)
+			}
+		})
+	}
 }
 
 func stripDurations(t *testing.T, data []byte) string {
@@ -1096,7 +1144,8 @@ func TestAgentConfig_SettingsOnlyRepoOutsideHome(t *testing.T) {
 	wantSources(t, agentOf(t, result.AgentConfig, "cursor"), "project file /work/widgets/.cursor/hooks.json read")
 }
 
-// A cut project list still reports, with every agent marked partial.
+// The settings list is cut by its own caps, which mark every agent partial.
+// The skills list cap does not.
 func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 	t.Run("skills list", func(t *testing.T) {
 		m, fs := newPluginMock()
@@ -1109,20 +1158,65 @@ func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 			registry = append(registry, fmt.Sprintf("%q: {}", p))
 		}
 		fs.addFile(testHome+"/.claude.json", `{"projects": {`+strings.Join(registry, ",")+`}}`)
-		fs.addFile("/r/p000/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
+		fs.addFile("/r/p200/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
 		fs.addFile(testHome+"/.codex/config.toml", `approval_policy = "never"`)
 		fs.commit()
 		d := NewSkillsDetector(m)
 		result := d.DetectSkills(t.Context(), nil, nil)
 		d.DetectAgentConfig(t.Context(), &result)
-		assertAllProjectLimited(t, result.AgentConfig, maxProjects)
+		scan := result.AgentConfig
+		if !result.Info.Truncated || scan == nil || scan.ProjectsFound != maxProjects+1 || scan.ProjectsScanned != maxProjects+1 {
+			t.Fatalf("skills cut = %v, agent config = %+v", result.Info.Truncated, scan)
+		}
+		wantSources(t, agentOf(t, scan, "claude-code"), "project file /r/p200/.claude/settings.json read")
+		for _, a := range scan.Agents {
+			wantPartial(t, a)
+		}
 	})
-	t.Run("settings-only list", func(t *testing.T) {
+	t.Run("settings list", func(t *testing.T) {
+		orig := maxConfigProjects
+		defer func() { maxConfigProjects = orig }()
+		maxConfigProjects = 3
 		m, fs := newPluginMock()
 		m.SetHomeDir(testHome)
 		m.SetGOOS(model.PlatformLinux)
-		for i := range maxProjects + 1 {
-			fs.addFile(fmt.Sprintf("/r/c%03d/.gemini/settings.json", i), `{"tools": {"sandbox": true}}`)
+		// Walk-found settings folders come first, then registered projects in
+		// sorted order. A folder found both ways counts once, and a folder in a
+		// protected tree is never counted.
+		for _, p := range []string{"/w/c1", "/w/c0"} {
+			fs.addFile(p+"/.gemini/settings.json", `{"tools": {"sandbox": true}}`)
+		}
+		registry := []string{`"/w/c0": {}`, fmt.Sprintf("%q: {}", testHome+"/Documents/widgets")}
+		fs.mkdir(testHome + "/Documents/widgets")
+		for i := range 4 {
+			p := fmt.Sprintf("/r/p%03d", i)
+			fs.addFile(p+"/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
+			registry = append(registry, fmt.Sprintf("%q: {}", p))
+		}
+		fs.addFile(testHome+"/.claude.json", `{"projects": {`+strings.Join(registry, ",")+`}}`)
+		fs.commit()
+		d := NewSkillsDetector(m).WithSkipper(tcc.New(testHome))
+		result := d.DetectSkills(t.Context(), nil, []string{"/w"})
+		d.DetectAgentConfig(t.Context(), &result)
+		scan := result.AgentConfig
+		if scan == nil || scan.ProjectsFound != 6 || scan.ProjectsScanned != 3 {
+			t.Fatalf("agent config = %+v", scan)
+		}
+		wantSources(t, agentOf(t, scan, "gemini-cli"), "project file /w/c0/.gemini/settings.json read", "project file /w/c1/.gemini/settings.json read")
+		wantSources(t, agentOf(t, scan, "claude-code"), "project file /r/p000/.claude/settings.json read")
+		for _, a := range scan.Agents {
+			wantPartial(t, a, model.AgentConfigPartialProjectLimit)
+		}
+	})
+	t.Run("settings walk candidates", func(t *testing.T) {
+		orig := maxConfigWalkCandidates
+		defer func() { maxConfigWalkCandidates = orig }()
+		maxConfigWalkCandidates = 2
+		m, fs := newPluginMock()
+		m.SetHomeDir(testHome)
+		m.SetGOOS(model.PlatformLinux)
+		for i := range 3 {
+			fs.addFile(fmt.Sprintf("/r/c%d/.gemini/settings.json", i), `{"tools": {"sandbox": true}}`)
 		}
 		fs.addFile(testHome+"/.codex/config.toml", `approval_policy = "never"`)
 		fs.commit()
@@ -1132,18 +1226,116 @@ func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 		if result.Info.Truncated || result.Info.WalkRootsFound != 0 {
 			t.Errorf("skills info changed: %+v", result.Info)
 		}
-		assertAllProjectLimited(t, result.AgentConfig, maxProjects)
+		scan := result.AgentConfig
+		if scan == nil || scan.ProjectsFound != 2 || scan.ProjectsScanned != 2 || len(scan.Agents) != 2 {
+			t.Fatalf("agent config = %+v", scan)
+		}
+		for _, a := range scan.Agents {
+			wantPartial(t, a, model.AgentConfigPartialProjectLimit)
+		}
 	})
 }
 
-func assertAllProjectLimited(t *testing.T, scan *model.AgentConfigScan, projects int) {
-	t.Helper()
-	if scan == nil || scan.ProjectsScanned != projects || len(scan.Agents) < 2 {
-		t.Fatalf("agent config = %+v", scan)
+// cutMock records the paths it stats and spends the reader budget while it
+// stats cut, as a deadline passing mid-read would.
+type cutMock struct {
+	*pluginMock
+	ps   *pluginScan
+	cut  string
+	read []string
+}
+
+func (m *cutMock) GuardedFiles(_ []string, _ func(string) string, _ int64) executor.Executor {
+	return m
+}
+
+func (m *cutMock) Stat(p string) (os.FileInfo, error) {
+	m.read = append(m.read, p)
+	if p == m.cut {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		m.ps.ctx = ctx
 	}
-	for _, a := range scan.Agents {
-		wantPartial(t, a, model.AgentConfigPartialProjectLimit)
+	return m.pluginMock.Stat(p)
+}
+
+// Managed and user sources of every agent are read before any project source,
+// and agents are read in a fixed order, so the budget running out marks only
+// the agents whose reads did not finish. A read cut by the deadline is not sent.
+func TestAgentConfig_TimeLimit(t *testing.T) {
+	repos := filepath.Join(testHome, "repos")
+	projects := []string{filepath.Join(repos, "p1"), filepath.Join(repos, "p2")}
+	all := []string{"claude-code", "codex", "cursor", "gemini-cli", "github-copilot"}
+	tests := []struct {
+		name, cut string
+		cutAgents []string       // agents marked time limited
+		sources   map[string]int // sources sent per agent
+	}{
+		{"no cut", "", nil, map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 3, "github-copilot": 3}},
+		{"gemini projects", filepath.Join(projects[0], ".gemini", "settings.json"), []string{"gemini-cli", "github-copilot"},
+			map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 1, "github-copilot": 1}},
+		{"before any read", filepath.Join(testHome, ".copilot"), all, map[string]int{}},
 	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigFixture(model.PlatformLinux)
+			f.fs.addFile(testHome+"/.claude/settings.json", `{"disableAllHooks": true}`)
+			f.fs.addFile(testHome+"/.codex/config.toml", `approval_policy = "never"`)
+			f.fs.addFile(testHome+"/.cursor/permissions.json", `{}`)
+			f.fs.addFile(testHome+"/.gemini/settings.json", `{"tools": {"sandbox": true}}`)
+			f.fs.addFile(testHome+"/.copilot/settings.json", `{"disableAllHooks": true}`)
+			for _, p := range projects {
+				f.fs.addFile(p+"/.claude/settings.json", `{"permissions": {"defaultMode": "plan"}}`)
+				f.fs.addFile(p+"/.codex/config.toml", `approval_policy = "never"`)
+				f.fs.addFile(p+"/.cursor/hooks.json", `{"hooks": {"E": [{"command": "c"}]}}`)
+				f.fs.addFile(p+"/.gemini/settings.json", `{"tools": {"sandbox": true}}`)
+				f.fs.addFile(p+"/.github/copilot/settings.json", `{"disableAllHooks": true}`)
+			}
+			f.fs.commit()
+			m := &cutMock{pluginMock: f.m, cut: tc.cut}
+			d := NewSkillsDetector(m).WithConfigAgents(map[string]bool{"cursor": true})
+			m.ps = &pluginScan{d: d, home: f.home, goos: f.goos, configProjects: projects, configProjectsFound: len(projects)}
+			r := &SkillsResult{pendingPlugins: m.ps}
+			d.DetectAgentConfig(t.Context(), r)
+			if r.AgentConfig == nil || len(r.AgentConfig.Agents) != len(all) {
+				t.Fatalf("agent config = %+v", r.AgentConfig)
+			}
+			for _, name := range all {
+				a := agentOf(t, r.AgentConfig, name)
+				if slices.Contains(tc.cutAgents, name) {
+					wantPartial(t, a, model.AgentConfigPartialTimeLimit)
+				} else {
+					wantPartial(t, a)
+				}
+				if len(a.Sources) != tc.sources[name] {
+					t.Errorf("%s sources = %q, want %d", name, sourceList(a), tc.sources[name])
+				}
+				for _, src := range a.Sources {
+					if src.State != model.AgentConfigStateRead {
+						t.Errorf("%s source %s is %s", name, src.Path, src.State)
+					}
+				}
+			}
+			firstProject := slices.IndexFunc(m.read, func(p string) bool { return strings.HasPrefix(p, repos+"/") })
+			for i, p := range m.read {
+				if i > firstProject && firstProject >= 0 && !strings.HasPrefix(p, repos+"/") {
+					t.Errorf("%s read after a project source", p)
+				}
+			}
+		})
+	}
+	t.Run("parent done", func(t *testing.T) {
+		f := newConfigFixture(model.PlatformLinux)
+		f.fs.addFile(testHome+"/.codex/config.toml", `approval_policy = "never"`)
+		f.fs.commit()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		d := NewSkillsDetector(f.m)
+		r := &SkillsResult{pendingPlugins: &pluginScan{d: d, home: f.home, goos: f.goos}}
+		if d.DetectAgentConfig(ctx, r); r.AgentConfig != nil {
+			t.Error("section reported after the phase deadline")
+		}
+	})
 }
 
 // wantPartial checks the partial flag and its reasons; no reason means the

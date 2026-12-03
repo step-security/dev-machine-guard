@@ -105,17 +105,20 @@ func ConfigAgents(tools []model.AITool, ides []model.IDE) map[string]bool {
 }
 
 // DetectAgentConfig reports the settings sources of each AI coding agent over
-// the project list the skills scan built. The section is left unset when that
-// list is unavailable, the user's environment cannot be read (overrides such as
-// COPILOT_HOME and XDG_CONFIG_HOME would fall back to their defaults), the
-// budget expires or the reader panics, so the backend keeps its stored state
-// instead of losing sources that still exist.
+// the agent settings project list the skills scan built. The section is left
+// unset when that list is unavailable, the user's environment cannot be read
+// (overrides such as COPILOT_HOME and XDG_CONFIG_HOME would fall back to their
+// defaults), the phase deadline passes or the reader panics, so the backend
+// keeps its stored state instead of losing sources that still exist. When only
+// the reader's own budget runs out, the section is sent and each agent whose
+// reads did not finish is marked time limited.
 func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsResult) {
 	s := result.pendingPlugins
 	if s == nil || s.projectsUnavailable || executor.UserEnvironmentError(s.d.exec) != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, agentConfigBudget)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, agentConfigBudget)
 	defer cancel()
 	s.ctx = ctx
 	defer func() {
@@ -124,11 +127,11 @@ func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsRe
 		}
 	}()
 	c := &configScan{
-		s: s, projects: slices.Concat(s.projects, s.configProjects),
+		s: s, projects: s.configProjects,
 		forms: homeForms(s.home, s.d.resolvePath(s.home), s.goos), fold: s.goos == model.PlatformWindows,
 	}
 	scan := c.run(d.configAgents)
-	if ctx.Err() != nil {
+	if parent.Err() != nil {
 		return
 	}
 	result.AgentConfig = scan
@@ -136,16 +139,19 @@ func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsRe
 
 type configScan struct {
 	s        *pluginScan
-	projects []string // skills projects, then settings-only projects
+	projects []string // the agent settings project list
 	forms    []string // home folder spellings, longest first
 	fold     bool     // Windows: ASCII case-insensitive, either slash
 }
 
+// run reads the managed and user sources of every agent first, then each
+// agent's project sources in a fixed agent order, so a budget cut loses only
+// project sources of the agents read last.
 func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 	s := c.s
 	readers := []struct {
 		name string
-		read func(*configAgent)
+		read func(*configAgent) func(project string)
 	}{
 		{configAgentClaude, c.claude},
 		{configAgentCodex, c.codex},
@@ -153,10 +159,33 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 		{configAgentGemini, c.gemini},
 		{configAgentCopilot, c.copilot},
 	}
-	scan := &model.AgentConfigScan{ProjectsFound: len(c.projects), ProjectsScanned: len(c.projects), Agents: []model.AgentConfig{}}
-	for _, r := range readers {
-		a := &configAgent{c: c, out: model.AgentConfig{Agent: r.name, Sources: []model.AgentConfigSource{}}, keys: configKeys[r.name]}
-		r.read(a)
+	agents := make([]*configAgent, len(readers))
+	found := make([]bool, len(readers))
+	for i, r := range readers {
+		agents[i] = &configAgent{c: c, out: model.AgentConfig{Agent: r.name, Sources: []model.AgentConfigSource{}}, keys: configKeys[r.name]}
+		found[i] = detected[r.name]
+		if r.name == configAgentCopilot && !found[i] {
+			// Before any read, so a spent budget cannot refuse it.
+			root := copilotConfigRoot(s.d.exec, s.home)
+			st, _, _ := s.stat(s.guarded(root), root)
+			found[i] = st == fileDir
+		}
+	}
+	projectReads := make([]func(string), len(readers))
+	for i, r := range readers {
+		projectReads[i] = r.read(agents[i])
+		agents[i].timeCut = s.ctx.Err() != nil // a global read may have been cut
+	}
+	scan := &model.AgentConfigScan{ProjectsFound: s.configProjectsFound, ProjectsScanned: len(c.projects), Agents: []model.AgentConfig{}}
+	for i, a := range agents {
+		for _, p := range c.projects {
+			if s.ctx.Err() != nil {
+				break
+			}
+			projectReads[i](p)
+		}
+		// A project never read, or a read that ran into the deadline.
+		a.timeCut = a.timeCut || len(c.projects) > 0 && s.ctx.Err() != nil
 		a.finalize()
 		reasons := []string{} // appended in sorted order
 		if s.projectsCut {
@@ -165,14 +194,11 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 		if a.sizeCut {
 			reasons = append(reasons, model.AgentConfigPartialSizeLimit)
 		}
-		a.out.PartialScan, a.out.PartialScanReasons = len(reasons) > 0, reasons
-		found := detected[r.name]
-		if r.name == configAgentCopilot && !found {
-			root := copilotConfigRoot(s.d.exec, s.home)
-			st, _, _ := s.stat(s.guarded(root), root)
-			found = st == fileDir
+		if a.timeCut {
+			reasons = append(reasons, model.AgentConfigPartialTimeLimit)
 		}
-		if found || len(a.out.Sources) > 0 {
+		a.out.PartialScan, a.out.PartialScanReasons = len(reasons) > 0, reasons
+		if found[i] || len(a.out.Sources) > 0 || a.timeCut {
 			scan.Agents = append(scan.Agents, a.out)
 		}
 	}
@@ -183,7 +209,7 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 // Sources per agent
 // ---------------------------------------------------------------------------
 
-func (c *configScan) claude(a *configAgent) {
+func (c *configScan) claude(a *configAgent) func(string) {
 	s := c.s
 	managed := s.managedSettingsPath()
 	dropIns := filepath.Join(filepath.Dir(managed), "managed-settings.d")
@@ -202,14 +228,14 @@ func (c *configScan) claude(a *configAgent) {
 		}
 	}
 	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
-	for _, p := range c.projects {
+	return func(p string) {
 		for _, name := range []string{"settings.json", "settings.local.json"} {
 			a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".claude", name), jsoncDoc)
 		}
 	}
 }
 
-func (c *configScan) codex(a *configAgent) {
+func (c *configScan) codex(a *configAgent) func(string) {
 	s := c.s
 	a.notify = true
 	home := filepath.Join(s.home, ".codex")
@@ -228,7 +254,7 @@ func (c *configScan) codex(a *configAgent) {
 	}
 	a.file(gd, model.AgentConfigScopeUser, filepath.Join(home, "config.toml"), tomlDoc)
 	a.file(gd, model.AgentConfigScopeUser, filepath.Join(home, "hooks.json"), jsoncDoc)
-	for _, p := range c.projects {
+	return func(p string) {
 		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".codex", "config.toml"), tomlDoc)
 		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".codex", "hooks.json"), jsoncDoc)
 	}
@@ -264,7 +290,7 @@ func localDrivePath(p string) bool {
 	return len(p) >= 3 && isASCIILetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }
 
-func (c *configScan) cursor(a *configAgent) {
+func (c *configScan) cursor(a *configAgent) func(string) {
 	s := c.s
 	var managedDir string
 	switch s.goos {
@@ -281,14 +307,14 @@ func (c *configScan) cursor(a *configAgent) {
 	for _, name := range []string{"hooks.json", "cli-config.json", "permissions.json", "sandbox.json"} {
 		a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, name), jsoncDoc)
 	}
-	for _, p := range c.projects {
+	return func(p string) {
 		for _, name := range []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"} {
 			a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".cursor", name), jsoncDoc)
 		}
 	}
 }
 
-func (c *configScan) gemini(a *configAgent) {
+func (c *configScan) gemini(a *configAgent) func(string) {
 	s := c.s
 	var managed string
 	switch s.goos {
@@ -303,12 +329,12 @@ func (c *configScan) gemini(a *configAgent) {
 	gd := s.guarded(root, filepath.Dir(managed))
 	a.file(gd, model.AgentConfigScopeManaged, managed, jsoncDoc)
 	a.file(gd, model.AgentConfigScopeUser, filepath.Join(root, "settings.json"), jsoncDoc)
-	for _, p := range c.projects {
+	return func(p string) {
 		a.file(gd, model.AgentConfigScopeProject, filepath.Join(p, ".gemini", "settings.json"), jsoncDoc)
 	}
 }
 
-func (c *configScan) copilot(a *configAgent) {
+func (c *configScan) copilot(a *configAgent) func(string) {
 	s := c.s
 	var managed, policyDir string
 	switch s.goos {
@@ -369,7 +395,7 @@ func (c *configScan) copilot(a *configAgent) {
 			c.vscodeSettings(a, ex, filepath.Join(userRoot, "profiles", name, "settings.json"))
 		}
 	}
-	for _, p := range c.projects {
+	return func(p string) {
 		for _, f := range c.jsonFiles(gd, filepath.Join(p, ".github", "hooks")) {
 			a.file(gd, model.AgentConfigScopeProject, f, jsoncDoc)
 		}
@@ -627,6 +653,7 @@ type configAgent struct {
 	keys    []string
 	notify  bool // Codex: top-level notify is a hook
 	sizeCut bool // a source or hook was dropped to fit a cap
+	timeCut bool // the budget ran out before every source was read
 	out     model.AgentConfig
 }
 
@@ -675,6 +702,12 @@ func (a *configAgent) add(scope, channel, path string, doc gjson.Result, ok, vsc
 		}
 	}
 	if ok && (vscode || scope == model.AgentConfigScopeProject) && len(src.Settings) == 0 && len(src.Hooks) == 0 {
+		return
+	}
+	// A read that ran into the deadline may be refused or incomplete, so it is
+	// not sent and the agent is marked time limited.
+	if a.c.s.ctx.Err() != nil {
+		a.timeCut = true
 		return
 	}
 	a.out.Sources = append(a.out.Sources, src)
