@@ -1112,7 +1112,7 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 		}
 	}
 	root := p.InstallPath
-	if p.SourcePath != "" && market != nil && market.obs.Source != nil && market.obs.Source.NativeKind == "directory" && market.seedRoot == "" {
+	if p.SourcePath != "" && market != nil && market.obs.Source != nil && market.obs.Source.Kind == model.PluginSourceLocal && market.seedRoot == "" {
 		root = p.SourcePath
 		if present := a.s.dirExists(a.gd, root); present == nil || !*present {
 			p.ComponentStatus = model.AgentScanStatusPartial

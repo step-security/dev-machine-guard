@@ -409,39 +409,61 @@ func TestCodexInstallationEvidence(t *testing.T) {
 	}
 }
 
+// A plugin from a local directory or file marketplace is read from its source
+// folder, not the install copy.
 func TestClaudeLocalSourceComponents(t *testing.T) {
-	m, fs := newPluginMock()
-	home := filepath.Join(testHome, ".claude")
-	m.SetEnv("CLAUDE_CONFIG_DIR", home)
-	cache := filepath.Join(home, "plugins/cache/company/test-plugin/1.0.0")
 	source := filepath.Join(testHome, "test-repo")
-	registry, err := json.Marshal(map[string]any{"version": 2, "plugins": map[string]any{"test-plugin@company": []map[string]string{{"scope": "user", "installPath": cache}}}})
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name, kind, path string
+		missing          bool
+	}{
+		{"directory", "directory", source, false},
+		{"file", "file", filepath.Join(source, claudeCatalogRel), false},
+		{"missing source folder", "file", filepath.Join(source, claudeCatalogRel), true},
 	}
-	fs.addFile(filepath.Join(home, "plugins/installed_plugins.json"), string(registry))
-	known, err := json.Marshal(map[string]any{"company": map[string]any{"source": map[string]string{"source": "directory", "path": source}, "installLocation": source}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fs.addFile(filepath.Join(home, "plugins/known_marketplaces.json"), string(known))
-	fs.addFile(filepath.Join(source, claudeCatalogRel), `{"name":"company","plugins":[{"name":"test-plugin","source":"./plugin"}]}`)
-	for _, root := range []string{cache, filepath.Join(source, "plugin")} {
-		fs.addFile(filepath.Join(root, claudeManifestRel), `{"name":"test-plugin"}`)
-	}
-	fs.addSkill(filepath.Join(cache, "skills/stale"), "SKILL.md", validFrontmatter("stale", "stale copy"), nil)
-	fs.addSkill(filepath.Join(source, "plugin/skills/current"), "SKILL.md", validFrontmatter("current", "current source"), nil)
-	fs.commit()
-	result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
-	if result.Plugins.PluginCount() != 1 {
-		t.Fatalf("plugins = %+v", result.Plugins)
-	}
-	p := result.Plugins.Contexts[0].Plugins[0]
-	if p.InstallPath != cache || p.SourcePath != filepath.Join(source, "plugin") {
-		t.Fatalf("lost locations: %+v", p)
-	}
-	if len(p.Components) != 1 || p.Components[0].Name != "current" || p.Components[0].RelativePath != "skills/current/SKILL.md" {
-		t.Fatalf("wrong source components: %+v", p.Components)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs := newPluginMock()
+			home := filepath.Join(testHome, ".claude")
+			m.SetEnv("CLAUDE_CONFIG_DIR", home)
+			cache := filepath.Join(home, "plugins/cache/company/test-plugin/1.0.0")
+			registry, err := json.Marshal(map[string]any{"version": 2, "plugins": map[string]any{"test-plugin@company": []map[string]string{{"scope": "user", "installPath": cache}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.addFile(filepath.Join(home, "plugins/installed_plugins.json"), string(registry))
+			known, err := json.Marshal(map[string]any{"company": map[string]any{"source": map[string]string{"source": tc.kind, "path": tc.path}, "installLocation": source}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.addFile(filepath.Join(home, "plugins/known_marketplaces.json"), string(known))
+			fs.addFile(filepath.Join(source, claudeCatalogRel), `{"name":"company","plugins":[{"name":"test-plugin","source":"./plugin"}]}`)
+			fs.addFile(filepath.Join(cache, claudeManifestRel), `{"name":"test-plugin"}`)
+			fs.addSkill(filepath.Join(cache, "skills/stale"), "SKILL.md", validFrontmatter("stale", "stale copy"), nil)
+			if !tc.missing {
+				fs.addFile(filepath.Join(source, "plugin", claudeManifestRel), `{"name":"test-plugin"}`)
+				fs.addSkill(filepath.Join(source, "plugin/skills/current"), "SKILL.md", validFrontmatter("current", "current source"), nil)
+			}
+			fs.commit()
+			result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
+			if result.Plugins.PluginCount() != 1 {
+				t.Fatalf("plugins = %+v", result.Plugins)
+			}
+			p := result.Plugins.Contexts[0].Plugins[0]
+			if p.InstallPath != cache || p.SourcePath != filepath.Join(source, "plugin") {
+				t.Fatalf("lost locations: %+v", p)
+			}
+			if tc.missing {
+				if p.ComponentStatus != model.AgentScanStatusPartial || len(p.Components) != 0 ||
+					!slices.ContainsFunc(p.Errors, func(e model.AgentScanError) bool { return e.Code == model.AgentScanErrReadFailed }) {
+					t.Fatalf("missing source folder: status %s, components %+v, errors %+v", p.ComponentStatus, p.Components, p.Errors)
+				}
+				return
+			}
+			if len(p.Components) != 1 || p.Components[0].Name != "current" || p.Components[0].RelativePath != "skills/current/SKILL.md" {
+				t.Fatalf("wrong source components: %+v", p.Components)
+			}
+		})
 	}
 }
 
