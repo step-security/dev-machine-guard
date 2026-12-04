@@ -16,6 +16,10 @@ package model
 // reference, a single-sign-on session — is not a finding, and neither is a file
 // this build could not interpret. The second travels as an error instead, so an
 // uninterpretable file cannot read as a clean one.
+//
+// The GitHub CLI's hosts file is the one exception: an account it declares with
+// no token in the file is a protected finding, because the token it signs in
+// with is in an OS store or no longer exists, and nothing here asks which.
 
 // Credential categories. The customer-facing grouping a finding rolls up to.
 const (
@@ -35,7 +39,8 @@ const (
 	// A usable secret in the clear.
 	CredentialProtectionPlaintext = "plaintext"
 	// Present but not usable as-is — passphrase-encrypted, hardware-backed, or
-	// otherwise wrapped.
+	// otherwise wrapped. For github_cli_hosts, an account is declared and its
+	// token is not in the file.
 	CredentialProtectionProtected = "protected"
 )
 
@@ -111,10 +116,19 @@ type CredentialScanInfo struct {
 
 // CredentialKinds partitions a finding's count by the owning tool's storage
 // schema. Other includes credentials whose purpose the schema does not establish.
+//
+// For github_cli_hosts the count is hosts, and kinds count each host's distinct
+// tokens by family, its expiring OAuth records, and its accounts declared with
+// no token in the file, so the sum is at least the count.
 type CredentialKinds struct {
-	APIKey      int `json:"api_key,omitzero"`
-	ToolAccount int `json:"tool_account,omitzero"`
-	Other       int `json:"other,omitzero"`
+	APIKey           int `json:"api_key,omitzero"`
+	ToolAccount      int `json:"tool_account,omitzero"`
+	Other            int `json:"other,omitzero"`
+	ClassicPAT       int `json:"classic_pat,omitzero"`
+	FineGrainedPAT   int `json:"fine_grained_pat,omitzero"`
+	OAuthAccessToken int `json:"oauth_access_token,omitzero"`
+	ExpiringOAuth    int `json:"expiring_oauth,omitzero"`
+	NotInFile        int `json:"not_in_file,omitzero"`
 }
 
 // CredentialFinding describes one credential location.
@@ -131,11 +145,13 @@ type CredentialFinding struct {
 	ResolvedLocation string `json:"resolved_location,omitempty"`
 
 	// How many credentials the location holds. Always at least one: a location
-	// with none produces no finding at all.
+	// with none produces no finding at all. For github_cli_hosts, the hosts
+	// with a token or a declared account.
 	Count int `json:"count"`
 
 	// The stored material in supported AI-tool files, independent of whether
-	// the tool currently uses it or the account has a paid subscription.
+	// the tool currently uses it or the account has a paid subscription, and
+	// the token families and declared accounts of the GitHub CLI's hosts file.
 	Kinds *CredentialKinds `json:"kinds,omitempty"`
 
 	Protection string `json:"protection"`

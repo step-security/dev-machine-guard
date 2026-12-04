@@ -374,7 +374,7 @@ func TestParsers_ByteOrderMarkChangesNothing(t *testing.T) {
 		{name: "line-oriented", body: "https://user:secret@example.com\n", parse: parseGitCredentials, want: obsPlain(1)},
 		{name: "netrc", body: "machine example.com login user password secret\n", parse: parseNetrc, want: obsPlain(1)},
 		{name: "npmrc", body: "//registry.example.com/:_authToken=value\n", parse: parseNPMRC, want: obsPlain(1)},
-		{name: "yaml host map", body: "github.com:\n    oauth_token: value\n", parse: parseGitHubCLIHosts, want: obsPlain(1)},
+		{name: "yaml host map", body: "github.com:\n    oauth_token: value\n", parse: func(b []byte) observation { return parseGitHubCLIHosts(b, false).observation }, want: obsPlain(1)},
 		{name: "whole-file token", body: "a-token\n", parse: parseVaultToken, want: obsPlain(1)},
 		{name: "json lines", body: `{"_id":"req_1","type":"Request","authentication":{"type":"bearer","token":"value"}}` + "\n", parse: parseInsomnia, want: obsPlain(1)},
 	}

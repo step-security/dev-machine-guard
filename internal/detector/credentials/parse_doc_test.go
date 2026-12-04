@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -89,24 +90,88 @@ func TestParseTerraformCredentials(t *testing.T) {
 	})
 }
 
-// TestParseGitHubCLIHosts counts only tokens written into the file. The usual
-// arrangement keeps the token in an OS keystore, which is not material in any
-// file this agent reads — and nothing here asks the CLI what it holds.
+// TestParseGitHubCLIHosts counts each host that holds a token or declares an
+// account. An account declared with no token in the file is a protected finding
+// counted under not_in_file, and nothing here asks the CLI or an OS store what
+// it holds.
 func TestParseGitHubCLIHosts(t *testing.T) {
-	runParseCases(t, parseGitHubCLIHosts, []parseCase{
-		{name: "inline token on the host", body: "example.invalid:\n    oauth_token: value\n    user: a-user\n", want: obsPlain(1)},
-		{name: "inline token on an account", body: "example.invalid:\n    users:\n        a-user:\n            oauth_token: value\n", want: obsPlain(1)},
+	classic := "ghp_" + strings.Repeat("a", 32) + "1234"
+	other := "ghp_" + strings.Repeat("e", 32) + "5555"
+	fine := "github_pat_" + strings.Repeat("b", 78) + "5678"
+	oauth := "gho_" + strings.Repeat("c", 32) + "9012"
+	access := "gho_" + strings.Repeat("f", 32) + "3456"
+	refresh := "ghr_" + strings.Repeat("d", 72)
+	classicHint := model.CredentialKeyFragment{CredentialType: "github_classic_pat", Prefix: "ghp_aaa", Suffix: "1234", Occurrences: 1}
+	otherHint := model.CredentialKeyFragment{CredentialType: "github_classic_pat", Prefix: "ghp_eee", Suffix: "5555", Occurrences: 1}
+	fineHint := model.CredentialKeyFragment{CredentialType: "github_fine_grained_pat", Prefix: "github_pat_bbb", Suffix: "5678", Occurrences: 1}
+	oauthHint := model.CredentialKeyFragment{CredentialType: "github_oauth_token", Prefix: "gho_ccc", Suffix: "9012", Occurrences: 1}
+	accessHint := model.CredentialKeyFragment{CredentialType: "github_oauth_token", Prefix: "gho_fff", Suffix: "3456", Occurrences: 1}
+	// active is the layout gh writes for a plaintext login: the token on the
+	// account and again on the host.
+	active := func(token string) string {
+		return "example.invalid:\n    users:\n        test-user:\n            oauth_token: " + token + "\n    user: test-user\n    oauth_token: " + token + "\n"
+	}
+	// record is an account whose login expires, holding the given record body.
+	record := func(body string) string {
+		return "example.invalid:\n    users:\n        test-user:\n            refreshable_oauth_token:" + body + "\n    user: test-user\n"
+	}
+	cases := []struct {
+		name  string
+		body  string
+		want  observation
+		kinds model.CredentialKinds
+		hints []model.CredentialKeyFragment
+	}{
+		// The active account's token is mirrored on the host, and counts once.
+		{name: "classic token", body: active(classic), want: obsPlain(1), kinds: model.CredentialKinds{ClassicPAT: 1}, hints: []model.CredentialKeyFragment{classicHint}},
+		{name: "fine-grained token", body: active(fine), want: obsPlain(1), kinds: model.CredentialKinds{FineGrainedPAT: 1}, hints: []model.CredentialKeyFragment{fineHint}},
+		{name: "OAuth token", body: active(oauth), want: obsPlain(1), kinds: model.CredentialKinds{OAuthAccessToken: 1}, hints: []model.CredentialKeyFragment{oauthHint}},
+		// Expiry fields are written quoted or not, and neither is read.
+		{name: "expiring record", body: record("\n                access_token: " + access + "\n                refresh_token: " + refresh + "\n                expires_at: \"2026-12-05T00:00:00Z\"\n                refresh_token_expires_at: 2026-12-05T00:00:00Z"), want: obsPlain(1), kinds: model.CredentialKinds{ExpiringOAuth: 1}, hints: []model.CredentialKeyFragment{accessHint}},
+		{name: "expiring record with only its refresh token", body: record("\n                refresh_token: " + refresh), want: obsPlain(1), kinds: model.CredentialKinds{ExpiringOAuth: 1}},
+		{name: "expiring record with an access token of no known shape", body: record("\n                access_token: value"), want: obsPlain(1), kinds: model.CredentialKinds{ExpiringOAuth: 1}},
+		{name: "a token and a record on one account count apart", body: "example.invalid:\n    users:\n        test-user:\n            oauth_token: " + oauth + "\n            refreshable_oauth_token:\n                access_token: " + access + "\n", want: obsPlain(1), kinds: model.CredentialKinds{OAuthAccessToken: 1, ExpiringOAuth: 1}, hints: []model.CredentialKeyFragment{oauthHint, accessHint}},
+		// A record with no token holds nothing, so the account is declared only.
+		{name: "record with only its expiry", body: record("\n                expires_at: \"2026-12-05T00:00:00Z\""), want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		{name: "empty record", body: record(" {}"), want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		{name: "null record", body: record(""), want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		// A login whose token went to an OS store leaves the account with no value.
+		{name: "account declared with its token in a store", body: "example.invalid:\n    users:\n        test-user:\n    git_protocol: https\n    user: test-user\n", want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		{name: "account with only its protocol", body: "example.invalid:\n    users:\n        test-user:\n            git_protocol: ssh\n", want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		// The layout before several accounts per host keeps its one account on the
+		// host.
+		{name: "inline token on the host", body: "example.invalid:\n    oauth_token: value\n    user: test-user\n", want: obsPlain(1), kinds: model.CredentialKinds{Other: 1}},
+		{name: "host account with its token in a store", body: "example.invalid:\n    user: test-user\n    git_protocol: ssh\n", want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		{name: "host account with an empty accounts map", body: "example.invalid:\n    user: test-user\n    users: {}\n", want: obsProt(1), kinds: model.CredentialKinds{NotInFile: 1}},
+		{name: "inline token on an account", body: "example.invalid:\n    users:\n        test-user:\n            oauth_token: value\n", want: obsPlain(1), kinds: model.CredentialKinds{Other: 1}},
 		// One host is one credential however many of its accounts carry a token.
-		{name: "several accounts on one host count once", body: "example.invalid:\n    users:\n        a-user:\n            oauth_token: one\n        b-user:\n            oauth_token: two\n", want: obsPlain(1)},
-		{name: "hosts count separately", body: "a.invalid:\n    oauth_token: one\nb.invalid:\n    oauth_token: two\n", want: obsPlain(2)},
-		{name: "keyring-backed host holds no material", body: "example.invalid:\n    user: a-user\n    git_protocol: ssh\n", want: obsNone},
-		{name: "accounts without tokens hold no material", body: "example.invalid:\n    users:\n        a-user:\n            git_protocol: ssh\n", want: obsNone},
+		{name: "several accounts on one host count once", body: "example.invalid:\n    users:\n        a-user:\n            oauth_token: one\n        b-user:\n            oauth_token: two\n", want: obsPlain(1), kinds: model.CredentialKinds{Other: 2}},
+		{name: "two classic tokens on one host", body: "example.invalid:\n    users:\n        a-user:\n            oauth_token: " + classic + "\n        b-user:\n            oauth_token: " + other + "\n", want: obsPlain(1), kinds: model.CredentialKinds{ClassicPAT: 2}, hints: []model.CredentialKeyFragment{classicHint, otherHint}},
+		{name: "a token beside a declared account", body: "example.invalid:\n    users:\n        a-user:\n            oauth_token: " + classic + "\n        b-user:\n", want: obsPlain(1), kinds: model.CredentialKinds{ClassicPAT: 1, NotInFile: 1}, hints: []model.CredentialKeyFragment{classicHint}},
+		{name: "hosts count separately", body: "a.invalid:\n    oauth_token: one\nb.invalid:\n    oauth_token: two\n", want: obsPlain(2), kinds: model.CredentialKinds{Other: 2}},
+		{name: "a token host beside a declared host", body: "a.invalid:\n    oauth_token: one\nb.invalid:\n    user: test-user\n", want: obsPlain(2), kinds: model.CredentialKinds{Other: 1, NotInFile: 1}},
+		// Only the whole form of a GitHub token is a family.
+		{name: "classic prefix of the wrong length", body: "example.invalid:\n    oauth_token: ghp_short\n", want: obsPlain(1), kinds: model.CredentialKinds{Other: 1}},
+		{name: "another provider's key", body: "example.invalid:\n    oauth_token: sk-or-v1-" + strings.Repeat("a", 64) + "\n", want: obsPlain(1), kinds: model.CredentialKinds{Other: 1}},
+		{name: "host with only its protocol", body: "example.invalid:\n    git_protocol: ssh\n", want: obsNone},
 		{name: "empty token is not material", body: "example.invalid:\n    oauth_token: \"\"\n", want: obsNone},
 		{name: "valid document with no hosts", body: "{}\n", want: obsNone},
 		{name: "blank file", body: "\n", want: obsNone},
 		{name: "malformed document", body: "example.invalid:\n  - this is a list where a map belongs\n", want: obsUnrec},
 		{name: "a root that is not a mapping", body: "null\n", want: obsUnrec},
-	})
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseGitHubCLIHosts([]byte(tt.body), true)
+			if got.observation != tt.want || got.Kinds != tt.kinds || !slices.Equal(got.Hints, tt.hints) || got.HintsDropped {
+				t.Fatalf("got %+v kinds=%+v hints=%+v; want %+v kinds=%+v hints=%+v", got.observation, got.Kinds, got.Hints, tt.want, tt.kinds, tt.hints)
+			}
+			off := parseGitHubCLIHosts([]byte(tt.body), false)
+			if off.observation != got.observation || off.Kinds != got.Kinds || len(off.Hints) != 0 {
+				t.Error("fragment opt-out changed the inventory or kept fragments")
+			}
+		})
+	}
 }
 
 func TestParseKubeconfig(t *testing.T) {
@@ -542,6 +607,9 @@ func TestAIToolCredentialParsers(t *testing.T) {
 		{name: "Copilot MCP", source: sourceCopilotCLIMCP, path: "/home/test-user/.copilot/mcp-config.json", body: `{"mcpServers":{"example":{"env":{"API_KEY":"` + key + `"}}}}`, count: 1, hints: 1},
 		{name: "Cursor MCP", source: sourceCursorMCP, path: "/home/test-user/.cursor/mcp.json", body: `{"mcpServers":{"example":{"env":{"API_KEY":"` + key + `"}}}}`, count: 1, hints: 1},
 		{name: "VS Code MCP", source: sourceVSCodeMCP, path: "/home/test-user/.config/Code/User/mcp.json", body: `{"servers":{"example":{"env":{"API_KEY":"` + key + `"}}}}`, count: 1, hints: 1},
+		// A GitHub OAuth token is a fragment family only in the GitHub CLI's file.
+		{name: "Codex API key slot holding a GitHub OAuth token", source: sourceCodex, path: "/home/test-user/.codex/auth.json", body: `{"OPENAI_API_KEY":"gho_` + strings.Repeat("c", 36) + `"}`, count: 1},
+		{name: "shared MCP GitHub OAuth token", source: sourceSharedMCPConfig, path: "/home/test-user/project/.mcp.json", body: `{"mcpServers":{"example":{"env":{"GITHUB_TOKEN":"gho_` + strings.Repeat("c", 36) + `"}}}}`, count: 1},
 		{name: "shared MCP", source: sourceSharedMCPConfig, path: "/home/test-user/project/.mcp.json", body: `{"mcpServers":{"example":{"env":{"API_KEY":"` + key + `"}}}}`, count: 1, hints: 1},
 		{name: "Hermes manual API key pool", source: sourceHermes, path: "/home/test-user/.hermes/auth.json", body: `{"credential_pool":{"openrouter":[{"source":"manual","auth_type":"api_key","access_token":"` + key + `"}]}}`, count: 1, hints: 1},
 		{name: "Hermes OAuth environment stays count only", source: sourceHermes, path: "/home/test-user/.hermes/.env", body: "CLAUDE_CODE_OAUTH_TOKEN=" + key, count: 1},
