@@ -436,8 +436,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		cancelScan()
 		if p == nil {
 			fmt.Fprintf(os.Stderr, "\n[cancel] received %s during the final upload, waiting for it\n", signalName(sig))
+			// runCtx is cancelled as soon as the scan body has returned,
+			// before Run's teardown joins the progress worker, so a slow
+			// progress post cannot make a finished upload look cut short.
 			select {
-			case <-sigHandlerDone:
+			case <-runCtx.Done():
 				return false
 			case <-flushCtx.Done():
 			}

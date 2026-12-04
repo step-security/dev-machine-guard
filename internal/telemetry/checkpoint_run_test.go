@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/cli"
 	"github.com/step-security/dev-machine-guard/internal/device"
@@ -33,8 +34,16 @@ type uploadBackend struct {
 	// hangSeq makes the S3 PUT of a partial upload with this checkpoint_seq
 	// hang until the client gives up. 0 hangs nothing.
 	hangSeq int
-	// statuses holds every run-status body posted, in order.
+	// statuses holds every run-status body posted, in order, each recorded
+	// once its response is about to be written.
 	statuses []runStatusBody
+	// onFinalPut, when set, runs as the S3 PUT of the final (non-partial)
+	// upload arrives; finalDelay then holds that PUT before it succeeds.
+	onFinalPut func()
+	finalDelay time.Duration
+	// progressDelay holds every progress run-status post (one carrying
+	// status_info); failedDelay holds every failed run-status post.
+	progressDelay, failedDelay time.Duration
 }
 
 func (b *uploadBackend) start(t *testing.T) {
@@ -64,7 +73,13 @@ func (b *uploadBackend) start(t *testing.T) {
 		if !fail {
 			b.payloads = append(b.payloads, p)
 		}
+		final := string(p["partial"]) != "true"
+		onFinal, finalDelay := b.onFinalPut, b.finalDelay
 		b.mu.Unlock()
+		if final && onFinal != nil {
+			onFinal()
+			time.Sleep(finalDelay)
+		}
 		if fail {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -82,6 +97,16 @@ func (b *uploadBackend) start(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/telemetry/run-status"):
 			var body runStatusBody
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			b.mu.Lock()
+			delay := b.progressDelay
+			if body.StatusInfo == nil {
+				delay = 0
+				if body.Status == runStatusFailed {
+					delay = b.failedDelay
+				}
+			}
+			b.mu.Unlock()
+			time.Sleep(delay)
 			b.mu.Lock()
 			b.statuses = append(b.statuses, body)
 			b.mu.Unlock()

@@ -255,6 +255,69 @@ func TestSignalFlushSkipsAPhaseThatHitItsBudget(t *testing.T) {
 	}
 }
 
+// withSignalDuringFinalUpload delivers sig as the final upload's PUT
+// arrives. The returned harness records the exit; unlike a real exit, the
+// stub returns, so Run returns too.
+func withSignalDuringFinalUpload(t *testing.T, b *uploadBackend, sig os.Signal) *signalHarness {
+	t.Helper()
+	h := &signalHarness{code: -1, exited: make(chan struct{})}
+	prevNotify, prevExit := notifySignals, exitProcess
+	t.Cleanup(func() { notifySignals, exitProcess = prevNotify, prevExit })
+	notifySignals = func(c chan<- os.Signal) func() {
+		h.mu.Lock()
+		h.ch = c
+		h.mu.Unlock()
+		return func() {}
+	}
+	exitProcess = func(code int) {
+		h.mu.Lock()
+		h.code, h.exitedAt = code, time.Now()
+		h.mu.Unlock()
+		close(h.exited)
+	}
+	var once sync.Once
+	b.onFinalPut = func() {
+		once.Do(func() {
+			h.mu.Lock()
+			h.sentAt = time.Now()
+			ch := h.ch
+			h.mu.Unlock()
+			ch <- sig
+		})
+	}
+	return h
+}
+
+// A signal during a final upload that succeeds within the wait never reports
+// the run cancelled, even when slow progress posts hold Run's teardown past
+// the wait: the scan ends normally.
+func TestSignalDuringSuccessfulFinalUploadIsNotCancelled(t *testing.T) {
+	withFastBackoff(t)
+	// Budget 2s: 1.6s after the margin, of which the wait gets 1.2s.
+	t.Setenv(model.EnvContainerFlushBudget, "2s")
+	b := &uploadBackend{finalDelay: 200 * time.Millisecond, progressDelay: 1500 * time.Millisecond}
+	b.start(t)
+	h := withSignalDuringFinalUpload(t, b, syscall.SIGTERM)
+	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
+	if err := scan.run(t); err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	h.mu.Lock()
+	code, sent := h.code, !h.sentAt.IsZero()
+	h.mu.Unlock()
+	if !sent {
+		t.Fatal("the signal was never sent")
+	}
+	if code != -1 {
+		t.Errorf("exit code %d, want no exit: the final upload succeeded", code)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if f := failedStatus(b.statuses); f != nil {
+		t.Errorf("failed run-status %+v after a successful final upload", f)
+	}
+}
+
 func TestFlushStatusReserve(t *testing.T) {
 	for total, want := range map[time.Duration]time.Duration{
 		4500 * time.Millisecond:  time.Second,
