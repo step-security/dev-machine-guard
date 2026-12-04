@@ -336,3 +336,33 @@ func TestRun_FailedCheckpointDoesNotFailTheScan(t *testing.T) {
 		}
 	}
 }
+
+// A phase that hits its budget may hold partial results, so no checkpoint
+// lists it; the phases before and after it that finished are listed. The
+// final upload still carries the phase's section, as before.
+func TestRun_CheckpointsSkipAPhaseThatHitItsBudget(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+	b := &uploadBackend{}
+	b.start(t)
+	if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ups := b.uploads()
+	if len(ups) < 2 {
+		t.Fatalf("got %d uploads, want checkpoints and the final", len(ups))
+	}
+	var last []string
+	for i, p := range ups[:len(ups)-1] {
+		last = sectionsOf(t, p)
+		if slices.Contains(last, "extension_scan") {
+			t.Errorf("checkpoint %d lists extension_scan, which hit its budget: %v", i, last)
+		}
+	}
+	if !slices.Contains(last, "ide_scan") || !slices.Contains(last, "ai_tools_scan") {
+		t.Errorf("last checkpoint sections %v, want ide_scan and ai_tools_scan", last)
+	}
+	if _, ok := ups[len(ups)-1]["ide_extensions"]; !ok {
+		t.Error("final upload lost ide_extensions")
+	}
+}

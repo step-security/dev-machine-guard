@@ -203,6 +203,58 @@ func TestCheckpointFailureDoesNotStopTheScan(t *testing.T) {
 	}
 }
 
+// A section whose phase was cut short by its budget, the scan deadline or a
+// cancel is never collected: no later checkpoint or flush lists it, and the
+// sections around it that finished still are.
+func TestCheckpointSkipsInterruptedSections(t *testing.T) {
+	clock := &manualClock{t: time.Unix(1_700_000_000, 0)}
+	c, sent := newTestCheckpointer(clock, checkpointCadence{max: 4}, nil)
+	c.interrupted = func(section string) bool { return section == "extension_scan" || section == "agent_plugins_scan" }
+	for _, name := range []string{"ide_scan", "extension_scan", "ai_tools_scan"} {
+		boundary(c, clock, time.Second, name)
+	}
+	filled := false
+	c.complete(context.Background(), func(*Payload) { filled = true }, "mcp_config_scan", "agent_plugins_scan")
+	if filled {
+		t.Error("a call naming an interrupted section was collected")
+	}
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d checkpoints, want 2 (no checkpoint for an interrupted section)", len(*sent))
+	}
+	if got := (*sent)[1].payload.CompletedSections; !slices.Equal(got, []string{"ide_scan", "ai_tools_scan"}) {
+		t.Errorf("checkpoint sections %v, want [ide_scan ai_tools_scan]", got)
+	}
+	if got := len(c.acc.IDEInstallations); got != 2 {
+		t.Errorf("accumulated %d section results, want 2", got)
+	}
+	p := c.flush("signal:SIGTERM")
+	if got := p.CompletedSections; !slices.Equal(got, []string{"ide_scan", "ai_tools_scan"}) {
+		t.Errorf("flush sections %v, want [ide_scan ai_tools_scan]", got)
+	}
+}
+
+// endPhase records a phase as interrupted when its own budget or a parent
+// deadline or cancel ended it, and not when it ran to its end.
+func TestEndPhaseRecordsInterruptedPhases(t *testing.T) {
+	tracker := NewPhaseTracker()
+	log := progress.NewNoop()
+	ctx, cancel := startPhase(context.Background(), tracker, "ide_scan")
+	endPhase(ctx, cancel, tracker, log, "ide_scan")
+	t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+	ctx, cancel = startPhase(context.Background(), tracker, "extension_scan")
+	<-ctx.Done()
+	endPhase(ctx, cancel, tracker, log, "extension_scan")
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	ctx, cancel = startPhase(parent, tracker, "ai_tools_scan")
+	endPhase(ctx, cancel, tracker, log, "ai_tools_scan")
+	for name, want := range map[string]bool{"ide_scan": false, "extension_scan": true, "ai_tools_scan": true} {
+		if got := tracker.wasInterrupted(name); got != want {
+			t.Errorf("%s: interrupted %v, want %v", name, got, want)
+		}
+	}
+}
+
 // A cancelled scan (deadline or shutdown) sends no checkpoint and uses no seq.
 func TestCheckpointSkippedOnCancelledScan(t *testing.T) {
 	clock := &manualClock{t: time.Unix(1_700_000_000, 0)}

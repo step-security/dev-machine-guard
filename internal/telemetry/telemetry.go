@@ -742,7 +742,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 				}
 				return err
 			},
-			flushOnly: !checkpointsAllowed(),
+			flushOnly:   !checkpointsAllowed(),
+			interrupted: tracker.wasInterrupted,
 		}
 		if cp.flushOnly {
 			log.Debug("checkpoints off for a later scan of the run; a signal uploads the completed sections")
@@ -1399,8 +1400,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	cp.complete(ctx, func(p *Payload) {
 		p.MCPConfigs = mcpConfigs
 		p.AgentPlugins = skillsResult.Plugins
-		// The plugins phase set each skill's usage; uploads from here on carry it.
-		p.AgentSkills = agentSkillsSection(skillsResult.Skills)
+		// The plugins phase set each skill's usage; uploads from here on carry
+		// it, unless the skills phase itself was cut short.
+		if !tracker.wasInterrupted("agent_skills_scan") {
+			p.AgentSkills = agentSkillsSection(skillsResult.Skills)
+		}
 	}, "mcp_config_scan", "agent_plugins_scan")
 
 	// Credential-location inventory — where this machine's developer tools keep

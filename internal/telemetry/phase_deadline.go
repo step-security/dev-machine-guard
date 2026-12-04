@@ -108,6 +108,12 @@ func startPhase(parent context.Context, tracker *PhaseTracker, name string) (con
 //	postPhase()
 func endPhase(phaseCtx context.Context, cancel context.CancelFunc,
 	tracker *PhaseTracker, log *progress.Logger, name string) {
+	// Read the outcome before cancel() below sets an error on every phase:
+	// a phase stopped by its budget, the scan deadline or a signal may hold
+	// partial results, so a checkpoint must not list it as complete.
+	if phaseCtx.Err() != nil {
+		tracker.markInterrupted(name)
+	}
 	if phaseCtx.Err() == context.DeadlineExceeded {
 		// Only reachable when the phase had a deadline, so hasDeadline is true
 		// and budget is the real value used to set the timeout.

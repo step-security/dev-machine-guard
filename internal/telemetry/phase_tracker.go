@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -94,6 +95,11 @@ type PhaseTracker struct {
 	now                func() time.Time     // wall clock; overridable for tests
 	awake              func() time.Duration // awake clock; nil derives it from now (tests)
 	cpuMs              func() int64         // overridable for tests
+
+	// interrupted names the phases whose context was cancelled or past its
+	// deadline when they ended (see endPhase), so their results may be cut
+	// short. It is not part of the wire format.
+	interrupted []string
 }
 
 // NewPhaseTracker constructs a tracker anchored at the current time.
@@ -184,6 +190,22 @@ func (t *PhaseTracker) finishLocked() (PhaseCompletion, bool) {
 	t.currentPhase = ""
 	t.currentPhaseDetail = ""
 	return pc, true
+}
+
+// markInterrupted records that phase ended with its context cancelled or past
+// its deadline.
+func (t *PhaseTracker) markInterrupted(phase string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.interrupted = append(t.interrupted, phase)
+}
+
+// wasInterrupted reports whether phase ended with its context cancelled or
+// past its deadline.
+func (t *PhaseTracker) wasInterrupted(phase string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Contains(t.interrupted, phase)
 }
 
 // UpdateDetail sets a free-form sub-progress string for the current

@@ -133,6 +133,11 @@ type checkpointer struct {
 	// withheld names sections that are never collected, because their
 	// results in this scan are not a complete snapshot (see withhold).
 	withheld []string
+	// interrupted reports whether a section's phase ended with its context
+	// cancelled or past its deadline (a phase budget, the scan deadline):
+	// its results may be cut short, so it is never collected. nil means no
+	// phase was interrupted.
+	interrupted func(section string) bool
 
 	// mu guards everything below between the scan goroutine and a signal
 	// flush on the signal goroutine.
@@ -160,14 +165,19 @@ func (c *checkpointer) withhold(sections ...string) {
 // complete records finished sections and their results, then sends a
 // checkpoint when one is due. fill copies the sections' results into the
 // accumulated payload; it is not called on a nil checkpointer, so a scan
-// without checkpoints does no extra work. A checkpoint failure is logged and
-// the scan continues.
+// without checkpoints does no extra work. Sections are recorded only when
+// every phase among them ran to its end: an interrupted one is skipped, with
+// the others of the same call, so completed_sections never names a section
+// whose results were cut short. A checkpoint failure is logged and the scan
+// continues.
 func (c *checkpointer) complete(ctx context.Context, fill func(*Payload), sections ...string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	if c.closed || slices.ContainsFunc(sections, func(s string) bool { return slices.Contains(c.withheld, s) }) {
+	if c.closed || slices.ContainsFunc(sections, func(s string) bool {
+		return slices.Contains(c.withheld, s) || (c.interrupted != nil && c.interrupted(s))
+	}) {
 		c.mu.Unlock()
 		return
 	}

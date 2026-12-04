@@ -233,6 +233,28 @@ func TestSignalFlushReportsCancelledWhenUploadHangs(t *testing.T) {
 	}
 }
 
+// A signal flush never lists a phase that hit its budget, while the phases
+// before and after it that finished are listed.
+func TestSignalFlushSkipsAPhaseThatHitItsBudget(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+	t.Setenv(envCheckpointMax, "0")
+	b := &uploadBackend{}
+	b.start(t)
+	// The signal lands as mcp_config_scan ends, after ai_tools_scan is recorded.
+	h := withSignalAfterPhase(t, b, "mcp_config_scan", syscall.SIGTERM)
+	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
+	if err := scan.run(t); !errors.Is(err, errSignalFlushed) {
+		t.Fatalf("Run = %v, want errSignalFlushed", err)
+	}
+	if len(h.uploadsAtExit) != 1 {
+		t.Fatalf("got %d uploads at exit, want only the signal upload", len(h.uploadsAtExit))
+	}
+	if got := sectionsOf(t, h.uploadsAtExit[0]); !slices.Equal(got, []string{"ide_scan", "ai_tools_scan"}) {
+		t.Errorf("completed_sections %v, want [ide_scan ai_tools_scan]", got)
+	}
+}
+
 func TestFlushStatusReserve(t *testing.T) {
 	for total, want := range map[time.Duration]time.Duration{
 		4500 * time.Millisecond:  time.Second,
