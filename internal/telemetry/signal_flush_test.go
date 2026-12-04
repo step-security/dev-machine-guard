@@ -318,6 +318,36 @@ func TestSignalDuringSuccessfulFinalUploadIsNotCancelled(t *testing.T) {
 	}
 }
 
+// A final upload that outlasts the wait is reported cancelled, and when that
+// upload then finishes while the slow cancellation report is in flight, Run
+// does not return (and so the process does not exit) before the report lands.
+func TestSignalDuringSlowFinalUploadWaitsForTheReport(t *testing.T) {
+	withFastBackoff(t)
+	// Budget 4s: 3.5s after the margin, of which the wait gets 2.625s and the
+	// report the last 875ms. The final upload finishes at 3s, inside the
+	// report's slice; the report lands about 600ms after it starts.
+	t.Setenv(model.EnvContainerFlushBudget, "4s")
+	b := &uploadBackend{finalDelay: 3 * time.Second, failedDelay: 600 * time.Millisecond}
+	b.start(t)
+	h := withSignalDuringFinalUpload(t, b, syscall.SIGTERM)
+	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
+	_ = scan.run(t) // the stub exit returns, so the scan carries on
+	b.mu.Lock()
+	statuses := slices.Clone(b.statuses)
+	b.mu.Unlock()
+	if f := failedStatus(statuses); f == nil || f.ErrorMessage != "cancelled by user: terminated" || f.StartID != testStartID {
+		t.Errorf("failed run-status %+v when Run returned, want the cancellation reported", f)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.code != 130 {
+		t.Errorf("exit code %d, want 130", h.code)
+	}
+	if took := h.exitedAt.Sub(h.sentAt); took > 3500*time.Millisecond {
+		t.Errorf("signal to exit took %s, past the flush budget", took)
+	}
+}
+
 func TestFlushStatusReserve(t *testing.T) {
 	for total, want := range map[time.Duration]time.Duration{
 		4500 * time.Millisecond:  time.Second,

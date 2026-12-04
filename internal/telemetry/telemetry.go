@@ -409,8 +409,15 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// uploads what it collected (flushCP is set once the scan knows that);
 	// see signal_flush.go. Every other scan uploads nothing, as before.
 	var flushCP atomic.Pointer[checkpointer]
-	var flushInvalidatesDelta, flushing atomic.Bool
-	flushDone := make(chan struct{}) // closed only when exitProcess returns (tests)
+	var flushInvalidatesDelta atomic.Bool
+	// flushing is taken once, by whichever comes first: the signal goroutine
+	// starting a flush, or Run's teardown. When the signal goroutine took it,
+	// the teardown waits for flushDone, so the process cannot exit while a
+	// signal upload or the cancellation report is still in flight.
+	var flushing atomic.Bool
+	// flushDone is closed when the flush lets the scan end normally, or when
+	// exitProcess returns (tests).
+	flushDone := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	stopSignals := notifySignals(sigCh)
 	sigHandlerDone := make(chan struct{})
@@ -430,9 +437,6 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		// Close the checkpointer before cancelling, so a phase cut short by
 		// the cancel is never listed as complete.
 		p := fcp.flush(reason)
-		if p != nil {
-			flushing.Store(true)
-		}
 		cancelScan()
 		if p == nil {
 			fmt.Fprintf(os.Stderr, "\n[cancel] received %s during the final upload, waiting for it\n", signalName(sig))
@@ -470,7 +474,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		select {
 		case sig := <-sigCh:
 			if fcp := flushCP.Load(); fcp != nil {
+				if !flushing.CompareAndSwap(false, true) {
+					return // Run is already tearing down
+				}
 				if !flushOnSignal(fcp, sig) {
+					close(flushDone)
 					return
 				}
 			} else {
@@ -495,9 +503,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		// subsequent invocations in long-running processes.
 		stopSignals()
 		close(sigHandlerDone)
-		// A signal upload in flight ends the process itself; returning now
-		// could exit before it lands.
-		if flushing.Load() {
+		// A signal flush in flight ends the process itself, or lets the scan
+		// end once the final upload has finished. Returning before it does
+		// could exit before its upload or cancellation report lands.
+		if !flushing.CompareAndSwap(false, true) {
 			<-flushDone
 		}
 
