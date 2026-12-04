@@ -52,7 +52,10 @@ const (
 	maxComponentWalkDepth  = 6
 	maxComponentDirs       = 500
 	maxHookModules         = 8   // modules entries kept per hooks file
-	maxSessionModDirs      = 200 // newest Claude session folders inspected
+	maxModCodeFiles        = 256 // code files listed per mod
+	maxModCodeBytes        = 8 << 20
+	maxModFileReads        = 2000 // mod code files read per scan
+	maxSessionModDirs      = 200  // newest Claude session folders inspected
 	maxSessionMods         = 50
 	maxRecordedUses        = 1<<53 - 1
 )
@@ -79,6 +82,25 @@ type pluginScan struct {
 	evidence           *pluginEvidence
 	reads              map[string]pluginMetadataStamp
 	sourceChanged      bool
+
+	// projectsUnavailable means the project list itself could not be built, so
+	// a report built from it would drop project sources that still exist.
+	projectsUnavailable bool
+	// configProjects is the agent settings project list; configProjectsFound
+	// counts its projects before the cap.
+	configProjects      []string
+	configProjectsFound int
+	// projectsCut means a project list was cut by a cap or a search root could
+	// not be listed, so project sources may be missing.
+	projectsCut bool
+	// scriptHashes caches the script and rules files the agent settings scan
+	// hashed; scriptReads counts its reads against maxScriptHashes.
+	scriptHashes map[string]hookModuleMeta
+	scriptReads  int
+	// modHashes caches the mod code files hashed; modFiles counts their reads
+	// against maxModFileReads.
+	modHashes map[string]hookModuleMeta
+	modFiles  int
 }
 
 // pluginEvidence is what the MCP reconciliation needs after the phase: the
@@ -144,6 +166,7 @@ type SkillsResult struct {
 	Skills         []model.AgentSkill
 	Info           *model.AgentSkillScanInfo
 	Plugins        *model.AgentPlugins
+	AgentConfig    *model.AgentConfigScan
 	usage          *skillUsageObservations
 	evidence       *pluginEvidence
 	pendingPlugins *pluginScan
@@ -333,6 +356,19 @@ func readCode(err error) string {
 // guarded builds a detector copy whose reads are confined to roots and refused
 // inside TCC-protected trees. Metadata reads are capped at maxJSONConfigBytes.
 func (s *pluginScan) guarded(roots ...string) *SkillsDetector {
+	gd := *s.d
+	gd.exec = s.d.exec.GuardedFiles(s.guardRoots(roots...), func(p string) string {
+		if s.d.skipper.WithinProtected(p) {
+			return "tcc_protected"
+		}
+		return ""
+	}, maxJSONConfigBytes)
+	return &gd
+}
+
+// guardRoots lists the folders a guarded reader over roots may read: home, the
+// roots, the search folders and both project lists.
+func (s *pluginScan) guardRoots(roots ...string) []string {
 	all := append([]string{s.home}, roots...)
 	if s.goos == model.PlatformDarwin {
 		for _, root := range roots {
@@ -343,14 +379,7 @@ func (s *pluginScan) guarded(roots ...string) *SkillsDetector {
 	}
 	all = append(all, s.searchDirs...)
 	all = append(all, s.projects...)
-	gd := *s.d
-	gd.exec = s.d.exec.GuardedFiles(all, func(p string) string {
-		if s.d.skipper.WithinProtected(p) {
-			return "tcc_protected"
-		}
-		return ""
-	}, maxJSONConfigBytes)
-	return &gd
+	return append(all, s.configProjects...)
 }
 
 // componentReader confines redirected component paths to the selected payload.
@@ -438,12 +467,14 @@ func (s *pluginScan) snapshotRetry() func() {
 	memo, owned := maps.Clone(s.memo), maps.Clone(s.evidence.owned)
 	commands := maps.Clone(s.commands)
 	hookFiles, hookModules := maps.Clone(s.hookFiles), maps.Clone(s.hookModules)
+	modFiles, modHashes := s.modFiles, maps.Clone(s.modHashes)
 	suppressed := append([]string(nil), s.evidence.suppressed...)
 	return func() {
 		s.components, s.mcpServers, *s.definitions = components, servers, definitions
 		s.memo, s.evidence.owned = maps.Clone(memo), maps.Clone(owned)
 		s.commands = maps.Clone(commands)
 		s.hookFiles, s.hookModules = maps.Clone(hookFiles), maps.Clone(hookModules)
+		s.modFiles, s.modHashes = modFiles, maps.Clone(modHashes)
 		s.evidence.suppressed = append([]string(nil), suppressed...)
 	}
 }
@@ -451,6 +482,13 @@ func (s *pluginScan) snapshotRetry() func() {
 // readMetadata reads one JSON/TOML metadata file. absent is true when nothing
 // exists at p; code is set when something exists but could not be read.
 func (s *pluginScan) readMetadata(gd *SkillsDetector, p string) (data []byte, absent bool, code string) {
+	data, _, absent, code = s.readMetadataInfo(gd, p)
+	return data, absent, code
+}
+
+// readMetadataInfo is readMetadata that also returns the file's stat result,
+// set whenever the stat succeeded.
+func (s *pluginScan) readMetadataInfo(gd *SkillsDetector, p string) (data []byte, fi os.FileInfo, absent bool, code string) {
 	defer func() {
 		if s.reads == nil {
 			return
@@ -464,24 +502,32 @@ func (s *pluginScan) readMetadata(gd *SkillsDetector, p string) (data []byte, ab
 	st, fi, err := s.stat(gd, p)
 	switch st {
 	case fileAbsent:
-		return nil, true, ""
+		return nil, nil, true, ""
 	case fileRefused:
-		return nil, false, readCode(err)
+		return nil, nil, false, readCode(err)
 	case fileRegular:
 		if fi.Size() > maxJSONConfigBytes {
-			return nil, false, model.AgentScanErrLimitExceeded
+			return nil, fi, false, model.AgentScanErrLimitExceeded
 		}
 	default:
-		return nil, false, model.AgentScanErrReadFailed
+		return nil, fi, false, model.AgentScanErrReadFailed
 	}
 	data, err = gd.exec.ReadFile(p)
 	if err != nil {
-		return nil, false, readCode(err)
+		return nil, fi, false, readCode(err)
 	}
 	if len(data) > maxJSONConfigBytes {
-		return nil, false, model.AgentScanErrLimitExceeded
+		return nil, fi, false, model.AgentScanErrLimitExceeded
 	}
-	return data, false, ""
+	return data, fi, false, ""
+}
+
+// modUnix is fi's modified time in Unix seconds, 0 when unknown.
+func modUnix(fi os.FileInfo) int64 {
+	if fi == nil || fi.ModTime().IsZero() {
+		return 0
+	}
+	return fi.ModTime().Unix()
 }
 
 // readJSONObject decodes a metadata file into a string-keyed object.
@@ -913,55 +959,88 @@ func (s *pluginScan) hookFileMetadata(gd *SkillsDetector, file string) hookFileM
 	return meta
 }
 
-// hookModuleMeta is one module entry file's size and hash, or why it has none.
+// hookModuleMeta is one hashed file's size and hash, or why it has none: code
+// in the plugin vocabulary, status in the agent settings script vocabulary.
 type hookModuleMeta struct {
-	hash string
-	size int64
-	code string
+	hash     string
+	size     int64
+	code     string
+	status   string
+	modified int64 // Unix seconds, when the stat succeeded
 }
 
 // hookModuleMetadata hashes one module entry file through the shared definition
 // budget, so a physical file is read once per run. The file is never parsed.
 func (s *pluginScan) hookModuleMetadata(gd *SkillsDetector, file string) hookModuleMeta {
+	return s.hashFile(gd, file, &s.hookModules, s.definitions, maxNewDefinitions)
+}
+
+// hashFile hashes one regular file of at most maxJSONConfigBytes. Each read
+// counts against limit through used, and the result is cached by resolved
+// path, so a physical file is read once per cache. The file is never parsed.
+func (s *pluginScan) hashFile(gd *SkillsDetector, file string, cache *map[string]hookModuleMeta, used *int, limit int) hookModuleMeta {
 	key, err := gd.exec.EvalSymlinks(file)
 	if err != nil {
-		return hookModuleMeta{code: readCode(err)}
+		return hookModuleMeta{code: readCode(err), status: hashStatus(err)}
 	}
 	if key == "" {
 		key = file
 	}
-	if meta, ok := s.hookModules[key]; ok {
+	if meta, ok := (*cache)[key]; ok {
 		return meta
 	}
 	st, fi, err := s.stat(gd, file)
 	switch st {
 	case fileRegular:
 	case fileRefused:
-		return hookModuleMeta{code: readCode(err)}
+		return hookModuleMeta{code: readCode(err), status: hashStatus(err)}
+	case fileAbsent:
+		return hookModuleMeta{code: model.AgentScanErrReadFailed, status: model.AgentConfigScriptMissing}
 	default:
-		return hookModuleMeta{code: model.AgentScanErrReadFailed}
+		return hookModuleMeta{code: model.AgentScanErrReadFailed, status: model.AgentConfigScriptNotRegularFile, modified: modUnix(fi)}
 	}
-	meta := hookModuleMeta{size: fi.Size()}
-	if meta.size > maxJSONConfigBytes || *s.definitions >= maxNewDefinitions {
-		meta.code = model.AgentScanErrLimitExceeded
+	if s.d.placeholder(fi, file) { // reading a cloud placeholder downloads it
+		return hookModuleMeta{code: model.AgentScanErrReadFailed, status: model.AgentConfigScriptUnreadable, modified: modUnix(fi)}
+	}
+	meta := hookModuleMeta{size: fi.Size(), modified: modUnix(fi)}
+	if meta.size > maxJSONConfigBytes {
+		meta.code, meta.status = model.AgentScanErrLimitExceeded, model.AgentConfigScriptTooLarge
 		return meta
 	}
-	*s.definitions++
+	if *used >= limit {
+		meta.code, meta.status = model.AgentScanErrLimitExceeded, model.AgentConfigScriptUnreadable
+		return meta
+	}
+	*used++
 	data, err := gd.exec.ReadFile(file)
 	switch {
 	case err != nil:
-		meta.code = readCode(err)
+		meta.code, meta.status = readCode(err), model.AgentConfigScriptUnreadable
 	case len(data) > maxJSONConfigBytes:
-		meta.code = model.AgentScanErrLimitExceeded
+		meta.code, meta.status = model.AgentScanErrLimitExceeded, model.AgentConfigScriptTooLarge
 	default:
 		sum := sha256.Sum256(data)
-		meta.hash, meta.size = hex.EncodeToString(sum[:]), int64(len(data))
+		meta.hash, meta.size, meta.status = hex.EncodeToString(sum[:]), int64(len(data)), model.AgentConfigScriptHashed
 	}
-	if s.hookModules == nil {
-		s.hookModules = map[string]hookModuleMeta{}
+	if *cache == nil {
+		*cache = map[string]hookModuleMeta{}
 	}
-	s.hookModules[key] = meta
+	(*cache)[key] = meta
 	return meta
+}
+
+// hashStatus maps a failed resolve or stat to a script status: a path that
+// leaves the readable folders is outside_allowed_roots, any other refusal is
+// unreadable.
+func hashStatus(err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return model.AgentConfigScriptMissing
+	}
+	switch safepath.ReasonOf(err) {
+	case safepath.ReasonOutsideRoots, safepath.ReasonSymlink:
+		return model.AgentConfigScriptOutsideAllowedRoots
+	}
+	return model.AgentConfigScriptUnreadable
 }
 
 // hookModule reports one modules entry. The entry resolves against the hooks

@@ -3,9 +3,33 @@
 package tcc
 
 import (
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// statInfo is a listing stat result carrying the given BSD file flags.
+type statInfo struct{ flags uint32 }
+
+func (statInfo) Name() string       { return "a.ts" }
+func (statInfo) Size() int64        { return 0 }
+func (statInfo) Mode() os.FileMode  { return 0o644 }
+func (statInfo) ModTime() time.Time { return time.Time{} }
+func (statInfo) IsDir() bool        { return false }
+func (i statInfo) Sys() any         { return &syscall.Stat_t{Flags: i.flags} }
+
+func TestPlaceholder_Dataless(t *testing.T) {
+	if !Placeholder(statInfo{flags: unix.SF_DATALESS}, "/Users/alice/a.ts") {
+		t.Error("Placeholder(dataless) = false, want true")
+	}
+	if Placeholder(statInfo{flags: unix.UF_HIDDEN}, "/Users/alice/a.ts") {
+		t.Error("Placeholder(hidden) = true, want false")
+	}
+}
 
 func TestSkipper_ShouldSkip(t *testing.T) {
 	home := "/Users/alice"

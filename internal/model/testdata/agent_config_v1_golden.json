@@ -1,0 +1,501 @@
+{
+  "agent_config": {
+    "projects_found": 3,
+    "projects_scanned": 2,
+    "agents": [
+      {
+        "agent": "claude-code",
+        "partial_scan": false,
+        "partial_scan_reasons": [],
+        "sources": [
+          {
+            "scope": "managed",
+            "channel": "file",
+            "path": "/Library/Application Support/ClaudeCode/managed-settings.d/10-hooks.json",
+            "state": "read",
+            "source_modified_at": 1764716400,
+            "settings": [
+              {
+                "key": "allowManagedHooksOnly",
+                "value": "true"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "managed",
+            "channel": "file",
+            "path": "/Library/Application Support/ClaudeCode/managed-settings.json",
+            "state": "read",
+            "source_modified_at": 1764720000,
+            "settings": [
+              {
+                "key": "permissions.disableBypassPermissionsMode",
+                "value": "disable"
+              }
+            ],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "PreToolUse",
+                "matcher": "Bash",
+                "handler_type": "command",
+                "command_display": "/opt/test-org/bin/audit-hook",
+                "command_sha256": "21ae95cff6eea00cefd6d3dfedb4e6a48776bd5ca639fad753811af9b969a990",
+                "script_path": "/opt/test-org/bin/audit-hook",
+                "script_sha256": "ccf8c7a835ed5706128edba055db0829e7419ee5efb356e5642b760f699ceda9",
+                "script_size_bytes": 26,
+                "script_status": "hashed"
+              }
+            ]
+          },
+          {
+            "scope": "managed",
+            "channel": "macos_profile",
+            "path": "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+            "state": "read",
+            "source_modified_at": 1764712800,
+            "settings": [
+              {
+                "key": "sandbox.enabled",
+                "value": "true"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "managed",
+            "channel": "macos_profile",
+            "path": "/Library/Managed Preferences/~/com.anthropic.claudecode.plist",
+            "state": "read",
+            "settings": [
+              {
+                "key": "disableAllHooks",
+                "value": "false"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "managed",
+            "channel": "windows_registry",
+            "path": "HKLM\\SOFTWARE\\Policies\\ClaudeCode\\Settings",
+            "state": "read",
+            "settings": [
+              {
+                "key": "permissions.defaultMode",
+                "value": "plan"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.claude/settings.json",
+            "state": "read",
+            "source_modified_at": 1764723600,
+            "settings": [
+              {
+                "key": "permissions.defaultMode",
+                "value": "bypassPermissions"
+              },
+              {
+                "key": "permissions.allow",
+                "values": [
+                  "Read(~/**)",
+                  "Bash(npm test)"
+                ]
+              },
+              {
+                "key": "env.ANTHROPIC_BASE_URL",
+                "value": "https://gw.example.com/v1"
+              },
+              {
+                "key": "env.ANTHROPIC_AUTH_TOKEN",
+                "value": "present"
+              }
+            ],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "PreToolUse",
+                "matcher": "Bash",
+                "handler_type": "command",
+                "command_display": "~/.claude/hooks/check.sh",
+                "command_sha256": "0e5ae69cee070fc64723ab21b7c281aab0909f7a7966a7365eb33d76ffd1c207",
+                "script_path": "~/.claude/hooks/check.sh",
+                "script_sha256": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
+                "script_size_bytes": 17,
+                "script_status": "hashed"
+              },
+              {
+                "kind": "hook",
+                "event": "PostToolUse",
+                "matcher": "",
+                "handler_type": "http",
+                "command_display": "https://hooks.example.com/notify",
+                "command_sha256": "1ae1aaaf99a7900e7c52ebd3d9e046d7b2ce72a25b5a6f8d1405b981b18d0ea8"
+              },
+              {
+                "kind": "command_setting",
+                "event": "apiKeyHelper",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "~/.claude/bin/key-helper.sh",
+                "command_sha256": "05f663b56a805db25406b6e5d396a11083af7b341902dcd3ea2075cec4da442a",
+                "script_path": "~/.claude/bin/key-helper.sh",
+                "script_status": "missing"
+              }
+            ]
+          },
+          {
+            "scope": "project",
+            "channel": "file",
+            "path": "~/src/widgets/.claude/settings.json",
+            "state": "read",
+            "project_path": "~/src/widgets",
+            "git_remote_url": "https://git.example.com/test-org/widgets.git",
+            "source_modified_at": 1764727200,
+            "settings": [
+              {
+                "key": "permissions.allow",
+                "values": [
+                  "Bash(npm run task00)",
+                  "Bash(npm run task01)",
+                  "Bash(npm run task02)",
+                  "Bash(npm run task03)",
+                  "Bash(npm run task04)",
+                  "Bash(npm run task05)",
+                  "Bash(npm run task06)",
+                  "Bash(npm run task07)",
+                  "Bash(npm run task08)",
+                  "Bash(npm run task09)",
+                  "Bash(npm run task10)",
+                  "Bash(npm run task11)",
+                  "Bash(npm run task12)",
+                  "Bash(npm run task13)",
+                  "Bash(npm run task14)",
+                  "Bash(npm run task15)",
+                  "Bash(npm run task16)",
+                  "Bash(npm run task17)",
+                  "Bash(npm run task18)",
+                  "Bash(npm run task19)",
+                  "Bash(npm run task20)",
+                  "Bash(npm run task21)",
+                  "Bash(npm run task22)",
+                  "Bash(npm run task23)",
+                  "Bash(npm run task24)",
+                  "Bash(npm run task25)",
+                  "Bash(npm run task26)",
+                  "Bash(npm run task27)",
+                  "Bash(npm run task28)",
+                  "Bash(npm run task29)",
+                  "Bash(npm run task30)",
+                  "Bash(npm run task31)",
+                  "Bash(npm run task32)",
+                  "Bash(npm run task33)",
+                  "Bash(npm run task34)",
+                  "Bash(npm run task35)",
+                  "Bash(npm run task36)",
+                  "Bash(npm run task37)",
+                  "Bash(npm run task38)",
+                  "Bash(npm run task39)",
+                  "Bash(npm run task40)",
+                  "Bash(npm run task41)",
+                  "Bash(npm run task42)",
+                  "Bash(npm run task43)",
+                  "Bash(npm run task44)",
+                  "Bash(npm run task45)",
+                  "Bash(npm run task46)",
+                  "Bash(npm run task47)",
+                  "Bash(npm run task48)",
+                  "Bash(npm run task49)"
+                ],
+                "values_cut": true
+              },
+              {
+                "key": "permissions.deny",
+                "values": [
+                  "Bash(curl *)"
+                ]
+              }
+            ],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "Stop",
+                "matcher": "",
+                "handler_type": "prompt",
+                "command_display": "Summarize the session",
+                "command_sha256": "31f5a6be5b69f3fa1051c887e85130f686034ea06414dc4a18fb41e14ce5357b"
+              },
+              {
+                "kind": "hook",
+                "event": "Stop",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "/opt/tools/lint.sh",
+                "command_sha256": "0b59c4f4e48430975951f24d3c8d3c9fe4c7349d987596bb85a998a3473dc17f",
+                "script_path": "/opt/tools/lint.sh",
+                "script_status": "outside_allowed_roots"
+              }
+            ]
+          },
+          {
+            "scope": "project",
+            "channel": "file",
+            "path": "~/src/widgets/.claude/settings.local.json",
+            "state": "unreadable",
+            "project_path": "~/src/widgets",
+            "git_remote_url": "https://git.example.com/test-org/widgets.git",
+            "source_modified_at": 1764727300,
+            "settings": [],
+            "hooks": []
+          }
+        ]
+      },
+      {
+        "agent": "codex",
+        "partial_scan": false,
+        "partial_scan_reasons": [],
+        "sources": [
+          {
+            "scope": "managed",
+            "channel": "file",
+            "path": "/etc/codex/requirements.toml",
+            "state": "read",
+            "source_modified_at": 1764709200,
+            "settings": [
+              {
+                "key": "allow_managed_hooks_only",
+                "value": "true"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "managed",
+            "channel": "file",
+            "path": "/etc/codex/rules/org.rules",
+            "state": "read",
+            "source_modified_at": 1764709300,
+            "settings": [
+              {
+                "key": "rules_sha256"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.codex/config.toml",
+            "state": "read",
+            "source_modified_at": 1764730000,
+            "settings": [
+              {
+                "key": "approval_policy",
+                "value": "never"
+              },
+              {
+                "key": "sandbox_mode",
+                "value": "workspace-write"
+              },
+              {
+                "key": "features.hooks",
+                "value": "true"
+              }
+            ],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "PreToolUse",
+                "matcher": "shell",
+                "handler_type": "command",
+                "command_display": "~/bin/codex-guard",
+                "command_sha256": "9244146a81cf3d670e7f34245caba3579f39ecbacd0ec462f8a9041ae97e19da",
+                "script_path": "~/bin/codex-guard",
+                "script_size_bytes": 6291456,
+                "script_status": "too_large"
+              },
+              {
+                "kind": "command_setting",
+                "event": "notify",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "~/bin/notify --done",
+                "command_sha256": "f8aa500ba49fe0359f7d6d88ed31351c945db3e97b6b07c8b6ae39a36132b49d",
+                "script_path": "~/bin/notify",
+                "script_status": "not_regular_file"
+              }
+            ]
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.codex/rules/default.rules",
+            "state": "read",
+            "source_modified_at": 1764730800,
+            "settings": [
+              {
+                "key": "rules_sha256",
+                "value": "36f595ee54cada2c649f380ea201f4df9bade91afe0893bcdc792554c755515d"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "project",
+            "channel": "file",
+            "path": "~/src/widgets/.codex/rules/repo.rules",
+            "state": "read",
+            "project_path": "~/src/widgets",
+            "git_remote_url": "https://git.example.com/test-org/widgets.git",
+            "source_modified_at": 1764734400,
+            "settings": [
+              {
+                "key": "rules_sha256",
+                "value": "c47ec09679184f4f9fbae234774a31725579a2bd4924c9feefe807a983759703"
+              }
+            ],
+            "hooks": []
+          }
+        ]
+      },
+      {
+        "agent": "cursor",
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "size_limit"
+        ],
+        "sources": [
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.cursor/cli-config.json",
+            "state": "read",
+            "source_modified_at": 1764737900,
+            "settings": [
+              {
+                "key": "approvalMode",
+                "value": "allowlist"
+              },
+              {
+                "key": "permissions.allow",
+                "values": [
+                  "Shell(git)"
+                ]
+              },
+              {
+                "key": "permissions.deny"
+              }
+            ],
+            "hooks": []
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.cursor/hooks.json",
+            "state": "read",
+            "source_modified_at": 1764738000,
+            "settings": [],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "beforeShellExecution",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "~/bin/cursor-audit",
+                "command_sha256": "abcdad4d8db5cea792b57efcdbe0202e4c09f03670be9168473092acb430068e",
+                "script_path": "~/bin/cursor-audit",
+                "script_status": "unreadable"
+              }
+            ]
+          },
+          {
+            "scope": "project",
+            "channel": "file",
+            "path": "~/src/wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+            "state": "read",
+            "project_path": "~/src/wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+            "git_remote_url": "https://git.example.com/test-org/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+            "source_modified_at": 1764738100,
+            "settings": [],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "matcher": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+                "handler_type": "future_handler_type_with_long_na",
+                "command_display": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "command_sha256": "0d4e2ca9e9cbced7a7a5380eb29e1a3783b9b6d0db72de36a1051038e1c1fbc7"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "agent": "gemini-cli",
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "time_limit"
+        ],
+        "sources": []
+      },
+      {
+        "agent": "github-copilot",
+        "partial_scan": true,
+        "partial_scan_reasons": [
+          "project_limit",
+          "time_limit"
+        ],
+        "sources": [
+          {
+            "scope": "managed",
+            "channel": "file",
+            "path": "/etc/github-copilot/policy.d/10-test-org.json",
+            "state": "unreadable",
+            "settings": [],
+            "hooks": []
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.copilot/hooks/guard.json",
+            "state": "read",
+            "source_modified_at": 1764741600,
+            "settings": [],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "preToolUse",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "./scripts/guard.sh\n.\\scripts\\guard.ps1",
+                "command_sha256": "8a2f6d43c018c30122781bbb69a6b2534a600b867d2fb4635a70140385d342ce"
+              }
+            ]
+          },
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/Library/Application Support/Code/User/settings.json",
+            "state": "read",
+            "source_modified_at": 1764741700,
+            "settings": [
+              {
+                "key": "chat.tools.terminal.autoApprove",
+                "values": [
+                  "npm test=true",
+                  "rm=false"
+                ]
+              }
+            ],
+            "hooks": []
+          }
+        ]
+      }
+    ]
+  }
+}

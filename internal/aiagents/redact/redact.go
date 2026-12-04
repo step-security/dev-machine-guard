@@ -11,12 +11,19 @@ import (
 // Placeholder is what every matched secret is replaced with.
 const Placeholder = "[REDACTED]"
 
+// secretName matches a secret-bearing assignment name such as DB_PASSWORD or
+// API_TOKEN, as group 1.
+const secretName = `(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*` //#nosec G101 -- a key-name pattern, not a credential.
+
 // rule pairs a compiled regex with the submatch group whose content should be
-// replaced. group == 0 redacts the entire match.
+// replaced. group == 0 redacts the entire match. skip, when set, leaves a
+// match unchanged when it reports true for the text before the group and the
+// group's text (RE2 has no lookahead).
 type rule struct {
 	name  string
 	re    *regexp.Regexp
 	group int
+	skip  func(before, value string) bool
 }
 
 // rules is intentionally conservative. Adding too aggressive a rule risks
@@ -137,11 +144,24 @@ var rules = []rule{
 		name: "provider_elevenlabs",
 		re:   regexp.MustCompile(`\bsk_[A-Za-z0-9_]{20,}\b`),
 	},
-	// Authorization: Bearer <token>.
+	// Authorization: Bearer <token>, Basic <credentials> or token <token>. The
+	// value stays on the scheme word's line, so a bare `Bearer` at the end of a
+	// line does not mask the next header.
 	{
 		name:  "bearer_token",
-		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*bearer\s+)([A-Za-z0-9._\-+/=]{8,})`),
+		re:    regexp.MustCompile(`(?i)(authorization\s*[:=]\s*"?\s*(?:bearer|basic|token)[ \t]+)([A-Za-z0-9._\-+/=]+)`),
 		group: 2,
+	},
+	// Authorization with any other scheme word (ApiKey, Splunk) or a raw key,
+	// on one line. The 16-character minimum keeps `Authorization: Bearer
+	// $TOKEN`, where the only candidate value is the word Bearer. A value
+	// with no digit is code or prose (`req.headers.authorization`,
+	// `getAuthorizationHeader()`), not a key, and stays.
+	{
+		name:  "authorization_value",
+		re:    regexp.MustCompile(`(?i)(authorization[ \t]*[:=][ \t]*"?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?)([A-Za-z0-9._\-+/=]{16,})`),
+		group: 2,
+		skip:  func(_, v string) bool { return !strings.ContainsAny(v, "0123456789") },
 	},
 	// Standalone "Bearer <token>" outside of an Authorization header.
 	{
@@ -179,16 +199,61 @@ var rules = []rule{
 		name: "telegram_bot_token",
 		re:   regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_\-]{35}\b`),
 	},
-	// Generic KEY=value assignments for common secret-bearing names.
+	// Quoted KEY="value" and KEY='value' assignments: the whole quoted value
+	// is masked, spaces included, and the quotes are kept. The shell escape
+	// '\'' stays inside a single-quoted value. An unterminated quote masks to
+	// the end of the text. An empty value is left alone.
+	{
+		name:  "secret_assignment_double_quoted",
+		re:    regexp.MustCompile(secretName + `"((?:[^"\\]|\\.)+)"?`),
+		group: 2,
+	},
+	{
+		name:  "secret_assignment_single_quoted",
+		re:    regexp.MustCompile(secretName + `'((?:[^']|'\\'')+)'?`),
+		group: 2,
+	},
+	// Generic KEY=value assignments for common secret-bearing names. A
+	// backslash-escaped character continues the value (`TOKEN=a\ b`), except
+	// an escaped quote, which ends a value written inside a quoted string
+	// (`"{\"env\":\"TOKEN=abc\",...}"`).
 	{
 		name:  "secret_assignment",
-		re:    regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY))\s*[:=]\s*("?)([^\s"'#]+)`),
+		re:    regexp.MustCompile(secretName + `(["']?)((?:\\[^"']|[^\s"'#\\])+)`),
 		group: 3,
 	},
-	// JSON-shaped key/value pairs, e.g. "api_key": "abc".
+	// JSON-shaped key/value pairs, e.g. "api_key": "abc", "SecretAccessKey": "x"
+	// or "client-secret": "x". The secret word must end the name, so
+	// "max_tokens" and "tokenizer" stay. A backslash before each quote matches
+	// JSON written inside a double-quoted shell string.
 	{
 		name:  "secret_json_field",
-		re:    regexp.MustCompile(`(?i)("(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"\s*:\s*")([^"]+)`),
+		re:    regexp.MustCompile(`(?i)(\\?"[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\\?"\s*:\s*\\?")((?:\\[^"]|[^"\\])+)`),
+		group: 2,
+	},
+	// Chat webhook URLs carry their secret in the path. Everything after the
+	// fixed prefix is masked up to whitespace, a query, a fragment or a quote;
+	// the scheme and host stay.
+	{
+		name:  "slack_webhook",
+		re:    regexp.MustCompile(`(?i)(https://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s?#"']+)`),
+		group: 2,
+	},
+	{
+		name:  "discord_webhook",
+		re:    regexp.MustCompile(`(?i)(https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)([^\s?#"']+)`),
+		group: 2,
+	},
+	{
+		name:  "teams_webhook",
+		re:    regexp.MustCompile(`(?i)(https://(?:[a-z0-9-]+\.)?(?:webhook|outlook)\.office\.com/)([^\s?#"']+)`),
+		group: 2,
+	},
+	// A Telegram bot URL carries the bot token as /bot<token>/; the method
+	// after it stays.
+	{
+		name:  "telegram_bot_token",
+		re:    regexp.MustCompile(`(?i)(https://api\.telegram\.org/(?:file/)?bot)([^\s/?#"']+)`),
 		group: 2,
 	},
 	// URL userinfo: https://user:pass@host/... — redact the userinfo
@@ -202,23 +267,48 @@ var rules = []rule{
 	// optional `<prefix>_` so suffix variants (access_token,
 	// refresh_token, id_token, client_secret, jwt_signature, ...) are
 	// covered. OAuth `code` and `state` are short-lived but
-	// credential-grade during their window.
+	// credential-grade during their window. A bare `key` is an API key
+	// (`?key=`, `&access_key=`); `?monkey=` does not match, since a prefix
+	// must end in `_`.
 	{
 		name:  "url_query_secret",
-		re:    regexp.MustCompile(`(?i)([?&](?:[a-z0-9_-]*_)?(?:token|secret|signature|password|passwd|api[_-]?key|apikey|auth|sig|code|state)=)([^&\s#]+)`),
+		re:    regexp.MustCompile(`(?i)([?&](?:[a-z0-9_-]*_)?(?:token|secret|signature|password|passwd|api[_-]?key|apikey|auth|sig|code|state|key)=)([^&\s#]+)`),
 		group: 2,
 	},
 	// Long-form CLI flags carrying a secret value, e.g.
 	//   `mysql --password mysecret`
 	//   `kubectl --token=xyz`
+	//   `mysql --password 'a quoted pass phrase'` (the whole quoted value)
+	//   `mysql --password "a \" b"`, `--token 'a'\''b c'` and
+	//   `sh -c "db --password \"a b\""` (shell escapes)
 	// Ported from agent-api's redactSensitiveValues. Short flags (-p,
 	// -u, -k, ...) are intentionally NOT included: agent-api parses
 	// argv where exact-match works, but our input is free-form text
 	// where short flags collide with too many natural identifiers.
 	{
 		name:  "cli_secret_flag",
-		re:    regexp.MustCompile(`(?i)(--(?:password|passwd|pass|pwd|secret|key|token|api[-_]?key|auth|access[-_]?key|private[-_]?key|client[-_]?secret|credential)\b[ =\t]+)(\S+)`),
+		re:    regexp.MustCompile(`(?i)(--(?:password|passwd|pass|pwd|secret|key|token|api[-_]?key|auth|access[-_]?key|private[-_]?key|client[-_]?secret|credential)\b[ =\t]+)((?:"(?:[^"\\]|\\.)*"|'[^']*'|\\"[^"]*"|\\.|\S)+)`),
 		group: 2,
+	},
+	// User credentials passed as `-u user:pass`, `-uuser:pass`, `--user=user:pass`,
+	// `--proxy-user user:pass` or after a curl short-flag cluster
+	// (`-su user:pass`, `-fsSLu user:pass`). A bare `-U` is left alone: other
+	// tools use it for a user agent, a package file or a UUID. A quoted segment continues
+	// the value only at its start or right after the colon (`'a:b c'`,
+	// `a:"b c"`), so a quote that closes an enclosing `sh -c '...'` ends it;
+	// a single-quoted segment keeps the shell's escaped apostrophe
+	// (`'it'\''s'`), and a backslash-escaped character continues the value
+	// (`-u admin:hello\ world`).
+	// notUserCredential leaves values that are not user:password, so
+	// `git push -u origin`, `sort -u -t: x`, `date -u +%H:%M`,
+	// `tool -u https://x`, `python -u C:\x.py` and
+	// `docker run -u "$(id -u):$(id -g)"` stay;
+	// `docker run -u 1000:1000` is masked too.
+	{
+		name:  "cli_user_flag",
+		re:    regexp.MustCompile(`(^|[\s;|&(])(-u(?:[ \t]+|=)?|--(?:proxy-)?user(?:[ \t]+|=)|-[sSkLfvi]+u[ \t]+)((?:"[^"]*"|'(?:[^']|'\\'')*'|(?:\\.|[^\s"'\\:])*)(?::(?:"[^"]*"|'(?:[^']|'\\'')*')?(?:\\.|[^\s"'\\])*)?)`),
+		group: 3,
+		skip:  notUserCredential,
 	},
 	// Discord user/role mentions: `<@id>` or `<@!id>`. Snowflake IDs
 	// resolve to specific Discord accounts and are PII-grade.
@@ -288,8 +378,33 @@ func applyRule(s string, r rule) string {
 		if start < 0 || end < 0 || start > end || end > len(match) {
 			return Placeholder
 		}
+		if r.skip != nil && r.skip(match[:start], match[start:end]) {
+			return match
+		}
 		return match[:start] + Placeholder + match[end:]
 	})
+}
+
+var (
+	schemePrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+	drivePrefix  = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+	attachedUser = regexp.MustCompile(`^[A-Za-z0-9._@%+$-]+:.`)
+	variablePair = regexp.MustCompile(`^\$(?:\w+|\{\w+\}):\$(?:\w+|\{\w+\})["']?$`)
+)
+
+// notUserCredential reports a user flag value that is not user:password: no
+// colon, another flag, a date format (+%H:%M), a URL, a Windows path, a
+// command substitution ($(id -u):$(id -g)) or two variables ($UID:$GID). A
+// value written straight after -u must also be a plain user name, a colon and
+// a password, so -url=https://x, -ut: and the -u in $(id -u):$(id -g) stay.
+func notUserCredential(before, v string) bool {
+	v = strings.TrimLeft(v, `"'`)
+	if strings.HasSuffix(before, "-u") && !attachedUser.MatchString(v) {
+		return true
+	}
+	return !strings.Contains(v, ":") || strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") ||
+		strings.HasPrefix(v, "$(") || strings.HasPrefix(v, "`") || variablePair.MatchString(v) ||
+		schemePrefix.MatchString(v) || drivePrefix.MatchString(v)
 }
 
 // Bytes is a convenience wrapper around String for []byte data.

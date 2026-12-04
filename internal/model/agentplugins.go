@@ -325,7 +325,35 @@ type PluginObservation struct {
 	ComponentStatus string            `json:"component_status"`
 	Components      []PluginComponent `json:"components"`
 	Errors          []AgentScanError  `json:"errors"`
+
+	// Every code file under the plugin root, set only when a hooks file names
+	// a module: a superset of what the modules can import. Paths, sizes and
+	// hashes only; no file is parsed or run.
+	CodeFiles []ModCodeFile `json:"code_files,omitempty"`
+	// hex(sha256) over the sorted "<sha256>  <path>\n" lines, only when complete.
+	CodeFilesDigest string `json:"code_files_digest,omitempty"`
+	CodeFileCount   int    `json:"code_file_count,omitempty"`
+	CodeFilesStatus string `json:"code_files_status,omitempty"` // ModCodeFiles*
 }
+
+// ModCodeFile is one code file of a plugin that declares a hook module.
+type ModCodeFile struct {
+	Path      string `json:"path"` // relative to the plugin root, forward slashes
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// Code file list statuses. Only a complete list carries a digest.
+const (
+	ModCodeFilesComplete = "complete"
+	// A file count, total size or per-file size budget was reached; the walk
+	// stopped there.
+	ModCodeFilesLimitExceeded = "limit_exceeded"
+	// A folder was too deep or could not be listed, the walk ran out of time
+	// or folders, or a code file was a cloud placeholder, not a regular file,
+	// or could not be read.
+	ModCodeFilesPartial = "partial"
+)
 
 // PluginComponent is one declaration inside one installation. Exactly one payload
 // matches Kind (Skill, Command or MCPConfig) and the remaining kinds carry none:
