@@ -238,6 +238,7 @@ func TestTruncate(t *testing.T) {
 func TestIdeDisplayName(t *testing.T) {
 	tests := map[string]string{
 		"vscode":                    "Visual Studio Code",
+		"vscodium":                  "VSCodium",
 		"cursor":                    "Cursor",
 		"claude_desktop":            "Claude",
 		"microsoft_copilot_desktop": "Microsoft Copilot",

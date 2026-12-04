@@ -370,13 +370,13 @@ See [SCAN_COVERAGE.md](SCAN_COVERAGE.md) for the full catalog of supported detec
 
 | Category             | Examples                                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------- |
-| IDEs & Desktop Apps  | VS Code, Cursor, Windsurf, Antigravity, Kiro, Zed, Claude, Copilot, JetBrains suite (13 IDEs), Eclipse, Android Studio |
+| IDEs & Desktop Apps  | VS Code, VSCodium, Cursor, Windsurf, Antigravity, Kiro, Zed, Claude, Copilot, JetBrains suite (13 IDEs), Eclipse, Android Studio |
 | AI CLI Tools         | Claude Code, Codex, Gemini CLI, Kiro CLI, GitHub Copilot CLI, Aider, OpenCode, Cursor Agent, Pi, Factory Droid, Amp, Grok Build, Kimi Code, Muse Code, Hermes Agent, Oh My Pi |
 | AI Agents            | Claude Cowork, OpenClaw, ClawdBot, GPT-Engineer                                          |
 | AI Frameworks        | Ollama, LM Studio, LocalAI, Text Generation WebUI                                        |
 | MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
 | Agent Plugins & Skills | Claude Code, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
-| IDE Extensions       | VS Code, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio        |
+| IDE Extensions       | VS Code, VSCodium, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio |
 | Browser Extensions   | Google Chrome, Microsoft Edge, Mozilla Firefox                                           |
 | Node.js Packages     | npm, yarn, pnpm, bun (opt-in)                                                            |
 | Homebrew Packages    | Formulae and casks with rich metadata (opt-in)                                            |
@@ -505,7 +505,7 @@ Dev Machine Guard is a single compiled binary that scans your developer environm
 **What it collects:**
 
 - Installed IDEs, AI tools, and their versions
-- IDE extension/plugin names, publishers, and versions (VS Code, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio)
+- IDE extension/plugin names, publishers, and versions (VS Code, VSCodium, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio)
 - Browser extension records read from the browsers' own state files (Chrome, Edge, Firefox): identity, enabled state, install source, and the permissions the browser currently honours. Browsing history, cookies, saved passwords, and page content are never opened
 - MCP server configuration (server names and commands only)
 - Credential locations: which AI tools, MCP servers and other developer tools keep credential material on disk, with a count, file protection and location per file. AI-tool findings also distinguish API keys, recognized tool-account credentials and other secrets. This describes stored material, not current use, a paid subscription or billing. Values are read on the device and never sent. An administrator can opt in to a short hint for recognized API keys: the provider prefix with three more characters, and the last four characters
