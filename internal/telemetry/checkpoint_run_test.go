@@ -42,7 +42,8 @@ type uploadBackend struct {
 	onFinalPut func()
 	finalDelay time.Duration
 	// progressDelay holds every progress run-status post (one carrying
-	// status_info); failedDelay holds every failed run-status post.
+	// status_info); failedDelay holds every failed run-status post. Either
+	// ends early when the client gives up.
 	progressDelay, failedDelay time.Duration
 }
 
@@ -106,7 +107,10 @@ func (b *uploadBackend) start(t *testing.T) {
 				}
 			}
 			b.mu.Unlock()
-			time.Sleep(delay)
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+			}
 			b.mu.Lock()
 			b.statuses = append(b.statuses, body)
 			b.mu.Unlock()

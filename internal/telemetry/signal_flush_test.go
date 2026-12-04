@@ -293,9 +293,12 @@ func withSignalDuringFinalUpload(t *testing.T, b *uploadBackend, sig os.Signal) 
 // the wait: the scan ends normally.
 func TestSignalDuringSuccessfulFinalUploadIsNotCancelled(t *testing.T) {
 	withFastBackoff(t)
-	// Budget 2s: 1.6s after the margin, of which the wait gets 1.2s.
-	t.Setenv(model.EnvContainerFlushBudget, "2s")
-	b := &uploadBackend{finalDelay: 200 * time.Millisecond, progressDelay: 1500 * time.Millisecond}
+	// Budget 5s: 4.5s after the margin, of which the wait gets 3.5s, ample
+	// for the scan body to return after a 200ms upload. Each progress post
+	// outlasts the client timeout on both attempts (about 6.5s), so joining
+	// the progress worker in Run's teardown always takes longer than the wait.
+	t.Setenv(model.EnvContainerFlushBudget, "5s")
+	b := &uploadBackend{finalDelay: 200 * time.Millisecond, progressDelay: 10 * time.Second}
 	b.start(t)
 	h := withSignalDuringFinalUpload(t, b, syscall.SIGTERM)
 	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
@@ -324,10 +327,10 @@ func TestSignalDuringSuccessfulFinalUploadIsNotCancelled(t *testing.T) {
 func TestSignalDuringSlowFinalUploadWaitsForTheReport(t *testing.T) {
 	withFastBackoff(t)
 	// Budget 4s: 3.5s after the margin, of which the wait gets 2.625s and the
-	// report the last 875ms. The final upload finishes at 3s, inside the
-	// report's slice; the report lands about 600ms after it starts.
+	// report the last 875ms. The report takes 500ms, from about 2.6s to
+	// 3.1s, and the final upload finishes at about 2.8s, while it is in flight.
 	t.Setenv(model.EnvContainerFlushBudget, "4s")
-	b := &uploadBackend{finalDelay: 3 * time.Second, failedDelay: 600 * time.Millisecond}
+	b := &uploadBackend{finalDelay: 2800 * time.Millisecond, failedDelay: 500 * time.Millisecond}
 	b.start(t)
 	h := withSignalDuringFinalUpload(t, b, syscall.SIGTERM)
 	scan := &signalScan{startID: testStartID, partial: "1", first: "1"}
