@@ -31,6 +31,8 @@ type fakeAPI struct {
 	mirrorDown     bool              // mirror downloads 404
 	badSig         map[string]bool   // remote asset -> signature over wrong data
 	checksumOver   map[string]string // remote asset -> served checksum override
+	notServed      map[string]bool   // remote asset -> 404 from every source
+	metaOverride   map[string]any    // windows latest-binary fields replaced (any JSON value)
 	eventStatus    int               // non-zero: run-status returns this
 	requests       []*http.Request
 	events         []map[string]any
@@ -49,6 +51,7 @@ func startFakeAPI(t testing.TB, useTLS bool) *fakeAPI {
 		releases:     map[string]map[string][]byte{},
 		badSig:       map[string]bool{},
 		checksumOver: map[string]string{},
+		notServed:    map[string]bool{},
 		githubHits:   map[string]int{},
 		mirrorHits:   map[string]int{},
 	}
@@ -94,6 +97,17 @@ func (f *fakeAPI) addUnixRelease(v, goos, arch string, agent []byte) {
 	f.releases[v][remote] = agent
 }
 
+// addFirewall attaches the on-device firewall zip to release v for arch.
+func (f *fakeAPI) addFirewall(v, arch string, zip []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases[v][firewallRemote(v, arch)] = zip
+}
+
+func firewallRemote(v, arch string) string {
+	return fmt.Sprintf("stepsecurity-ondevice-firewall-%s-windows_%s.zip", v, arch)
+}
+
 func (f *fakeAPI) setTarget(v string) { f.mu.Lock(); f.target = v; f.mu.Unlock() }
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -129,13 +143,16 @@ func (f *fakeAPI) latest(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	arch, v := q.Get("arch"), f.target
-	resp := map[string]string{"version": v}
+	resp := map[string]any{"version": v}
 	switch q.Get("os") {
 	case "windows":
 		resp["checksum"], resp["signed_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-windows_%s.exe", v, arch))
 		resp["launcher_checksum"], resp["signed_launcher_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-task-%s-windows_%s.exe", v, arch))
 		if !f.noLinuxFields {
 			resp["linux_checksum"], resp["signed_linux_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-linux_%s", v, arch))
+		}
+		if cs, sg := f.assetFields(v, firewallRemote(v, arch)); cs != "" {
+			resp["firewall_checksum"], resp["signed_firewall_checksum"] = cs, sg
 		}
 	case "darwin":
 		resp["checksum"], resp["signed_checksum"] = f.assetFields(v, fmt.Sprintf("stepsecurity-dev-machine-guard-%s-darwin", v))
@@ -144,6 +161,11 @@ func (f *fakeAPI) latest(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusBadRequest)
 		return
+	}
+	if q.Get("os") == "windows" {
+		for k, val := range f.metaOverride {
+			resp[k] = val
+		}
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -156,7 +178,7 @@ func (f *fakeAPI) download(prefix string, down *bool, hits map[string]int) http.
 		v, remote, _ := strings.Cut(rest, "/")
 		hits[remote]++
 		body, ok := f.releases[v][remote]
-		if *down || !ok {
+		if *down || !ok || f.notServed[remote] {
 			http.NotFound(w, r)
 			return
 		}

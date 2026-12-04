@@ -21,6 +21,12 @@ func FuzzNodeLockfiles(f *testing.F) {
 		`{"dependencies":{"x":{"version":"1","dependencies":{"y":{"version":"2"}}}}}`,
 		"packages:\n  x@1.0.0:\n    resolution: {integrity: sha512-test}\n",
 		"x@^1.0.0:\n  version \"1.0.0\"\n",
+		`"x@npm:y@1.0.0":
+  version: 1.0.0
+  resolution: "y@npm:1.0.0"
+"z@npm:x@2.0.0":
+  version: 2.0.0
+  resolution: "x@npm:2.0.0"`,
 		`{"packages":{"x":["x@1.0.0","",{},"sha512-test"]}}`,
 		"", "{", "\xff\x00",
 	} {
@@ -32,7 +38,9 @@ func FuzzNodeLockfiles(f *testing.F) {
 		}
 		d := NewNodeDistDetector(executor.NewMock())
 		direct := map[string]struct{}{"x": {}, "@scope/y": {}}
-		for _, parse := range []lockfileParser{d.parsePackageLock, d.parsePnpmLock, d.parseYarnLock, d.parseBunLock} {
+		for format, parse := range map[string]lockfileParser{
+			"npm": d.parsePackageLock, "pnpm": d.parsePnpmLock, "yarn": d.parseYarnLock, "bun": d.parseBunLock,
+		} {
 			before := bytes.Clone(data)
 			a := dedupSortPackages(parse(data, direct))
 			b := dedupSortPackages(parse(data, direct))
@@ -46,11 +54,21 @@ func FuzzNodeLockfiles(f *testing.F) {
 			if !slices.Equal(a, dedupSortPackages(a)) {
 				t.Fatal("normalization is not idempotent")
 			}
+			var yarnDirect map[model.NodePackage]bool
+			if format == "yarn" {
+				yarnDirect = make(map[model.NodePackage]bool)
+				for _, pkg := range parse(declaredYarnEntries(data, direct), nil) {
+					yarnDirect[pkg] = true
+				}
+			}
 			for i, p := range a {
 				if p.Name == "" || p.Version == "" {
 					t.Fatal("empty package identity")
 				}
 				_, want := direct[p.Name]
+				if format == "yarn" {
+					want = yarnDirect[model.NodePackage{Name: p.Name, Version: p.Version}]
+				}
 				if p.IsDirect != want {
 					t.Fatalf("directness for %q=%v, want %v", p.Name, p.IsDirect, want)
 				}
@@ -60,6 +78,40 @@ func FuzzNodeLockfiles(f *testing.F) {
 			}
 		}
 	})
+}
+
+// declaredYarnEntries keeps blocks requested by any declared dependency.
+// Parsing this subset without directness flags gives the expected resolved
+// identities, even when an alias shares a target with a transitive entry.
+func declaredYarnEntries(data []byte, direct map[string]struct{}) []byte {
+	var entries strings.Builder
+	keep := false
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			keep = false
+			header, ok := strings.CutSuffix(line, ":")
+			if !ok {
+				continue
+			}
+			for descriptor := range strings.SplitSeq(header, ", ") {
+				descriptor = strings.Trim(descriptor, `"`)
+				for name := range direct {
+					if descriptor == name || strings.HasPrefix(descriptor, name+"@") {
+						keep = true
+					}
+				}
+			}
+		}
+		if keep {
+			entries.WriteString(line)
+			entries.WriteByte('\n')
+		}
+	}
+	return []byte(entries.String())
 }
 
 func FuzzPythonMetadata(f *testing.F) {

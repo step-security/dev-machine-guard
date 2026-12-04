@@ -58,7 +58,10 @@ machine account, not just for logged-in users (HTTPS, port 443):
 | Your mirror, if configured | Only when the GitHub download fails (see [Download mirror](#download-mirror-optional)) |
 
 Each update downloads three files: the agent, the launcher and the Linux
-agent used for WSL scans (about 30 MB together).
+agent used for WSL scans (about 30 MB together). On a host that runs the
+on-device firewall (MSI property `INSTALLONDEVICEFIREWALL=1`) a release that
+carries the firewall adds a fourth, the firewall zip (about 3 MB), from the
+same places; it is copied from the running version when unchanged.
 
 ### TLS inspection
 
@@ -156,7 +159,9 @@ Mirror the three files for each version and architecture you run:
 `stepsecurity-dev-machine-guard-<version>-windows_<arch>.exe`,
 `stepsecurity-dev-machine-guard-task-<version>-windows_<arch>.exe` and
 `stepsecurity-dev-machine-guard-<version>-linux_<arch>`, where `<arch>`
-is `amd64` or `arm64`. The URL must be `https://`, with no user name,
+is `amd64` or `arm64`. Hosts that run the on-device firewall also fetch
+`stepsecurity-ondevice-firewall-<version>-windows_<arch>.zip` for releases
+that carry it; mirror it too if you run the firewall. The URL must be `https://`, with no user name,
 password, query or fragment. The mirror is tried only when the GitHub
 download fails, and its files go through the same signature checks, so
 the mirror itself needs no special trust.

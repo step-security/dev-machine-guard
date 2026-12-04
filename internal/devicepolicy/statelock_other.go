@@ -16,3 +16,5 @@ func tryLockHandle(*os.File) (bool, error) { return false, nil }
 func unlockHandle(*os.File) {}
 
 func lockUnavailable(error) bool { return true }
+
+func lockOpenBusy(error) bool { return false }

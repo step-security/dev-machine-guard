@@ -24,6 +24,23 @@ const (
 // its manifest.
 var VersionFiles = []string{AgentFile, LauncherFile, LinuxFile}
 
+// The on-device firewall release zip a Windows MSI may carry (only when it
+// was installed with INSTALLONDEVICEFIREWALL=1), byte for byte the
+// firewall release's asset, with its sha256 and that release's signed
+// checksum. Self-update adds them to a version on hosts where
+// install_on_device_firewall is on. The agent's firewall step installs the
+// firewall from them, with no download.
+const (
+	FirewallZipFile = "stepsecurity-ondevice-firewall.zip"
+	FirewallSumFile = FirewallZipFile + ".sha256"
+	FirewallSigFile = FirewallZipFile + ".sha256.sig"
+)
+
+// OptionalVersionFiles may be in a version directory. When present they are
+// listed in its manifest, but they never decide whether the version is
+// valid (VerifyVersionDir ignores them); their readers verify them.
+var OptionalVersionFiles = []string{FirewallZipFile, FirewallSumFile, FirewallSigFile}
+
 // maxManifestSize bounds what ReadManifest reads.
 const maxManifestSize = 64 << 10
 
@@ -104,6 +121,13 @@ func VerifyVersionDir(dir string, v Version) error {
 			return fmt.Errorf("updatestate: %s in %s does not match its manifest hash", name, dir)
 		}
 	}
+	// OptionalVersionFiles (the on-device firewall zip and its sidecars) are
+	// deliberately not checked: a missing or changed firewall file (an AV
+	// quarantining the zip, INSTALLONDEVICEFIREWALL=0 removing the seed's)
+	// must never make the agent version invalid, roll back a version on
+	// probation or send the bootstrap to the seed. Whoever reads them
+	// verifies them: the firewall step (release-key signature, sha256,
+	// Authenticode) and the updater's carry-forward (manifest hash).
 	return nil
 }
 

@@ -1,0 +1,10 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror>
+      <id>maven-default-http-blocker</id>
+      <url>http://0.0.0.0/</url>
+      <mirrorOf>external:http:*</mirrorOf>
+      <blocked>true</blocked>
+    </mirror>
+  </mirrors>
+</settings>

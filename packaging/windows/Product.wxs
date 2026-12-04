@@ -18,6 +18,15 @@
                               architecture: Windows on ARM runs an aarch64
                               WSL2 kernel. Windows never executes it.
     -d Arch=<x64|arm64>       selects InstallScope + UpgradeCode
+    -d FirewallZipPath=<path> optional: the on-device firewall release zip
+                              of the MSI's arch (byte for byte the firewall
+                              release asset), installed as
+                              seed\<Version>\stepsecurity-ondevice-firewall.zip
+                              ONLY when the install asks for the firewall
+                              (INSTALLONDEVICEFIREWALL=1, remembered).
+    -d FirewallSumPath=<path> optional: that zip's .sha256 (same rule)
+    -d FirewallSigPath=<path> optional: that zip's .sha256.sig (same rule;
+                              release builds always pass it)
 
   Self-update layout (see internal/launcher/bootstrap.go):
 
@@ -26,6 +35,8 @@
       seed\<Version>\{stepsecurity-dev-machine-guard.exe,
                      stepsecurity-dev-machine-guard-task.exe,
                      dmg-linux}                       MSI (read-only fallback)
+                     {stepsecurity-ondevice-firewall.zip, .sha256, .sha256.sig}
+                                                      MSI, only with the firewall
       versions\, state\                               updater-owned, created by
                                                       the adopt-seed CA
 
@@ -108,6 +119,59 @@
          1 opts it back in (auto_update:true). Unset leaves the setting as
          it is; a fresh install then uses the config default (on). -->
     <Property Id="AUTOUPDATE"    Secure="yes"/>
+    <!-- INSTALLONDEVICEFIREWALL (no default), the AUTOUPDATE pattern: 1
+         writes install_on_device_firewall:true into the machine config, and
+         the SYSTEM update tick then installs and upgrades the on-device
+         firewall (StepSecurityOnDeviceFirewall service) in
+         %ProgramFiles%\StepSecurity\OnDeviceFirewall; 0 writes false
+         (no new install; a present firewall is removed only through the
+         console's removal feature). Unset leaves the setting as it is. Also a
+         bootstrap.json key (install_on_device_firewall). -->
+    <Property Id="INSTALLONDEVICEFIREWALL" Secure="yes"/>
+
+    <!-- Remembering the firewall choice. Windows Installer keeps no
+         command-line property, so a later repair or major upgrade without
+         INSTALLONDEVICEFIREWALL would otherwise drop the firewall zip from
+         the seed. The choice is kept in HKLM\Software\StepSecurity
+         InstallOnDeviceFirewall ("1", written by the FirewallChoice
+         component) and read back here by AppSearch, which runs before a
+         major upgrade removes the old product. FIREWALLSEED is the
+         effective choice: the command line when it is a true value, else
+         the remembered value unless the command line is a false value. The
+         true and false sets are exactly what configure accepts (Go's
+         strconv.ParseBool), so a value configure rejects (say "maybe")
+         changes nothing here either. An explicit false value clears it
+         (the zip and the value go; the installed firewall stays until the
+         console removes it). The enabled state the agent acts on
+         is config.json install_on_device_firewall, which an install without
+         the property never changes. -->
+    <Property Id="FIREWALLREMEMBERED" Secure="yes">
+      <RegistrySearch Id="FirewallRememberedSearch"
+                      Root="HKLM"
+                      Key="Software\StepSecurity"
+                      Name="InstallOnDeviceFirewall"
+                      Type="raw"
+                      Bitness="always64"/>
+    </Property>
+    <?ifdef FirewallZipPath?>
+    <SetProperty Id="FIREWALLSEED"
+                 Value="1"
+                 After="AppSearch"
+                 Sequence="both"
+                 Condition="INSTALLONDEVICEFIREWALL=&quot;1&quot; OR INSTALLONDEVICEFIREWALL=&quot;t&quot; OR INSTALLONDEVICEFIREWALL=&quot;T&quot; OR INSTALLONDEVICEFIREWALL=&quot;true&quot; OR INSTALLONDEVICEFIREWALL=&quot;TRUE&quot; OR INSTALLONDEVICEFIREWALL=&quot;True&quot; OR (FIREWALLREMEMBERED=&quot;1&quot; AND NOT (INSTALLONDEVICEFIREWALL=&quot;0&quot; OR INSTALLONDEVICEFIREWALL=&quot;f&quot; OR INSTALLONDEVICEFIREWALL=&quot;F&quot; OR INSTALLONDEVICEFIREWALL=&quot;false&quot; OR INSTALLONDEVICEFIREWALL=&quot;FALSE&quot; OR INSTALLONDEVICEFIREWALL=&quot;False&quot;))"/>
+    <?else?>
+    <!-- An MSI built with no firewall zip (no Windows firewall release
+         pinned): INSTALLONDEVICEFIREWALL=1 is a no-op. FIREWALLSEED is never
+         set, so no choice is remembered, and the agent's configure (run by
+         RunConfigureOnDeviceFirewall) leaves install_on_device_firewall
+         off on an install with no firewall zip. This property only puts
+         the reason in the verbose install log. -->
+    <SetProperty Id="ONDEVICEFIREWALLNOTINCLUDED"
+                 Value="This MSI does not include the on-device firewall: INSTALLONDEVICEFIREWALL is ignored, nothing is remembered and the firewall is not turned on"
+                 After="AppSearch"
+                 Sequence="both"
+                 Condition="INSTALLONDEVICEFIREWALL=&quot;1&quot; OR INSTALLONDEVICEFIREWALL=&quot;t&quot; OR INSTALLONDEVICEFIREWALL=&quot;T&quot; OR INSTALLONDEVICEFIREWALL=&quot;true&quot; OR INSTALLONDEVICEFIREWALL=&quot;TRUE&quot; OR INSTALLONDEVICEFIREWALL=&quot;True&quot;"/>
+    <?endif?>
 
     <!-- Empty disable=do-not-allow-modify in Add/Remove Programs.
          Customers manage via SCCM, not via the user-facing ARP. -->
@@ -149,6 +213,37 @@
                     Name="dmg-linux"
                     KeyPath="yes"/>
             </Component>
+            <!-- The on-device firewall, as inert payload: the agent's
+                 firewall step verifies and installs it (no download). The
+                 MSI never installs the service itself. Copied only with the
+                 firewall (FIREWALLSEED). Transitive: a repair re-evaluates
+                 the condition, so REINSTALL with INSTALLONDEVICEFIREWALL=1
+                 adds the zip to a host installed without it, and =0 removes
+                 it. -->
+            <?ifdef FirewallZipPath?>
+            <Component Id="SeedFirewallZip" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallZip"
+                    Source="$(var.FirewallZipPath)"
+                    Name="stepsecurity-ondevice-firewall.zip"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
+            <?ifdef FirewallSumPath?>
+            <Component Id="SeedFirewallSum" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallSum"
+                    Source="$(var.FirewallSumPath)"
+                    Name="stepsecurity-ondevice-firewall.zip.sha256"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
+            <?ifdef FirewallSigPath?>
+            <Component Id="SeedFirewallSig" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+              <File Id="DMGSeedFirewallSig"
+                    Source="$(var.FirewallSigPath)"
+                    Name="stepsecurity-ondevice-firewall.zip.sha256.sig"
+                    KeyPath="yes"/>
+            </Component>
+            <?endif?>
           </Directory>
         </Directory>
         <!-- Stable registry marker for Intune/SCCM detection rules.
@@ -160,6 +255,19 @@
              versions even when the binary is at the same path.
              Self-update never writes it (it writes RunningVersion), so the
              detection rule stays true and Intune never reinstalls. -->
+        <!-- The remembered firewall choice (see FIREWALLREMEMBERED); only
+             in an MSI that carries the firewall zip. -->
+        <?ifdef FirewallZipPath?>
+        <Component Id="FirewallChoice" Bitness="always64" Condition="FIREWALLSEED" Transitive="yes">
+          <RegistryValue
+              Root="HKLM"
+              Key="Software\StepSecurity"
+              Name="InstallOnDeviceFirewall"
+              Type="string"
+              Value="1"
+              KeyPath="yes"/>
+        </Component>
+        <?endif?>
         <Component Id="VersionRegistry" Bitness="always64">
           <RegistryValue
               Root="HKLM"
@@ -183,6 +291,16 @@
       <ComponentRef Id="SeedLauncher"/>
       <ComponentRef Id="SeedLinuxBinary"/>
       <ComponentRef Id="VersionRegistry"/>
+      <?ifdef FirewallZipPath?>
+      <ComponentRef Id="FirewallChoice"/>
+      <ComponentRef Id="SeedFirewallZip"/>
+      <?endif?>
+      <?ifdef FirewallSumPath?>
+      <ComponentRef Id="SeedFirewallSum"/>
+      <?endif?>
+      <?ifdef FirewallSigPath?>
+      <ComponentRef Id="SeedFirewallSig"/>
+      <?endif?>
     </Feature>
 
     <!--
@@ -241,6 +359,13 @@
                   Impersonate="no"
                   Return="ignore"/>
 
+    <CustomAction Id="RunConfigureOnDeviceFirewall"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore"/>
+
     <CustomAction Id="RunAdoptSeed"
                   BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec64"
@@ -271,7 +396,9 @@
 
     <!-- Stop running DMG processes before any file action (install,
          repair, upgrade, uninstall) and wait until none holds an MSI-owned
-         file (D29). A scan or update tick holds the bootstrap (an MSI file)
+         file (D29). The on-device firewall under OnDeviceFirewall\ is left
+         running (helpers from this MSI on; an older installed MSI's helper
+         still kills it on the transaction that replaces that MSI). A scan or update tick holds the bootstrap (an MSI file)
          for its whole run; util:CloseApplication terminated it without
          waiting, and the file copy ~10 ms later still found the dying
          process's image in use (a reboot). It runs a helper copy of the
@@ -348,6 +475,15 @@
                  Before="RunConfigureAutoUpdate"
                  Condition="AUTOUPDATE AND NOT REMOVE=&quot;ALL&quot;"/>
 
+    <!-- INSTALLONDEVICEFIREWALL=0|1: same rules as AUTOUPDATE (install,
+         upgrade and repair; unset runs nothing; a bad value is logged and
+         ignored). -->
+    <SetProperty Id="RunConfigureOnDeviceFirewall"
+                 Value='"[SEEDFOLDER]stepsecurity-dev-machine-guard.exe" configure --non-interactive --install-on-device-firewall=[INSTALLONDEVICEFIREWALL]'
+                 Sequence="execute"
+                 Before="RunConfigureOnDeviceFirewall"
+                 Condition="INSTALLONDEVICEFIREWALL AND NOT REMOVE=&quot;ALL&quot;"/>
+
     <SetProperty Id="RunAdoptSeed"
                  Value='"[INSTALLFOLDER]stepsecurity-dev-machine-guard-bootstrap.exe" adopt-seed --seed-dir "[SEEDFOLDER]."'
                  Sequence="execute"
@@ -398,6 +534,7 @@
       On install, upgrade and repair (NOT REMOVE="ALL"):
         InstallFiles → RunConfigureFromFile OR RunConfigureInline
                      → RunConfigureAutoUpdate (AUTOUPDATE set)
+                     → RunConfigureOnDeviceFirewall (INSTALLONDEVICEFIREWALL set)
                      → RunAdoptSeedRollback (rollback-only) → RunAdoptSeed
                      → RunInstallScheduledTask → RunAdoptSeedCommit (commit-only)
         install is idempotent and (re)creates all three tasks, so a repair
@@ -405,7 +542,8 @@
         so the first scan the install CA triggers finds state.json.
       On a real uninstall (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE):
         RunUninstallScheduledTask → RemoveFiles
-        (tasks, running DMG processes, versions\, state\, RunningVersion;
+        (the on-device firewall first, when present; then tasks, running
+        DMG processes, versions\, state\, RunningVersion;
         `uninstall` first retires the device in the dashboard when
         config.json has retire_on_uninstall, set via RETIREONUNINSTALL=1 or
         the bootstrap file at install time)
@@ -435,8 +573,11 @@
       <Custom Action="RunConfigureAutoUpdate"
               After="RunConfigureInline"
               Condition="AUTOUPDATE AND NOT REMOVE=&quot;ALL&quot;"/>
-      <Custom Action="RunAdoptSeedRollback"
+      <Custom Action="RunConfigureOnDeviceFirewall"
               After="RunConfigureAutoUpdate"
+              Condition="INSTALLONDEVICEFIREWALL AND NOT REMOVE=&quot;ALL&quot;"/>
+      <Custom Action="RunAdoptSeedRollback"
+              After="RunConfigureOnDeviceFirewall"
               Condition="NOT REMOVE=&quot;ALL&quot;"/>
       <Custom Action="RunAdoptSeed"
               After="RunAdoptSeedRollback"

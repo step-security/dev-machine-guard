@@ -1,0 +1,19 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <!-- StepSecurity java maven mdm mirror begin -->
+    <mirror>
+      <id>stepsecurity-00000000000000000000000000000000</id>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+    <!-- StepSecurity java maven mdm mirror end -->
+  </mirrors>
+  <servers>
+    <!-- StepSecurity java maven mdm server begin -->
+    <server>
+      <id>stepsecurity-00000000000000000000000000000000</id>
+      <username>step-security</username>
+      <password>fixture::dev:TESTSERIAL</password>
+    </server>
+    <!-- StepSecurity java maven mdm server end -->
+  </servers>
+</settings>

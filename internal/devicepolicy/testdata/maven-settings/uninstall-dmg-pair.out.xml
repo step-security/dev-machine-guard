@@ -1,0 +1,21 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <mirrors>
+    <mirror>
+      <id>corp</id>
+      <url>https://repo.corp.example/maven</url>
+      <mirrorOf>internal-repo</mirrorOf>
+    </mirror>
+  </mirrors>
+  <servers>
+    <server>
+      <id>corp</id>
+      <username>dev</username>
+      <password>corp-password</password>
+    </server>
+  </servers>
+  <profiles>
+    <profile>
+      <id>corp</id>
+    </profile>
+  </profiles>
+</settings>

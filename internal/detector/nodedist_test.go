@@ -272,3 +272,30 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestParseYarnLock_BerryAliasIdentity(t *testing.T) {
+	lock := []byte(`__metadata:
+  version: 8
+
+"ethers-v6@npm:ethers@6.13.5":
+  version: 6.13.5
+  resolution: "ethers@npm:6.13.5"
+  dependencies:
+    resolution: "unrelated@npm:1.0.0"
+    version: "npm:1.0.0"
+
+"ethers-v6@npm:1.0.0":
+  version: 1.0.0
+  resolution: "ethers-v6@npm:1.0.0"
+
+"@local/alias@npm:@vendor/pkg@2, other-alias@npm:@vendor/pkg@2":
+  resolution: "@vendor/pkg@npm:2.0.0"
+  version: 2.0.0
+
+"transitive-alias@npm:leaf@3":
+  version: 3.0.0
+  resolution: "leaf@npm:3.0.0"`)
+	direct := map[string]struct{}{"ethers-v6": {}, "other-alias": {}}
+	assertPkgs(t, newDistDetector().parseYarnLock(lock, direct),
+		"ethers@6.13.5+direct", "ethers-v6@1.0.0+direct", "@vendor/pkg@2.0.0+direct", "leaf@3.0.0")
+}

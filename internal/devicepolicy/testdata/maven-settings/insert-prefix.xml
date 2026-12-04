@@ -1,0 +1,7 @@
+<s:settings xmlns:s="http://maven.apache.org/SETTINGS/1.0.0">
+  <s:servers>
+    <s:server>
+      <s:id>corp</s:id>
+    </s:server>
+  </s:servers>
+</s:settings>

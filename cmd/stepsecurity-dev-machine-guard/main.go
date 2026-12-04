@@ -286,7 +286,12 @@ func main() {
 				opts.Values["api_key"] = key
 			}
 		}
-		if cfg.NonInteractive || opts.HasAny() {
+		// Turning the on-device firewall on where there is no firewall zip
+		// to install (an MSI built without one) is dropped with a message.
+		onlyFirewall := len(opts.Values) == 1 && opts.FromFile == ""
+		if dropFirewallWithoutBundle(opts.Values, os.Stderr) && onlyFirewall {
+			// Nothing else to change.
+		} else if cfg.NonInteractive || opts.HasAny() {
 			if err := config.RunConfigureNonInteractive(opts); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				// os.Exit skips defers; drain the stderr tee so configure errors are visible.
@@ -430,6 +435,7 @@ func main() {
 			if err := schtasks.RunNow(exec, log); err != nil {
 				log.Warn("could not trigger initial scan (%v) — the scheduled task will fire on its next interval", err)
 			}
+			startFirewallSoon(exec, log)
 			runHookStateReconcile(exec, log, cfg)
 			return
 		}
@@ -516,7 +522,15 @@ func main() {
 		retireIDs := retireCandidatesOnUninstall(exec, log, cfg)
 		switch runtime.GOOS {
 		case model.PlatformWindows:
-			if err := schtasks.Uninstall(exec, log); err != nil {
+			// The on-device firewall first (MSI layout only), while its
+			// config and the update state are still in place. Its lock stays
+			// held until the scheduled tasks are deleted and DMG's processes
+			// are stopped, so an update tick (a CLI uninstall runs outside
+			// msiexec) cannot install it again mid-teardown.
+			releaseFirewall := removeFirewallOnUninstall(exec, log)
+			err := schtasks.Uninstall(exec, log)
+			releaseFirewall()
+			if err != nil {
 				log.Error("%v", err)
 				os.Exit(1)
 			}
@@ -1184,6 +1198,14 @@ func runPackageConfigLanes(exec executor.Executor, log *progress.Logger, fetcher
 		wrapped := fmt.Errorf("go package-config enforce: %w", goErr)
 		log.Warn("%s", redact.String(wrapped.Error()))
 	}
+
+	javaCtx, javaCancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+	javaErr := runJavaPackageConfigLane(javaCtx, exec, log, fetcher, reporter, customerID, serial, platform)
+	javaCancel()
+	if javaErr != nil {
+		wrapped := fmt.Errorf("java package-config enforce: %w", javaErr)
+		log.Warn("%s", redact.String(wrapped.Error()))
+	}
 }
 
 func runNPMPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
@@ -1244,6 +1266,20 @@ func runPyPIPackageConfigLane(ctx context.Context, exec executor.Executor, log *
 
 func runGoPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
 	coordinator := &devicepolicy.GoCoordinator{
+		Fetcher:    fetcher,
+		Reporter:   reporter,
+		Exec:       exec,
+		CustomerID: customerID,
+		DeviceID:   serial,
+		Platform:   platform,
+		Logf:       func(format string, args ...any) { log.Debug(format, args...) },
+		Warnf:      log.Warn,
+	}
+	return coordinator.Reconcile(ctx)
+}
+
+func runJavaPackageConfigLane(ctx context.Context, exec executor.Executor, log *progress.Logger, fetcher devicepolicy.Fetcher, reporter devicepolicy.Reporter, customerID, serial, platform string) error {
+	coordinator := &devicepolicy.JavaCoordinator{
 		Fetcher:    fetcher,
 		Reporter:   reporter,
 		Exec:       exec,

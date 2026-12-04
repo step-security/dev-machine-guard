@@ -255,6 +255,20 @@ func TestRunNow_NonZeroExit(t *testing.T) {
 	}
 }
 
+// RunUpdateNow fires the SYSTEM update task (MSI installs with the firewall).
+func TestRunUpdateNow(t *testing.T) {
+	mock := executor.NewMock()
+	mock.SetGOOS("windows")
+	mock.SetCommand("SUCCESS", "", 0, "schtasks", "/run", "/tn", updateTaskName)
+	if err := RunUpdateNow(mock, newTestLogger()); err != nil {
+		t.Fatalf("RunUpdateNow: %v", err)
+	}
+	mock.SetCommand("", "ERROR: The system cannot find the file specified.", 1, "schtasks", "/run", "/tn", updateTaskName)
+	if err := RunUpdateNow(mock, newTestLogger()); err == nil || !strings.Contains(err.Error(), "exit code 1") {
+		t.Fatalf("non-zero exit: %v", err)
+	}
+}
+
 // The task action must invoke the binary directly. A `cmd /c` wrapper
 // (the pre-fix form) spawns a console window every time Task Scheduler
 // fires the task under an interactive user session.
@@ -679,5 +693,37 @@ func TestPerSessionScanning_OnSharedHost(t *testing.T) {
 	device.ResetPerSessionForTest()
 	if !perSessionScanning(mock) {
 		t.Fatal("a shared host must register the task with the parallel instance policy")
+	}
+}
+
+// timedOnly records RunWithTimeout's deadline and fails a plain Run, which
+// cannot be bounded.
+type timedOnly struct {
+	executor.Executor
+	t       *testing.T
+	timeout time.Duration
+}
+
+func (e *timedOnly) Run(context.Context, string, ...string) (string, string, int, error) {
+	e.t.Error("untimed Run used: an unresponsive Task Scheduler would block the MSI's install action")
+	return "", "", 1, nil
+}
+
+func (e *timedOnly) RunWithTimeout(ctx context.Context, d time.Duration, name string, args ...string) (string, string, int, error) {
+	e.timeout = d
+	return e.Executor.RunWithTimeout(ctx, d, name, args...)
+}
+
+// RunUpdateNow runs from the MSI's deferred install action: it must be bounded.
+func TestRunUpdateNow_Bounded(t *testing.T) {
+	mock := executor.NewMock()
+	mock.SetGOOS("windows")
+	mock.SetCommand("SUCCESS", "", 0, "schtasks", "/run", "/tn", updateTaskName)
+	e := &timedOnly{Executor: mock, t: t}
+	if err := RunUpdateNow(e, newTestLogger()); err != nil {
+		t.Fatal(err)
+	}
+	if e.timeout <= 0 || e.timeout > time.Minute {
+		t.Errorf("timeout %s, want a bound of at most a minute", e.timeout)
 	}
 }
