@@ -318,38 +318,46 @@ func observed(data []byte, fill func(data []byte, f *fold) bool) observation {
 	return f.result()
 }
 
-// parser turns one source's bytes into an observation.
-type parser func(data []byte) observation
+// parser turns one source's bytes into its result. Fragments says whether the
+// tenant opted in to key fragments.
+type parser func(data []byte, fragments bool) parsed
+
+// countOnly adapts a format that reports neither kinds nor fragments.
+func countOnly(parse func(data []byte) observation) parser {
+	return func(data []byte, _ bool) parsed {
+		return parsed{observation: parse(data)}
+	}
+}
 
 // parsers is the whole dispatch: one entry per catalog source that gets read.
 // Keeping it as data makes its invariant checkable — every source the agent opens
 // has a reader, and every reader is reachable from a source — so a source added
 // without one fails the suite rather than reporting an unreadable file.
 var parsers = map[string]parser{
-	sourceAWSCredentials:       parseAWSProfiles,
-	sourceAWSConfig:            parseAWSProfiles,
-	sourceGCPADC:               parseGCPADC,
-	sourceGitCredentials:       parseGitCredentials,
-	sourceNetrc:                parseNetrc,
+	sourceAWSCredentials:       countOnly(parseAWSProfiles),
+	sourceAWSConfig:            countOnly(parseAWSProfiles),
+	sourceGCPADC:               countOnly(parseGCPADC),
+	sourceGitCredentials:       countOnly(parseGitCredentials),
+	sourceNetrc:                countOnly(parseNetrc),
 	sourceGitHubCLIHosts:       parseGitHubCLIHosts,
-	sourceNPMRC:                parseNPMRC,
-	sourcePypirc:               parsePypirc,
-	sourceDockerConfig:         parseDockerConfig,
-	sourceKubeconfig:           parseKubeconfig,
-	sourceTerraformCredentials: parseTerraformCredentials,
-	sourceVaultToken:           parseVaultToken,
-	sourceInsomnia:             parseInsomnia,
+	sourceNPMRC:                countOnly(parseNPMRC),
+	sourcePypirc:               countOnly(parsePypirc),
+	sourceDockerConfig:         countOnly(parseDockerConfig),
+	sourceKubeconfig:           countOnly(parseKubeconfig),
+	sourceTerraformCredentials: countOnly(parseTerraformCredentials),
+	sourceVaultToken:           countOnly(parseVaultToken),
+	sourceInsomnia:             countOnly(parseInsomnia),
 }
 
 // parseSource reads one location with the parser its source declares. A source
 // with no parser is reported uninterpreted rather than empty: describing the file
 // as holding nothing would turn this agent's own gap into a claim about the machine.
-func parseSource(s source, data []byte) observation {
+func parseSource(s source, data []byte, fragments bool) parsed {
 	parse, ok := parsers[s.ID]
 	if !ok {
-		return unparseable()
+		return parsed{observation: unparseable()}
 	}
-	return parse(data)
+	return parse(data, fragments)
 }
 
 // awsInlineSecretKeys hold usable material in the file itself. Only presence is
@@ -641,9 +649,10 @@ type fileInput struct {
 	Fragments bool
 }
 
-// parsed is one file's observation plus what only these sources can report: an
+// parsed is one file's observation plus what only some sources report: an
 // encrypted store whose contents cannot be counted, a reference this build
-// could not resolve, and the files a reference names.
+// could not resolve, the files a reference names, and kinds and fragments.
+// Each is filled only by the sources that report it.
 type parsed struct {
 	observation
 	Opaque     bool
@@ -736,10 +745,14 @@ func (f *fold) keyKind(value string, kind credentialKind) {
 	if !f.entryKind(kind) || !f.fragments {
 		return
 	}
-	hint, ok := keyHint(value)
-	if !ok {
-		return
+	if hint, ok := keyHint(value); ok {
+		f.hint(hint, 1)
 	}
+}
+
+// hint keeps n occurrences of one fragment, grouped with equal ones, within
+// the per-finding bound.
+func (f *fold) hint(hint model.CredentialKeyFragment, n int) {
 	if _, seen := f.hints[hint]; !seen && len(f.hints) >= maxHintsPerFinding {
 		f.dropped = true
 		return
@@ -747,7 +760,7 @@ func (f *fold) keyKind(value string, kind credentialKind) {
 	if f.hints == nil {
 		f.hints = map[model.CredentialKeyFragment]int{}
 	}
-	f.hints[hint]++
+	f.hints[hint] += n
 }
 
 // absorb adds another fold's entries and fragments to this one.
@@ -769,14 +782,7 @@ func (f *fold) absorb(o *fold) {
 		return
 	}
 	for hint, n := range o.hints {
-		if _, seen := f.hints[hint]; !seen && len(f.hints) >= maxHintsPerFinding {
-			f.dropped = true
-			continue
-		}
-		if f.hints == nil {
-			f.hints = map[model.CredentialKeyFragment]int{}
-		}
-		f.hints[hint] += n
+		f.hint(hint, n)
 	}
 }
 
@@ -818,13 +824,20 @@ var keyFamilies = []keyFamily{
 	{"anthropic_admin_api_key", "sk-ant-admin01-", regexp.MustCompile(`^sk-ant-admin01-[A-Za-z0-9_-]{93}AA$`)},
 	{"anthropic_api_key", "sk-ant-api03-", regexp.MustCompile(`^sk-ant-api03-[A-Za-z0-9_-]{93}AA$`)},
 	{"openai_service_account_api_key", "sk-svcacct-", regexp.MustCompile(`^sk-svcacct-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})$`)},
-	{"github_fine_grained_pat", "github_pat_", regexp.MustCompile(`^github_pat_[A-Za-z0-9_]{82}$`)},
+	githubFineGrainedPAT,
 	{"openai_admin_api_key", "sk-admin-", regexp.MustCompile(`^sk-admin-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})$`)},
 	{"openrouter_api_key", "sk-or-v1-", regexp.MustCompile(`^sk-or-v1-[0-9a-f]{64}$`)},
 	{"openai_project_api_key", "sk-proj-", regexp.MustCompile(`^sk-proj-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})$`)},
-	{"github_classic_pat", "ghp_", regexp.MustCompile(`^ghp_[A-Za-z0-9]{36}$`)},
+	githubClassicPAT,
 	{"openai_legacy_api_key", "sk-", regexp.MustCompile(`^sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}$`)},
 }
+
+// The GitHub token families, named because the GitHub CLI's hosts file sorts
+// its tokens by them.
+var (
+	githubFineGrainedPAT = keyFamily{"github_fine_grained_pat", "github_pat_", regexp.MustCompile(`^github_pat_[A-Za-z0-9_]{82}$`)}
+	githubClassicPAT     = keyFamily{"github_classic_pat", "ghp_", regexp.MustCompile(`^ghp_[A-Za-z0-9]{36}$`)}
+)
 
 // keyFamilyOf returns the family a value wholly belongs to, if any.
 func keyFamilyOf(value string) (keyFamily, bool) {
@@ -836,19 +849,24 @@ func keyFamilyOf(value string) (keyFamily, bool) {
 	return keyFamily{}, false
 }
 
-// keyHint derives a recognized key's fragment: the family prefix and the next
-// three characters, and the last four. Both are copied so the fragment does
-// not keep the whole key reachable.
+// keyHint derives a recognized key's fragment.
 func keyHint(value string) (model.CredentialKeyFragment, bool) {
 	family, ok := keyFamilyOf(value)
 	if !ok {
 		return model.CredentialKeyFragment{}, false
 	}
+	return family.hint(value), true
+}
+
+// hint derives the fragment of a value whose whole form matches this family:
+// the family prefix and the next three characters, and the last four. Both are
+// copied so the fragment does not keep the whole key reachable.
+func (k keyFamily) hint(value string) model.CredentialKeyFragment {
 	return model.CredentialKeyFragment{
-		CredentialType: family.typ,
-		Prefix:         strings.Clone(value[:len(family.prefix)+3]),
+		CredentialType: k.typ,
+		Prefix:         strings.Clone(value[:len(k.prefix)+3]),
 		Suffix:         strings.Clone(value[len(value)-4:]),
-	}, true
+	}
 }
 
 // grammar is one client's rule for telling a value written into its file from a
@@ -1286,8 +1304,8 @@ func holdsValues(v any) bool {
 	return false
 }
 
-// observedKeys is observed for an AI-tool or MCP file, carrying the fragments
-// of the keys it counted.
+// observedKeys is observed for a file that also reports kinds, carrying the
+// fragments of the keys it counted.
 func observedKeys(data []byte, fragments bool, fill func(data []byte, f *fold) bool) parsed {
 	var p parsed
 	p.observation = observed(data, func(data []byte, f *fold) bool {
