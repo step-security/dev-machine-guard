@@ -54,6 +54,7 @@ type runStatusBody struct {
 	InvocationMethod string         `json:"invocation_method,omitempty"`
 	ErrorMessage     string         `json:"error_message,omitempty"`
 	StatusInfo       *RunStatusInfo `json:"status_info,omitempty"`
+	StartID          string         `json:"start_id,omitempty"` // the container worker's run; "" for a host scan
 }
 
 // fatalReporter holds the in-flight Run's once-only failure reporter.
@@ -126,6 +127,7 @@ func reportRunStatus(ctx context.Context, log *progress.Logger,
 		AgentVersion:     buildinfo.Version,
 		Platform:         runtime.GOOS,
 		InvocationMethod: invocationMethod,
+		StartID:          containerStartID(),
 	}
 	if status == runStatusFailed {
 		if errMsg == "" {
@@ -170,6 +172,7 @@ func postProgress(ctx context.Context, log *progress.Logger,
 		Platform:         runtime.GOOS,
 		InvocationMethod: invocationMethod,
 		StatusInfo:       &infoCopy,
+		StartID:          containerStartID(),
 	}
 	postRunStatusWithRetry(ctx, log, body, runStatusProgressAttempts)
 }
