@@ -701,6 +701,8 @@ func ideDisplayName(ideType string) string {
 	switch ideType {
 	case "vscode":
 		return "Visual Studio Code"
+	case "vscodium":
+		return "VSCodium"
 	case "cursor":
 		return "Cursor"
 	case "windsurf":

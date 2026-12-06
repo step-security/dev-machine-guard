@@ -1,7 +1,11 @@
 package detector
 
 import (
+	"context"
+	"os"
 	"testing"
+
+	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
 func TestParseExtensionDir_Valid(t *testing.T) {
@@ -78,5 +82,39 @@ func TestParseExtensionDir_ID(t *testing.T) {
 	}
 	if ext.IDEType != "vscode" {
 		t.Errorf("expected vscode, got %s", ext.IDEType)
+	}
+}
+
+func TestExtensionDetector_VSCodiumUsesOSSDataDir(t *testing.T) {
+	mock := executor.NewMock()
+	mock.SetDirEntries("/Users/testuser/.vscode-oss/extensions", []os.DirEntry{
+		mockDir("ms-python.python-2024.22.0"),
+	})
+	mock.SetDirEntries("/Users/testuser/.vscode/extensions", []os.DirEntry{
+		mockDir("dbaeumer.vscode-eslint-3.0.10"),
+	})
+
+	results := NewExtensionDetector(mock).Detect(context.Background(), nil, nil)
+
+	codiumN, codeN := 0, 0
+	for _, r := range results {
+		switch r.IDEType {
+		case "vscodium":
+			codiumN++
+			if r.ID != "ms-python.python" || r.Version != "2024.22.0" || r.Source != "user_installed" {
+				t.Errorf("vscodium extension = %+v", r)
+			}
+			if r.InstallPath != "/Users/testuser/.vscode-oss/extensions/ms-python.python-2024.22.0" {
+				t.Errorf("install path = %s", r.InstallPath)
+			}
+		case "vscode":
+			codeN++
+			if r.ID != "dbaeumer.vscode-eslint" {
+				t.Errorf("vscode extension = %+v", r)
+			}
+		}
+	}
+	if codiumN != 1 || codeN != 1 {
+		t.Errorf("vscodium=%d vscode=%d, results=%+v", codiumN, codeN, results)
 	}
 }

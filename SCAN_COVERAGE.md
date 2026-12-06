@@ -9,6 +9,7 @@ Detection uses platform-specific paths: `/Applications/*.app` on macOS, `%LOCALA
 | Application            | Vendor             | macOS Detection                          | Windows Detection                                                | Linux Detection                          |
 |------------------------|--------------------|------------------------------------------|------------------------------------------------------------------|------------------------------------------|
 | Visual Studio Code     | Microsoft          | `/Applications/Visual Studio Code.app`   | `%PROGRAMFILES%\Microsoft VS Code`                               | `/usr/share/code`, `/snap/code`, LookPath |
+| VSCodium               | VSCodium           | `/Applications/VSCodium.app`             | `%PROGRAMFILES%\VSCodium`, `%LOCALAPPDATA%\Programs\VSCodium`    | `/usr/share/codium`, `/opt/vscodium`, snap, Flatpak, LookPath |
 | Cursor                 | Cursor             | `/Applications/Cursor.app`               | `%LOCALAPPDATA%\Programs\cursor`                                 | LookPath, `.desktop` files               |
 | Windsurf               | Codeium            | `/Applications/Windsurf.app`             | `%LOCALAPPDATA%\Programs\Windsurf`                               | LookPath, `.desktop` files               |
 | Antigravity            | Google             | `/Applications/Antigravity.app`          | `%LOCALAPPDATA%\Programs\Antigravity`                            | LookPath, `.desktop` files               |
@@ -199,6 +200,7 @@ Extension directories are cross-platform (`~` is the user's home directory on al
 | IDE          | Extensions Directory              |
 |--------------|-----------------------------------|
 | VS Code      | `~/.vscode/extensions`            |
+| VSCodium     | `~/.vscode-oss/extensions`        |
 | Cursor       | `~/.cursor/extensions`            |
 | Windsurf     | `~/.windsurf/extensions`          |
 | Antigravity  | `~/.antigravity/extensions`       |

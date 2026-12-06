@@ -1336,3 +1336,76 @@ func TestIDEDetector_Kiro_Linux_PATHOnlyNotDiscovered(t *testing.T) {
 		t.Errorf("must launch nothing, ran %v", rec.runs)
 	}
 }
+
+// One row per OS. The shared ladder (registry, PATH, plist) is already covered
+// by the VS Code tests; these lock the VSCodium paths and that package.json
+// wins over the CLI shim and the GUI binary.
+func TestIDEDetector_VSCodium(t *testing.T) {
+	tests := []struct {
+		name, goos, version, install string
+		setup                        func(*executor.Mock)
+	}{
+		{
+			name: "darwin", goos: "darwin", version: "1.96.2",
+			install: "/Applications/VSCodium.app",
+			setup: func(m *executor.Mock) {
+				app := "/Applications/VSCodium.app"
+				code := "/Applications/Visual Studio Code.app"
+				m.SetDir(app)
+				m.SetDir(code)
+				m.SetFile(app+"/Contents/Resources/app/package.json", []byte(`{"name":"VSCodium","version":"1.96.2"}`))
+				m.SetFile(code+"/Contents/Resources/app/package.json", []byte(`{"name":"Code","version":"1.96.0"}`))
+				shim := app + "/Contents/Resources/app/bin/codium"
+				m.SetFile(shim, []byte{})
+				m.SetCommand("0.0.1-shim", "", 0, shim, "--version")
+			},
+		},
+		{
+			name: "windows", goos: "windows", version: "1.95.1",
+			install: `C:\Users\testuser\AppData\Local\Programs\VSCodium`,
+			setup: func(m *executor.Mock) {
+				m.SetEnv("LOCALAPPDATA", `C:\Users\testuser\AppData\Local`)
+				m.SetEnv("PROGRAMFILES", `C:\Program Files`)
+				install := `C:\Users\testuser\AppData\Local\Programs\VSCodium`
+				m.SetDir(install)
+				m.SetFile(install+`/resources/app/package.json`, []byte(`{"name":"VSCodium","version":"1.95.1"}`))
+			},
+		},
+		{
+			name: "linux", goos: "linux", version: "1.96.2",
+			install: "/usr/share/codium",
+			setup: func(m *executor.Mock) {
+				root := "/usr/share/codium"
+				m.SetDir(root)
+				m.SetFile(root+"/resources/app/package.json", []byte(`{"name":"codium","version":"1.96.2"}`))
+				m.SetFile(root+"/codium", []byte{})
+				m.SetCommand("9.9.9-GUI-LAUNCHED", "", 0, root+"/codium", "--version")
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := executor.NewMock()
+			mock.SetGOOS(tc.goos)
+			tc.setup(mock)
+
+			results := NewIDEDetector(mock).Detect(context.Background())
+			found := findIDE(results, "vscodium")
+			if found == nil {
+				t.Fatal("expected VSCodium")
+			}
+			if found.Version == "0.0.1-shim" || found.Version == "9.9.9-GUI-LAUNCHED" {
+				t.Fatalf("version came from an exec (%s)", found.Version)
+			}
+			if found.Version != tc.version || found.InstallPath != tc.install || found.Vendor != "VSCodium" || !found.IsInstalled {
+				t.Errorf("ide = %+v", found)
+			}
+			if tc.goos == "darwin" {
+				code := findIDE(results, "vscode")
+				if code == nil || code.Version != "1.96.0" {
+					t.Errorf("VS Code alongside VSCodium = %+v", code)
+				}
+			}
+		})
+	}
+}

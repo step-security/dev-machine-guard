@@ -241,6 +241,7 @@ These values appear in both `ide_installations[].ide_type` and `ide_extensions[]
 | `ide_type` value | Description |
 |------------------|-------------|
 | `vscode` | Visual Studio Code |
+| `vscodium` | VSCodium |
 | `cursor` | Cursor |
 | `windsurf` | Windsurf |
 | `antigravity` | Antigravity (Google) |
