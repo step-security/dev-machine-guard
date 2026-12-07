@@ -94,6 +94,9 @@ func TestAgentPluginsGolden_CoversTheWholeVocabulary(t *testing.T) {
 			for _, e := range p.Errors {
 				mark("error", e.Code)
 			}
+			if p.CodeFilesStatus != "" {
+				mark("code files", p.CodeFilesStatus)
+			}
 			for _, comp := range p.Components {
 				mark("component", comp.Kind)
 				mark("status", comp.Status)
@@ -132,6 +135,7 @@ func TestAgentPluginsGolden_CoversTheWholeVocabulary(t *testing.T) {
 			PluginComponentExtension, PluginComponentPrompt, PluginComponentTheme}},
 		{"nested source", []string{"claude_plugin", "codex_plugin", "copilot_plugin", "pi_plugin"}},
 		{"module status", []string{AgentScanStatusComplete, AgentScanStatusError}},
+		{"code files", []string{ModCodeFilesComplete, ModCodeFilesLimitExceeded, ModCodeFilesPartial}},
 		// An empty kind denotes SKILL.md and remains valid beside explicit kinds.
 		{"definition", []string{"", AgentDefinitionSkill, AgentDefinitionCommand}},
 	} {
@@ -236,6 +240,7 @@ func TestAgentPluginsGolden_Invariants(t *testing.T) {
 			if p.Enablement == nil || p.Components == nil || p.Errors == nil {
 				t.Errorf("%s: enablement/components/errors must be [] not omitted", p.InstanceID)
 			}
+			checkModCodeFiles(t, p)
 		}
 		if c.Marketplaces == nil || c.Plugins == nil || c.Errors == nil {
 			t.Errorf("%s: marketplaces/plugins/errors must be [] not omitted", c.ContextID)
@@ -296,6 +301,49 @@ func TestAgentPluginsGolden_Invariants(t *testing.T) {
 	// Millisecond fields carry values that cannot be Unix seconds.
 	if doc.AgentPlugins.CollectedAtMs < 1e12 {
 		t.Error("collected_at_ms must be Unix milliseconds")
+	}
+}
+
+// checkModCodeFiles pins the code file list of a mod: present exactly when a
+// Claude hook names a module, sorted root-relative paths with hashes inside
+// the budgets, a count equal to the list, and a digest only when complete
+// that a reader can recompute from the list.
+func checkModCodeFiles(t *testing.T, p PluginObservation) {
+	t.Helper()
+	module := false
+	for _, comp := range p.Components {
+		module = module || len(comp.Modules) > 0
+	}
+	if module != (p.CodeFilesStatus != "") {
+		t.Errorf("%s: code_files_status must be set exactly when a hook names a module", p.InstanceID)
+	}
+	if p.CodeFileCount != len(p.CodeFiles) || len(p.CodeFiles) > 256 {
+		t.Errorf("%s: code_file_count %d must equal %d listed files, at most 256", p.InstanceID, p.CodeFileCount, len(p.CodeFiles))
+	}
+	var total int64
+	var lines strings.Builder
+	for i, f := range p.CodeFiles {
+		if i > 0 && p.CodeFiles[i-1].Path >= f.Path {
+			t.Errorf("%s: code files must be sorted and unique at %q", p.InstanceID, f.Path)
+		}
+		if f.Path == "" || strings.Contains(f.Path, "..") || strings.HasPrefix(f.Path, "/") || strings.Contains(f.Path, `\`) {
+			t.Errorf("%s: code file path %q must be root-relative with forward slashes", p.InstanceID, f.Path)
+		}
+		if len(f.SHA256) != 64 || strings.Trim(f.SHA256, "0123456789abcdef") != "" || f.SizeBytes < 0 || f.SizeBytes > 5<<20 {
+			t.Errorf("%s: code file %q needs a 64-hex hash and a size within 5 MiB", p.InstanceID, f.Path)
+		}
+		total += f.SizeBytes
+		lines.WriteString(f.SHA256 + "  " + f.Path + "\n")
+	}
+	if total > 8<<20 {
+		t.Errorf("%s: code files total %d bytes, over 8 MiB", p.InstanceID, total)
+	}
+	sum := sha256.Sum256([]byte(lines.String()))
+	if p.CodeFilesStatus == ModCodeFilesComplete && p.CodeFilesDigest != hex.EncodeToString(sum[:]) {
+		t.Errorf("%s: code_files_digest does not match the listed files", p.InstanceID)
+	}
+	if p.CodeFilesStatus != ModCodeFilesComplete && p.CodeFilesDigest != "" {
+		t.Errorf("%s: only a complete list carries a digest", p.InstanceID)
 	}
 }
 

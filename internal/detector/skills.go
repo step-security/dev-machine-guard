@@ -45,6 +45,9 @@ var (
 	maxHomeWalkDirs       = 100_000 // ReadDir calls across all search dirs before truncating
 	maxHomeWalkDepth      = 12      // recursion depth below each search-dir root
 	maxHomeWalkCandidates = 1_000   // project-root candidates emitted before truncating
+
+	maxConfigWalkCandidates = 2_000 // agent settings candidates emitted before truncating
+	maxConfigProjects       = 2_000 // agent settings projects kept (sorted, deterministic)
 )
 
 // codeExtensions are files an agent or the OS executes directly — the script
@@ -82,17 +85,29 @@ type SkillsDetector struct {
 	skipper       *tcc.Skipper
 	now           func() time.Time  // observation time for plugins and skill usage
 	agentVersions map[string]string // model.Agent* name → already-collected version
+	configAgents  map[string]bool   // agent configuration names detected by the inventory
 	mcpAuth       *MCPAuthResolver  // sign-in status for plugin MCP servers; nil leaves it unset
+	// placeholder reports a cloud placeholder from a listing's stat, so its
+	// content is never read and a placeholder folder is never listed.
+	placeholder func(fi os.FileInfo, path string) bool
 }
 
 // NewSkillsDetector constructs a SkillsDetector.
 func NewSkillsDetector(exec executor.Executor) *SkillsDetector {
-	return &SkillsDetector{exec: exec, now: time.Now}
+	return &SkillsDetector{exec: exec, now: time.Now, placeholder: tcc.Placeholder}
 }
 
 // WithAgentVersions supplies versions from the AI CLI inventory, keyed by agent name.
 func (d *SkillsDetector) WithAgentVersions(v map[string]string) *SkillsDetector {
 	d.agentVersions = v
+	return d
+}
+
+// WithConfigAgents supplies the agents the AI tool and IDE inventory detected,
+// keyed by agent configuration name. A detected agent is reported even when it
+// has no settings source.
+func (d *SkillsDetector) WithConfigAgents(v map[string]bool) *SkillsDetector {
+	d.configAgents = v
 	return d
 }
 
@@ -222,9 +237,10 @@ func (d *SkillsDetector) DetectSkills(ctx context.Context, extraProjectRoots []s
 		discovered = append(discovered, d.enumerateRoot(ctx, root, info, memo)...)
 	}
 
-	// One state read supplies project roots and usage counters. Project discovery
-	// also includes package-scanner roots and bounded filesystem discovery.
-	state := readClaudeState(d.exec, d.skipper, filepath.Join(home, ".claude.json"))
+	// One read of the global config file Claude Code uses supplies project roots
+	// and usage counters. Project discovery also includes package-scanner roots
+	// and bounded filesystem discovery.
+	state := readClaudeState(d.exec, d.skipper, claudeGlobalConfigPath(d.exec, home))
 	projectInfo := &model.AgentSkillScanInfo{}
 	projectCode := state.code
 	if projectCode == "" {
@@ -238,8 +254,9 @@ func (d *SkillsDetector) DetectSkills(ctx context.Context, extraProjectRoots []s
 	if resolved, err := d.exec.EvalSymlinks(home); err == nil {
 		result.CredentialCandidates.HomeResolved = resolved
 	}
-	walkRoots := d.walkForProjectRoots(ctx, searchDirs, projectInfo, &result.CredentialCandidates)
-	projects := d.discoverProjects(state.projects, extraProjectRoots, walkRoots, projectInfo)
+	walkRoots, configRoots, settingsCut := d.walkForProjectRoots(ctx, searchDirs, projectInfo, &result.CredentialCandidates)
+	registered := slices.Concat(state.projects, extraProjectRoots)
+	projects, _ := d.discoverProjects(registered, walkRoots, maxProjects, projectInfo)
 	// The walk recorded credential files from its own listings; a project known
 	// only from a registry or package scanner was never listed.
 	walked := make(map[string]bool, len(walkRoots))
@@ -253,6 +270,17 @@ func (d *SkillsDetector) DetectSkills(ctx context.Context, extraProjectRoots []s
 	}
 	ps.projects = projects
 	ps.projectsIncomplete = projectInfo.Truncated || len(projectInfo.Errors) > 0
+	// The agent settings list is built on its own, with the same admission rules
+	// and its own cap, so the skills cap never hides a settings project. Folders
+	// with a settings marker come first; registered and package-scanner roots
+	// fill the rest.
+	configInfo := &model.AgentSkillScanInfo{}
+	ps.configProjects, ps.configProjectsFound = d.discoverProjects(configRoots, registered, maxConfigProjects, configInfo)
+	ps.projectsCut = settingsCut || configInfo.Truncated
+	// A missing registry file gives an empty registry and still reports. An
+	// unreadable or malformed registry, or an expired deadline, withholds the
+	// configuration report: the list would drop project sources that still exist.
+	ps.projectsUnavailable = projectCode != "" || ctx.Err() != nil
 	info.Truncated = info.Truncated || projectInfo.Truncated
 	info.WalkDirsVisited, info.WalkRootsFound = projectInfo.WalkDirsVisited, projectInfo.WalkRootsFound
 	for _, err := range projectInfo.Errors {
@@ -527,8 +555,8 @@ func (s *pluginScan) usageSource(st claudeState, status string) skillUsageSource
 	return src
 }
 
-// collectClaudeUsage reads the supported home state file. Custom configuration
-// roots do not establish a verified location for usage state.
+// collectClaudeUsage reads usage state from the global config file Claude Code
+// uses (claudeGlobalConfigPath).
 func (s *pluginScan) collectClaudeUsage(homeState claudeState) *skillUsageObservations {
 	var sources []skillUsageSource
 	if !homeState.absent {
@@ -953,6 +981,19 @@ var projectMarkerDirs = map[string][]string{
 	".codex":     {"skills"},
 }
 
+// projectConfigMarkers lets the walk find a project that holds agent settings
+// or hook files. Such a project goes on the agent settings list, which has its
+// own caps and never changes the skills project list.
+// Every key is already a projectMarkerDirs key, so the probe reuses the listing
+// it already made.
+var projectConfigMarkers = map[string]struct{ files, dirs []string }{
+	".claude": {files: []string{"settings.json", "settings.local.json"}},
+	".codex":  {files: []string{"hooks.json", "config.toml"}, dirs: []string{"rules"}},
+	".cursor": {files: []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"}},
+	".gemini": {files: []string{"settings.json"}},
+	".github": {dirs: []string{"hooks", "copilot"}},
+}
+
 // walkForProjectRoots sweeps each search dir for projectMarkerDirs and returns
 // the marker dirs' parent directories as project-root candidates for
 // discoverProjects to union in. It exists because there is no "where does code
@@ -979,11 +1020,17 @@ var projectMarkerDirs = map[string][]string{
 //
 // The same listings record credential-bearing project files into creds, so the
 // credential inventory finds them without a walk of its own.
-func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []string, info *model.AgentSkillScanInfo, creds *credentials.ProjectCandidates) []string {
-	var candidates []string
-	seen := map[string]bool{}
+//
+// Projects marked by projectConfigMarkers are returned in configCandidates under
+// their own cap, which never touches info. A folder with both kinds of marker is
+// on both lists. Filling one list does not stop the walk while the other has
+// room, so the skills output does not depend on settings folders. settingsCut
+// reports that settings discovery was cut: its cap, the dir cap, or a search
+// root that could not be listed.
+func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []string, info *model.AgentSkillScanInfo, creds *credentials.ProjectCandidates) (candidates, configCandidates []string, settingsCut bool) {
+	seen, seenConfig := map[string]bool{}, map[string]bool{}
 	dirsVisited := 0
-	stopped := false
+	stopped, skillsFull, configFull := false, false, false
 	win := d.exec.GOOS() == model.PlatformWindows
 
 	// charge accounts for one ReadDir against the dir budget and trips truncation
@@ -994,7 +1041,7 @@ func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []s
 		// actually made and never overshoots the cap by one.
 		if dirsVisited >= maxHomeWalkDirs {
 			if !stopped {
-				stopped = true
+				stopped, settingsCut = true, true
 				info.Truncated = true
 				d.addError(info, fmt.Sprintf("home walk truncated at %d dirs", maxHomeWalkDirs))
 			}
@@ -1005,21 +1052,31 @@ func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []s
 	}
 
 	// emit records one project-root candidate, deduping on the raw path and
-	// tripping truncation (once) at the candidate cap.
+	// tripping truncation (once) at the candidate cap. The walk stops only when
+	// the settings list is full too.
 	emit := func(dir string) {
-		if seen[dir] {
+		if seen[dir] || skillsFull {
 			return
 		}
 		if len(candidates) >= maxHomeWalkCandidates {
-			if !stopped {
-				stopped = true
-				info.Truncated = true
-				d.addError(info, fmt.Sprintf("home walk candidates truncated at %d", maxHomeWalkCandidates))
-			}
+			skillsFull, stopped = true, configFull
+			info.Truncated = true
+			d.addError(info, fmt.Sprintf("home walk candidates truncated at %d", maxHomeWalkCandidates))
 			return
 		}
 		seen[dir] = true
 		candidates = append(candidates, dir)
+	}
+	emitConfig := func(dir string) {
+		if seenConfig[dir] || configFull {
+			return
+		}
+		if len(configCandidates) >= maxConfigWalkCandidates {
+			configFull, stopped, settingsCut = true, skillsFull, true
+			return
+		}
+		seenConfig[dir] = true
+		configCandidates = append(configCandidates, dir)
 	}
 
 	var walk func(dir, root string, depth int)
@@ -1043,7 +1100,7 @@ func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []s
 			// are localized and deterministic, so they do NOT flip authority (doing
 			// so would strand deletion suppression on every scan of such a machine).
 			if depth == 0 {
-				info.Truncated = true
+				info.Truncated, settingsCut = true, true
 				creds.Unreadable = creds.Unreadable || creds.Reaches(dir)
 			}
 			d.addError(info, fmt.Sprintf("home walk read dir %s: %v", dir, err))
@@ -1094,6 +1151,9 @@ func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []s
 				creds.Dir(dir, name, sortedEntryNames(mEntries))
 				if hasMarkerChild(mEntries, markerChildren) || name == ".pi" && hasPiProjectMarker(mEntries) {
 					emit(dir)
+				}
+				if hasConfigMarker(mEntries, projectConfigMarkers[name]) {
+					emitConfig(dir)
 				}
 				continue
 			}
@@ -1215,7 +1275,7 @@ func (d *SkillsDetector) walkForProjectRoots(ctx context.Context, searchDirs []s
 	info.WalkRootsFound = len(candidates)
 	creds.Capped = creds.Capped || stopped
 	creds.TimedOut = ctx.Err() != nil
-	return candidates
+	return candidates, configCandidates, settingsCut
 }
 
 // hasMarkerChild reports whether entries contains a real (non-symlink) directory
@@ -1256,6 +1316,19 @@ func hasPiProjectMarker(entries []os.DirEntry) bool {
 	return false
 }
 
+// hasConfigMarker reports whether entries hold one of m's files or directories.
+// A marker file matches by name when it is regular or a symlink: nothing is
+// followed here, and the guarded read of the settings file decides. A symlinked
+// marker directory never matches, as in hasMarkerChild.
+func hasConfigMarker(entries []os.DirEntry, m struct{ files, dirs []string }) bool {
+	for _, e := range entries {
+		if (e.Type().IsRegular() || e.Type()&os.ModeSymlink != 0) && slices.Contains(m.files, e.Name()) {
+			return true
+		}
+	}
+	return hasMarkerChild(entries, m.dirs)
+}
+
 // isWindowsNoiseDir reports whether name is a Windows system directory that holds
 // no project roots but enormous, junction-heavy trees — pruned by name for cost.
 // (The junctions inside surface as symlink-typed entries and are skipped anyway.)
@@ -1267,20 +1340,19 @@ func isWindowsNoiseDir(name string) bool {
 	return false
 }
 
-// discoverProjects unions Claude Code's project registry with node/python roots
-// (extra) and home-walk discoveries (walkRoots), dedupes on absolute
-// symlink-resolved path, drops stale (missing) dirs and the home directory
-// itself, and caps at maxProjects (deterministic). Home is excluded because its
-// dotfile skill dirs (~/.claude/skills, ~/.agents/skills, …) are already the
+// discoverProjects unions two tiers of candidate project roots, dedupes on
+// absolute symlink-resolved path, drops stale (missing) dirs and the home
+// directory itself, and caps at limit (deterministic). Home is excluded because
+// its dotfile skill dirs (~/.claude/skills, ~/.agents/skills, …) are already the
 // global roots; treating home as a project would re-scan those same dirs and
 // re-emit every global skill as a project-scoped duplicate.
 //
-// The registry and extra roots are an authoritative tier: a registered or
-// scanner-surfaced project must never be evicted from the cap by a walk
-// discovery, so they are admitted first (sorted) and the walk fills only the
-// capacity they leave (also sorted). With no walkRoots the result is identical
-// to registry∪extra alone — the walk can add projects but never displace one.
-func (d *SkillsDetector) discoverProjects(registry, extra, walkRoots []string, info *model.AgentSkillScanInfo) []string {
+// The first tier is admitted before the second: a first-tier project is never
+// evicted from the cap by a second-tier one, so the first tier is admitted
+// (sorted) and the second fills only the capacity it leaves (also sorted). With
+// no second tier the result is identical to the first alone. found counts the
+// projects admitted before the cap.
+func (d *SkillsDetector) discoverProjects(first, second []string, limit int, info *model.AgentSkillScanInfo) (projects []string, found int) {
 	seen := map[string]bool{}
 	home := d.resolvePath(getHomeDir(d.exec))
 	consider := func(p string, out *[]string) {
@@ -1310,29 +1382,26 @@ func (d *SkillsDetector) discoverProjects(registry, extra, walkRoots []string, i
 		}
 		*out = append(*out, resolved)
 	}
-	// Tier 1: registry ∪ node/python roots (authoritative, sorted).
 	var primary []string
-	for _, p := range registry {
-		consider(p, &primary)
-	}
-	for _, p := range extra {
+	for _, p := range first {
 		consider(p, &primary)
 	}
 	sort.Strings(primary)
-	// Tier 2: home-walk candidates fill remaining capacity. The shared `seen` set
-	// means a project already in tier 1 is not re-added, so tier 1 wins dedupe.
-	var walk []string
-	for _, p := range walkRoots {
-		consider(p, &walk)
+	// The shared `seen` set means a project already in the first tier is not
+	// re-added, so the first tier wins dedupe.
+	var rest []string
+	for _, p := range second {
+		consider(p, &rest)
 	}
-	sort.Strings(walk)
-	out := append(primary, walk...)
-	if len(out) > maxProjects {
+	sort.Strings(rest)
+	out := append(primary, rest...)
+	found = len(out)
+	if found > limit {
 		info.Truncated = true
-		d.addError(info, fmt.Sprintf("project roots truncated: %d discovered, capped at %d", len(out), maxProjects))
-		out = out[:maxProjects]
+		d.addError(info, fmt.Sprintf("project roots truncated: %d discovered, capped at %d", found, limit))
+		out = out[:limit]
 	}
-	return out
+	return out, found
 }
 
 // enumerateRoot performs the depth-bounded recursive SKILL.md discovery

@@ -302,7 +302,22 @@
                 "instance_id": "inst_84a797a2dd513c8b3e0f491d32c54c7223acf72809188886d1c23428c9bcd3e7",
                 "component_id": "comp_f4f5542ecca027d8aa758167141af1812032cd3c16e3e86fa0c6aad58dac61e8"
               }
-            ]
+            ],
+            "code_files": [
+              {
+                "path": "src/format.ts",
+                "size_bytes": 37,
+                "sha256": "c772d10c9e482c36b96cc67c668f9d33a08e8b9081103131d8063961fd618585"
+              },
+              {
+                "path": "src/register.ts",
+                "size_bytes": 32,
+                "sha256": "0bd8919832712c1da0aab9693fdf0adf86b751358d1c24b86816aa46b5d2d537"
+              }
+            ],
+            "code_files_digest": "3a419c0662baa3df509ee31bef4793b4a45746e1416db18cb2f27a4708fc5bc7",
+            "code_file_count": 2,
+            "code_files_status": "complete"
           },
           {
             "instance_id": "inst_31a9665011fd9867e5db73decbf3cc99f88bc931fb070e20bc428f822e946dad",
@@ -669,7 +684,16 @@
                 ]
               }
             ],
-            "errors": []
+            "errors": [],
+            "code_files": [
+              {
+                "path": "src/register.mjs",
+                "size_bytes": 47,
+                "sha256": "b0383e6b98d723cb52d571bd7f04ca66e971e02039458796a036d5e72eae2fc7"
+              }
+            ],
+            "code_file_count": 1,
+            "code_files_status": "limit_exceeded"
           },
           {
             "instance_id": "inst_665a24223c6b599416ae96d091b0481a6c60705135bce07f9d50ba30583ece49",
@@ -712,7 +736,16 @@
                 ]
               }
             ],
-            "errors": []
+            "errors": [],
+            "code_files": [
+              {
+                "path": "hooks/mod.mjs",
+                "size_bytes": 32,
+                "sha256": "0bd8919832712c1da0aab9693fdf0adf86b751358d1c24b86816aa46b5d2d537"
+              }
+            ],
+            "code_file_count": 1,
+            "code_files_status": "partial"
           },
           {
             "instance_id": "inst_1b204966863a95502c93f8be18fa43030a62df4e457ce66f4cf807d8e4b296b6",
