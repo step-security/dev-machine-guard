@@ -30,6 +30,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/aiagents/redact"
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/tcc"
 )
 
 // Agent configuration bounds. The backend re-applies the same numbers.
@@ -561,11 +562,11 @@ func (c *configScan) copilot(a *configAgent) func(string) {
 		a.file(userRef(p), jsoncDoc)
 	}
 	for _, variant := range []string{"Code", "Code - Insiders"} {
-		userRoot := s.vscodeUserRoot(variant)
+		userRoot := vscodeUserRoot(s.d.exec, s.home, variant)
 		if userRoot == "" {
 			continue
 		}
-		ex := s.vscodeReader(userRoot)
+		ex := vscodeReader(s.d.exec, s.d.skipper, s.home, userRoot)
 		c.vscodeSettings(a, ex, filepath.Join(userRoot, "settings.json"))
 		entries, err := ex.ReadDir(filepath.Join(userRoot, "profiles"))
 		if err != nil {
@@ -691,7 +692,7 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 	type file struct{ path, wire string }
 	files := []file{{filepath.Join(managedPrefsDir, domain+".plist"), filepath.Join(managedPrefsDir, domain+".plist")}}
 	roots := []string{managedPrefsDir}
-	if name := c.profileUser(); name != "" {
+	if name := profileUser(s.ctx, s.d.exec); name != "" {
 		dir := filepath.Join(managedPrefsDir, name)
 		files = append(files, file{filepath.Join(dir, domain+".plist"), filepath.Join(managedPrefsDir, "~", domain+".plist")})
 		roots = append(roots, dir)
@@ -725,10 +726,10 @@ func (c *configScan) profile(a *configAgent, domain string, decode profileDecode
 
 // profileUser is the console user's short name, or "" when it is unknown or
 // not a single path element.
-func (c *configScan) profileUser() string {
-	u, err := c.s.d.exec.LoggedInUserContext(c.s.ctx)
+func profileUser(ctx context.Context, exec executor.Executor) string {
+	u, err := exec.LoggedInUserContext(ctx)
 	if err != nil || u == nil || u.Username == "" {
-		u, err = c.s.d.exec.CurrentUser()
+		u, err = exec.CurrentUser()
 	}
 	if err != nil || u == nil {
 		return ""
@@ -1847,7 +1848,7 @@ func (c *configScan) within(path, root string) bool {
 		return false
 	}
 	root = strings.TrimRight(root, `/\`)
-	if len(path) < len(root) || !c.sameText(path[:len(root)], root) {
+	if len(path) < len(root) || !sameText(path[:len(root)], root, c.fold) {
 		return false
 	}
 	return len(path) == len(root) || path[len(root)] == '/' || c.fold && path[len(root)] == '\\'
@@ -1988,11 +1989,13 @@ func homeForms(home, resolved, goos string) []string {
 
 // tilde replaces the home folder with ~ wherever the next byte cannot continue
 // a file name, so /home/al is not replaced inside /home/alice.
-func (c *configScan) tilde(v string) string {
+func (c *configScan) tilde(v string) string { return tilde(v, c.forms, c.fold) }
+
+func tilde(v string, forms []string, fold bool) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(v); i++ {
-		n := c.homeAt(v, i)
+		n := homeAt(v, i, forms, fold)
 		if n == 0 {
 			continue
 		}
@@ -2008,10 +2011,10 @@ func (c *configScan) tilde(v string) string {
 	return b.String()
 }
 
-func (c *configScan) homeAt(v string, i int) int {
-	for _, f := range c.forms {
+func homeAt(v string, i int, forms []string, fold bool) int {
+	for _, f := range forms {
 		end := i + len(f)
-		if end > len(v) || !c.sameText(v[i:end], f) {
+		if end > len(v) || !sameText(v[i:end], f, fold) {
 			continue
 		}
 		if end < len(v) && nameByte(v[end]) {
@@ -2022,8 +2025,8 @@ func (c *configScan) homeAt(v string, i int) int {
 	return 0
 }
 
-func (c *configScan) sameText(a, b string) bool {
-	if !c.fold {
+func sameText(a, b string, fold bool) bool {
+	if !fold {
 		return a == b
 	}
 	for i := 0; i < len(a); i++ {
@@ -2075,9 +2078,9 @@ func compactJSON(raw string) string {
 // that folder sits in a protected tree, so the guard admits it, its contents
 // and the folders on the way to it; a symlink into any other protected path
 // or out of home is refused before it is followed.
-func (s *pluginScan) vscodeReader(userRoot string) executor.Executor {
-	return s.d.exec.GuardedFiles([]string{s.home, userRoot}, func(p string) string {
-		if s.d.skipper.WithinProtected(p) && p != userRoot && !goPathWithin(p, userRoot) && !goPathWithin(userRoot, p) {
+func vscodeReader(exec executor.Executor, skipper *tcc.Skipper, home, userRoot string) executor.Executor {
+	return exec.GuardedFiles([]string{home, userRoot}, func(p string) string {
+		if skipper.WithinProtected(p) && p != userRoot && !goPathWithin(p, userRoot) && !goPathWithin(userRoot, p) {
 			return "tcc_protected"
 		}
 		return ""

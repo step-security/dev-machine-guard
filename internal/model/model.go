@@ -221,11 +221,20 @@ type AITool struct {
 }
 
 type IDE struct {
-	IDEType     string `json:"ide_type"`
-	Version     string `json:"version"`
-	InstallPath string `json:"install_path"`
-	Vendor      string `json:"vendor"`
-	IsInstalled bool   `json:"is_installed"`
+	IDEType     string       `json:"ide_type"`
+	Version     string       `json:"version"`
+	InstallPath string       `json:"install_path"`
+	Vendor      string       `json:"vendor"`
+	IsInstalled bool         `json:"is_installed"`
+	Settings    *IDESettings `json:"settings,omitempty"`
+}
+
+// IDESettings reports security settings as written on disk.
+type IDESettings struct {
+	Unreadable     bool              `json:"unreadable,omitempty"`
+	Values         map[string]string `json:"values"`
+	Policies       map[string]string `json:"policies"`
+	TrustedFolders []string          `json:"trusted_folders"`
 }
 
 type Extension struct {

@@ -897,7 +897,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// Detect IDEs
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "ide_scan")
 	log.Progress("Detecting IDE and AI desktop app installations...")
-	ideDetector := detector.NewIDEDetector(exec)
+	ideDetector := detector.NewIDEDetector(exec).WithSkipper(tccSkipper).WithLogger(log)
 	ides := ideDetector.Detect(phaseCtx)
 	for _, ide := range ides {
 		log.Progress("  Found: %s (%s) v%s at %s", ideDisplayName(ide.IDEType), ide.Vendor, ide.Version, ide.InstallPath)

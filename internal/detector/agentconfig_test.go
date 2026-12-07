@@ -1984,7 +1984,7 @@ func TestAgentConfig_VSCodeMacLibrary(t *testing.T) {
 			d := NewSkillsDetector(executor.NewReal()).WithSkipper(tcc.New(home))
 			s := &pluginScan{d: d, ctx: t.Context(), home: home, goos: model.PlatformDarwin}
 			a := &configAgent{c: &configScan{s: s}, keys: configKeys[configAgentCopilot], out: model.AgentConfig{Sources: []model.AgentConfigSource{}}}
-			(&configScan{s: s}).vscodeSettings(a, s.vscodeReader(user), settings)
+			(&configScan{s: s}).vscodeSettings(a, vscodeReader(s.d.exec, s.d.skipper, s.home, user), settings)
 			if len(a.out.Sources) != 1 || a.out.Sources[0].State != tc.want {
 				t.Fatalf("sources = %+v, want one %s", a.out.Sources, tc.want)
 			}

@@ -10,11 +10,17 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/execguard"
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/progress"
+	"github.com/step-security/dev-machine-guard/internal/tcc"
 	"github.com/step-security/dev-machine-guard/internal/versionmeta"
 	"howett.net/plist"
 )
 
 type ideSpec struct {
+	SettingsDirs                             []string
+	SharedStateDir                           string
+	PolicyDarwin, PolicyWindows, PolicyLinux string
+
 	AppName      string
 	IDEType      string
 	Vendor       string
@@ -44,6 +50,8 @@ func (s ideSpec) registrySearchName() string {
 var ideDefinitions = []ideSpec{
 	{
 		AppName: "Visual Studio Code", IDEType: "vscode", Vendor: "Microsoft",
+		SettingsDirs: []string{"Code"}, SharedStateDir: ".vscode-shared",
+		PolicyDarwin: "com.microsoft.VSCode", PolicyWindows: `Software\Policies\Microsoft\VSCode`, PolicyLinux: "/etc/vscode/policy.json",
 		AppPath: "/Applications/Visual Studio Code.app", BinaryPath: "Contents/Resources/app/bin/code",
 		WinPaths: []string{`%PROGRAMFILES%\Microsoft VS Code`, `%LOCALAPPDATA%\Programs\Microsoft VS Code`}, WinBinary: `bin\code.cmd`,
 		LinuxPaths: []string{"/usr/share/code", "/usr/lib/code", "/snap/code/current/usr/share/code"}, LinuxBinary: "code",
@@ -51,7 +59,9 @@ var ideDefinitions = []ideSpec{
 	},
 	{
 		AppName: "Cursor", IDEType: "cursor", Vendor: "Cursor",
-		AppPath: "/Applications/Cursor.app", BinaryPath: "Contents/Resources/app/bin/cursor",
+		SettingsDirs: []string{"Cursor"},
+		PolicyDarwin: "com.todesktop.230313mzl4w4u92", PolicyWindows: `Software\Policies\Microsoft\Cursor`, PolicyLinux: "~/.cursor/policy.json",
+		AppPath: "/Applications/Cursor.app", AppPathAlts: []string{"/Applications/Grok Build.app"}, BinaryPath: "Contents/Resources/app/bin/cursor",
 		// Use the .cmd console wrapper, not Cursor.exe (GUI binary that briefly opens a window)
 		WinPaths: []string{`%LOCALAPPDATA%\Programs\cursor`}, WinBinary: `resources\app\bin\cursor.cmd`,
 		LinuxPaths: []string{"/usr/share/cursor", "/opt/Cursor", "~/.local/share/cursor"}, LinuxBinary: "cursor",
@@ -59,18 +69,20 @@ var ideDefinitions = []ideSpec{
 	},
 	{
 		AppName: "Windsurf", IDEType: "windsurf", Vendor: "Codeium",
-		AppPath: "/Applications/Windsurf.app", BinaryPath: "Contents/Resources/app/bin/windsurf",
+		SettingsDirs: []string{"Devin", "Windsurf"}, SharedStateDir: ".devin-shared",
+		AppPath: "/Applications/Windsurf.app", AppPathAlts: []string{"/Applications/Devin.app"}, BinaryPath: "Contents/Resources/app/bin/windsurf",
 		// macOS BinaryPath points at the CLI shim (Contents/Resources/app/bin/windsurf),
 		// NOT the GUI binary Contents/MacOS/Windsurf, matching VS Code and Cursor — the
 		// shim prints --version and exits without opening a window. resolveDarwinVersion
 		// reads package.json before ever reaching the shim, so it's only a safe fallback.
 		// Windows uses the .cmd console wrapper for the same reason.
-		WinPaths: []string{`%LOCALAPPDATA%\Programs\Windsurf`}, WinBinary: `resources\app\bin\windsurf.cmd`,
-		LinuxPaths: []string{"/opt/Windsurf", "/usr/share/windsurf", "~/.local/share/windsurf"}, LinuxBinary: "windsurf",
+		WinPaths: []string{`%LOCALAPPDATA%\Programs\Windsurf`, `%LOCALAPPDATA%\Programs\Devin`}, WinBinary: `resources\app\bin\windsurf.cmd`,
+		LinuxPaths: []string{"/opt/Windsurf", "/usr/share/windsurf", "~/.local/share/windsurf", "/usr/share/devin-desktop", "/opt/Devin"}, LinuxBinary: "windsurf",
 		VersionFlag: "--version",
 	},
 	{
 		AppName: "Antigravity", IDEType: "antigravity", Vendor: "Google",
+		SettingsDirs: []string{"Antigravity IDE", "Antigravity"},
 		// Google shipped this as "Antigravity.app" (the Coveo build) and later
 		// renamed it "Antigravity IDE.app" (bundle id com.google.antigravity-ide,
 		// CLI shim bin/antigravity-ide) — both verified in the field, so match both.
@@ -102,6 +114,7 @@ var ideDefinitions = []ideSpec{
 	},
 	{
 		AppName: "Kiro", IDEType: "kiro", Vendor: "Amazon",
+		SettingsDirs: []string{"Kiro"}, SharedStateDir: ".kiro-shared",
 		// VS Code fork whose name prefixes "Kiro CLI"; resolveKiroIDE proves
 		// identity from bundle/package metadata at fixed roots. Never launched.
 		AppPath: "/Applications/Kiro.app", BinaryPath: "Contents/Resources/app/bin/code",
@@ -230,12 +243,18 @@ var ideDefinitions = []ideSpec{
 
 // IDEDetector detects installed IDEs and AI desktop apps.
 type IDEDetector struct {
-	exec executor.Executor
+	skipper *tcc.Skipper
+	log     *progress.Logger
+	exec    executor.Executor
 }
 
 func NewIDEDetector(exec executor.Executor) *IDEDetector {
-	return &IDEDetector{exec: exec}
+	return &IDEDetector{exec: exec, log: progress.NewNoop()}
 }
+
+func (d *IDEDetector) WithSkipper(s *tcc.Skipper) *IDEDetector { d.skipper = s; return d }
+
+func (d *IDEDetector) WithLogger(log *progress.Logger) *IDEDetector { d.log = log; return d }
 
 func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 	var results []model.IDE
@@ -266,6 +285,7 @@ func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 	// Classic Visual Studio (Windows-only): discovered via VS setup instance
 	// data, not a fixed install path, so it isn't part of ideDefinitions.
 	results = append(results, d.detectVisualStudio()...)
+	d.readSettings(ctx, results)
 
 	return results
 }

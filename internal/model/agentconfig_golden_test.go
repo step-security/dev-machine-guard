@@ -216,3 +216,34 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 		}
 	}
 }
+
+func TestIDESettingsGolden(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ide_settings_v1_golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		IDEs []IDE `json:"ide_installations"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.IDEs) != 3 {
+		t.Fatal("missing IDE rows")
+	}
+	for _, ide := range doc.IDEs {
+		s := ide.Settings
+		if s == nil || s.Values == nil || s.Policies == nil || s.TrustedFolders == nil {
+			t.Fatalf("missing settings fields for %s", ide.IDEType)
+		}
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decodeGeneric(t, encoded), decodeGeneric(t, raw)) {
+		t.Fatal("IDE golden changed on round trip")
+	}
+}

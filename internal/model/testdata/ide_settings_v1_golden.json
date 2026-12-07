@@ -1,0 +1,48 @@
+{
+  "ide_installations": [
+    {
+      "ide_type": "cursor",
+      "version": "3.33.23",
+      "install_path": "/Applications/Grok Build.app",
+      "vendor": "Cursor",
+      "is_installed": true,
+      "settings": {
+        "values": {
+          "extensions.installCooldownHours": "48",
+          "security.workspace.trust.enabled": "true"
+        },
+        "policies": {
+          "WorkspaceTrustEnabled": "true"
+        },
+        "trusted_folders": [
+          "~/code"
+        ]
+      }
+    },
+    {
+      "ide_type": "vscode",
+      "version": "1.146.0",
+      "install_path": "/Applications/Visual Studio Code.app",
+      "vendor": "Microsoft",
+      "is_installed": true,
+      "settings": {
+        "values": {},
+        "policies": {},
+        "trusted_folders": [],
+        "unreadable": true
+      }
+    },
+    {
+      "ide_type": "kiro",
+      "version": "1.6.42",
+      "install_path": "/Applications/Kiro.app",
+      "vendor": "Amazon",
+      "is_installed": true,
+      "settings": {
+        "values": {},
+        "policies": {},
+        "trusted_folders": []
+      }
+    }
+  ]
+}

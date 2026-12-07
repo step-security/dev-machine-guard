@@ -30,6 +30,8 @@ var mcpConfigDefinitions = []mcpConfigSpec{
 	{"claude_code", "~/.claude/settings.json", "", "", "Anthropic"},
 	{"claude_code", "~/.claude.json", "", "", "Anthropic"},
 	{"cursor", "~/.cursor/mcp.json", "", "", "Cursor"},
+	{"kiro", "~/.kiro/settings/mcp.json", "", "", "Amazon"},
+	{"windsurf_user", "~/Library/Application Support/Devin/User/mcp.json", "%APPDATA%/Devin/User/mcp.json", "~/.config/Devin/User/mcp.json", "Codeium"},
 	{"windsurf", "~/.codeium/windsurf/mcp_config.json", "", "", "Codeium"},
 	{"antigravity", "~/.gemini/config/mcp_config.json", "", "", "Google"},
 	{"antigravity", "~/.gemini/antigravity/mcp_config.json", "", "", "Google"},
@@ -328,7 +330,7 @@ func (d *MCPDetector) filterMCPContent(sourceName, configPath string, content []
 	// removes the comments but leaves the commas, which json.Unmarshal then
 	// rejects — dropping the content and losing the servers. hujson handles
 	// both, and is already this repo's front door for real-world JSONC.
-	if isOpenCodeConfigPath(configPath) || isCopilotProjectMCP(configPath) {
+	if sourceName == "kiro" || isOpenCodeConfigPath(configPath) || isCopilotProjectMCP(configPath) {
 		standard, err := hujson.Standardize(jsonInput)
 		if err != nil {
 			return nil, false
