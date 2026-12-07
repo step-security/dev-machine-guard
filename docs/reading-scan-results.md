@@ -141,7 +141,7 @@ When you run with `--json`, the scanner outputs a single JSON object to stdout. 
       "is_installed": true,
       "settings": {
         "values": {"extensions.verifySignature": "true"},
-        "policies": {"WorkspaceTrustEnabled": "1"},
+        "policies": {"WorkspaceTrustEnabled": "true"},
         "trusted_folders": ["~/widgets"]
       }
     }

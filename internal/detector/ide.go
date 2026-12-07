@@ -17,10 +17,6 @@ import (
 )
 
 type ideSpec struct {
-	SettingsDirs                             []string
-	SharedStateDir                           string
-	PolicyDarwin, PolicyWindows, PolicyLinux string
-
 	AppName      string
 	IDEType      string
 	Vendor       string
@@ -33,6 +29,12 @@ type ideSpec struct {
 	LinuxBinary  string   // Linux: binary name to search in PATH (LookPath)
 	VersionFlag  string
 	RegistryName string // Windows: override for registry search if DisplayName differs from AppName
+
+	SettingsDirs   []string // User-data directory names in lookup order
+	SharedStateDir string   // Shared storage root relative to home
+	PolicyDarwin   string   // macOS managed preferences domain
+	PolicyWindows  string   // Windows policy subkey under HKLM and HKCU
+	PolicyLinux    string   // Linux policy file path, which may start with ~
 
 	// ResolveFunc, when set, owns discovery, identity and version for this
 	// IDE; the generic per-platform ladder never runs for it.
@@ -285,6 +287,7 @@ func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 	// Classic Visual Studio (Windows-only): discovered via VS setup instance
 	// data, not a fixed install path, so it isn't part of ideDefinitions.
 	results = append(results, d.detectVisualStudio()...)
+
 	d.readSettings(ctx, results)
 
 	return results

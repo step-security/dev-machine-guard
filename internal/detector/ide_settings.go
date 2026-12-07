@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -242,16 +241,8 @@ func (d *IDEDetector) idePolicies(ctx context.Context, spec ideSpec, home string
 					continue
 				}
 				claimed[name] = true
-				switch n := v.(type) {
-				case string, bool, int64, uint64:
-				case float32:
-					if math.IsNaN(float64(n)) || math.IsInf(float64(n), 0) {
-						continue
-					}
-				case float64:
-					if math.IsNaN(n) || math.IsInf(n, 0) {
-						continue
-					}
+				switch v.(type) {
+				case string, bool, int64, uint64, float32, float64:
 				default:
 					continue
 				}

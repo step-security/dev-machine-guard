@@ -26,10 +26,10 @@
       "vendor": "Microsoft",
       "is_installed": true,
       "settings": {
+        "unreadable": true,
         "values": {},
         "policies": {},
-        "trusted_folders": [],
-        "unreadable": true
+        "trusted_folders": []
       }
     },
     {

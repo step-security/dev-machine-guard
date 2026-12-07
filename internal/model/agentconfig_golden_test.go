@@ -239,11 +239,14 @@ func TestIDESettingsGolden(t *testing.T) {
 			t.Fatalf("missing settings fields for %s", ide.IDEType)
 		}
 	}
-	encoded, err := json.Marshal(doc)
-	if err != nil {
+	var encoded bytes.Buffer
+	enc := json.NewEncoder(&encoded)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(decodeGeneric(t, encoded), decodeGeneric(t, raw)) {
-		t.Fatal("IDE golden changed on round trip")
+	if !bytes.Equal(encoded.Bytes(), raw) {
+		t.Fatalf("IDE golden differs from encoded JSON:\n%s", encoded.Bytes())
 	}
 }

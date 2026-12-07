@@ -50,10 +50,10 @@ const (
 const (
 	configAgentClaude   = "claude-code"
 	configAgentCodex    = "codex"
-	configAgentWindsurf = "windsurf"
 	configAgentCursor   = "cursor"
 	configAgentGemini   = "gemini-cli"
 	configAgentCopilot  = "github-copilot"
+	configAgentWindsurf = "windsurf"
 
 	managedPrefsDir = "/Library/Managed Preferences"
 )
