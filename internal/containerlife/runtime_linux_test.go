@@ -159,6 +159,21 @@ func TestMetadataSetupPreservesRunningState(t *testing.T) {
 	}
 }
 
+func TestMetadataSetupAcceptsMicroVMEnvironment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DMG_CUSTOMER_ID", "test-org")
+	t.Setenv("DMG_API_ENDPOINT", "https://example.test")
+	t.Setenv("DMG_API_KEY", "test-key")
+	dir := t.TempDir()
+	if err := Run([]string{"setup", "--state-dir", dir, "--environment", "microvm"}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := readMetadata(dir)
+	if err != nil || m == nil || m.Environment != "microvm" {
+		t.Fatalf("microvm environment not stored: %+v %v", m, err)
+	}
+}
+
 func TestStartOnlyMetadata(t *testing.T) {
 	expected := model.ContainerMetadata{WorkspaceName: "widgets", Environment: "docker"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

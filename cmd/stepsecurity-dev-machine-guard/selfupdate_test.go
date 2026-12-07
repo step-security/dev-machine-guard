@@ -5,7 +5,9 @@ import (
 	"errors"
 	"github.com/step-security/dev-machine-guard/internal/device"
 	"github.com/step-security/dev-machine-guard/internal/executor"
+	"github.com/step-security/dev-machine-guard/internal/firewall"
 	"github.com/step-security/dev-machine-guard/internal/launcher"
+	"github.com/step-security/dev-machine-guard/internal/selfupdate"
 	"github.com/step-security/dev-machine-guard/internal/telemetry"
 	"github.com/step-security/dev-machine-guard/internal/updatestate"
 	"io"
@@ -151,5 +153,156 @@ func TestSystemSelfCheckNeverWritesSharedID(t *testing.T) {
 	_ = selfCheckDeviceID(context.Background(), m, true, cache)
 	if b, err := m.ReadFile(`C:\ProgramData\StepSecurity\device-id`); err == nil && len(b) > 0 {
 		t.Fatalf("SYSTEM self-check wrote the shared device-id: %q", b)
+	}
+}
+
+// The firewall step runs only as SYSTEM and only with at least 8 minutes of
+// the bootstrap's 25-minute update deadline left (then it gets 6).
+func TestFirewallStepAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		system  bool
+		elapsed time.Duration
+		want    bool
+	}{
+		{"fresh SYSTEM tick", true, time.Second, true},
+		{"exactly 8 min left", true, launcher.DefaultUpdateDeadline - firewallMinBudget, true},
+		{"under 8 min left", true, launcher.DefaultUpdateDeadline - firewallMinBudget + time.Second, false},
+		{"not SYSTEM", false, time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, why := firewallStepAllowed(tc.system, tc.elapsed); got != tc.want {
+				t.Errorf("firewallStepAllowed = %v (%s), want %v", got, why, tc.want)
+			}
+		})
+	}
+	if firewall.ReconcileTimeout > firewallMinBudget {
+		t.Errorf("ReconcileTimeout %s exceeds the %s budget", firewall.ReconcileTimeout, firewallMinBudget)
+	}
+}
+
+// The firewall zip is looked up in the confirmed version's dir (current, or
+// previous while current is on probation), then the seed, whatever updater
+// the bootstrap happens to run: during probation it runs previous, after
+// three updater failures the seed, and a damaged current dir still serves
+// its (separately verified) zip.
+func TestFirewallBundleDirs(t *testing.T) {
+	newLayout := func(t *testing.T, st *updatestate.State) updatestate.Layout {
+		t.Helper()
+		l := updatestate.Layout{InstallRoot: t.TempDir(), DataRoot: t.TempDir()}
+		seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+		if err := os.MkdirAll(seed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
+			if err := os.WriteFile(filepath.Join(seed, f), []byte("x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st != nil {
+			if err := os.MkdirAll(l.StateDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := updatestate.Save(l.StateFile(), st); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return l
+	}
+	state := func(cur, prev, probation string, failures int) *updatestate.State {
+		st := &updatestate.State{Schema: updatestate.SchemaVersion, Current: cur, Previous: prev}
+		if probation != "" {
+			st.Probation = &updatestate.Probation{Version: probation}
+		}
+		if failures > 0 {
+			st.Updater = updatestate.Updater{Version: cur, ConsecutiveFailures: failures}
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name    string
+		st      *updatestate.State
+		updater string // the version whose updater the bootstrap runs, or "seed"
+		want    string // the first dir: a version, or "seed"
+	}{
+		{"confirmed current", state("1.22.0", "1.21.0", "", 0), "1.22.0", "1.22.0"},
+		{"current on probation: previous", state("1.22.0", "1.21.0", "1.22.0", 0), "1.21.0", "1.21.0"},
+		{"seed updater after three failures: still the confirmed current", state("1.22.0", "1.21.0", "", 3), "seed", "1.22.0"},
+		{"no state: the seed only", nil, "seed", "seed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLayout(t, tc.st)
+			selfExe := filepath.Join(l.SeedDir(mustParseVersion(t, "1.20.0")), updatestate.AgentFile)
+			if tc.updater != "seed" {
+				selfExe = filepath.Join(l.VersionDir(mustParseVersion(t, tc.updater)), updatestate.AgentFile)
+			}
+			got := newFirewallManager(l, selfExe, nil, func() string { return "" }, func(string, ...any) {}).BundleDirs
+			seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+			want := []string{seed}
+			if tc.want != "seed" {
+				want = []string{l.VersionDir(mustParseVersion(t, tc.want)), seed}
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Errorf("bundleDirs = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// End to end through the firewall step's lookup: a damaged confirmed dir
+// (its agent deleted, so the bootstrap runs the seed's updater) still serves
+// its newer zip; nothing falls back to the seed's older one.
+func TestFirewallBundleDirsDamagedCurrent(t *testing.T) {
+	l := updatestate.Layout{InstallRoot: t.TempDir(), DataRoot: t.TempDir()}
+	seed := l.SeedDir(mustParseVersion(t, "1.20.0"))
+	cur := l.VersionDir(mustParseVersion(t, "1.22.0"))
+	for _, d := range []string{seed, cur} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, updatestate.FirewallZipFile), []byte(d), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{updatestate.AgentFile, updatestate.LauncherFile} {
+		if err := os.WriteFile(filepath.Join(seed, f), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// versions\1.22.0 has no agent (damaged); the seed's updater runs.
+	if err := os.MkdirAll(l.StateDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := updatestate.Save(l.StateFile(), &updatestate.State{Schema: updatestate.SchemaVersion, Current: "1.22.0", Previous: "1.21.0"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newFirewallManager(l, filepath.Join(seed, updatestate.AgentFile), nil, func() string { return "" }, func(string, ...any) {})
+	if len(m.BundleDirs) == 0 || m.BundleDirs[0] != cur {
+		t.Fatalf("BundleDirs = %v, want %s first", m.BundleDirs, cur)
+	}
+}
+
+func mustParseVersion(t *testing.T, s string) updatestate.Version {
+	t.Helper()
+	v, err := updatestate.ParseVersion(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// A firewall zip the self-update could not stage is reported with the code
+// the loaders use for the same failure.
+func TestFirewallStageFaultCodes(t *testing.T) {
+	for kind, want := range map[selfupdate.FirewallFault]string{
+		selfupdate.FirewallSignatureInvalid: firewall.CodeSignatureInvalid,
+		selfupdate.FirewallChecksumMismatch: firewall.CodeChecksumMismatch,
+		selfupdate.FirewallDownloadFailed:   firewall.CodeDownloadFailed,
+		selfupdate.FirewallStageFailed:      firewall.CodeAppInstallFailed,
+	} {
+		f := firewallStageFault(kind, errors.New("detail"))
+		if f.Code != want || !strings.Contains(f.Msg, "detail") {
+			t.Errorf("kind %d: %+v, want code %s", kind, f, want)
+		}
 	}
 }

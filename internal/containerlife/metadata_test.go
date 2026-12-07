@@ -24,6 +24,15 @@ func TestMetadataValidation(t *testing.T) {
 	if err := validateMetadata(model.ContainerMetadata{WorkspaceName: "widgets", RepositoryURL: "https://github.com/example-org/widgets", Environment: "devcontainer"}); err != nil {
 		t.Fatal(err)
 	}
+	for _, env := range []string{"", "docker", "devcontainer", "codespaces", "microvm"} {
+		if err := validateMetadata(model.ContainerMetadata{Environment: env}); err != nil {
+			t.Fatalf("rejected environment %q: %v", env, err)
+		}
+	}
+	err := validateMetadata(model.ContainerMetadata{Environment: "MicroVM"})
+	if err == nil || err.Error() != "environment must be docker, devcontainer, codespaces or microvm" {
+		t.Fatalf("environment values are case sensitive and listed in the error: %v", err)
+	}
 	if m, err := readMetadata(t.TempDir()); err != nil || m != nil {
 		t.Fatalf("legacy metadata: %+v %v", m, err)
 	}

@@ -108,6 +108,16 @@ jobs:
             "stepsecurity-dev-machine-guard-${VERSION}-arm64.intunewin"
           )
 
+          # The on-device firewall zips are optional (a release built while no
+          # Windows firewall release existed has none); when present they
+          # must verify like every other distributable.
+          for arch in amd64 arm64; do
+            fw="stepsecurity-ondevice-firewall-${VERSION}-windows_${arch}.zip"
+            if [ -f "assets/${fw}" ]; then
+              ARTIFACTS+=("$fw")
+            fi
+          done
+
           fail=0
           {
             echo "## Signed checksum verification"

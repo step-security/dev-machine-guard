@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/faultinject"
@@ -33,9 +34,14 @@ func (l Layout) CopySeedVersion(v Version, now time.Time, verifyPublisher func(p
 		size int64
 	}
 	src := map[string]fileSum{}
-	for _, name := range VersionFiles {
+	names := append([]string{}, VersionFiles...)
+	for _, name := range append(append([]string{}, VersionFiles...), OptionalVersionFiles...) {
 		p := filepath.Join(l.SeedDir(v), name)
 		fi, err := os.Lstat(p)
+		optional := !slices.Contains(VersionFiles, name)
+		if optional && os.IsNotExist(err) {
+			continue // the MSI carries the firewall only when asked to
+		}
 		if err != nil || !fi.Mode().IsRegular() {
 			return "", fmt.Errorf("seed %s: %s missing or not a file", v, name)
 		}
@@ -44,6 +50,9 @@ func (l Layout) CopySeedVersion(v Version, now time.Time, verifyPublisher func(p
 			return "", err
 		}
 		src[name] = fileSum{sum, fi.Size()}
+		if optional {
+			names = append(names, name)
+		}
 	}
 	afterSeedHashed()
 	dst := l.VersionDir(v)
@@ -70,7 +79,7 @@ func (l Layout) CopySeedVersion(v Version, now time.Time, verifyPublisher func(p
 		}
 	}()
 	m := Manifest{Version: v.String(), Files: map[string]string{}}
-	for _, name := range VersionFiles {
+	for _, name := range names {
 		dstFile := filepath.Join(staging, name)
 		if err := copySeedFile(filepath.Join(l.SeedDir(v), name), dstFile); err != nil {
 			return "", err

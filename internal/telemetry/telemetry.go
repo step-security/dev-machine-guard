@@ -11,11 +11,10 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/bgpriority"
@@ -98,6 +97,18 @@ type Payload struct {
 	// time the agent saw at upload time. Snapshot of the same RunStatusInfo
 	// streamed via the run-status endpoint during the run.
 	StatusInfo *RunStatusInfo `json:"status_info,omitempty"`
+
+	// Container run fields. All are omitted on a host scan, so its payload is
+	// unchanged. StartID links the upload to the container worker's run.
+	// Partial marks a checkpoint upload; CompletedSections (scan phase names
+	// that finished) and PartialReason ("checkpoint", "signal:<NAME>",
+	// "stop_command" or "scan_deadline") are read only when Partial is true.
+	// CheckpointSeq starts at 1 and grows per upload within one execution.
+	StartID           string   `json:"start_id,omitempty"`
+	Partial           bool     `json:"partial,omitempty"`
+	CompletedSections []string `json:"completed_sections,omitempty"`
+	PartialReason     string   `json:"partial_reason,omitempty"`
+	CheckpointSeq     int      `json:"checkpoint_seq,omitempty"`
 
 	IDEExtensions        []model.Extension        `json:"ide_extensions"`
 	IDEInstallations     []model.IDE              `json:"ide_installations"`
@@ -218,6 +229,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		defer cancelDeadline()
 		log.Debug("scan deadline armed: %s", d)
 	}
+	// cancelScan stops the scan body when a signal flush takes over (see
+	// signal_flush.go). The final upload roots on runCtx and is unaffected.
+	ctx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
 
 	startTime := time.Now()
 
@@ -390,16 +405,90 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// still records a failure row and fires the Slack alert before exit.
 	// Go's default signal disposition terminates the process without running
 	// defers, which would silently drop the signal — we intercept it here.
+	//
+	// A container scan whose run has the partial_uploads capability first
+	// uploads what it collected (flushCP is set once the scan knows that);
+	// see signal_flush.go. Every other scan uploads nothing, as before.
+	var flushCP atomic.Pointer[checkpointer]
+	var flushInvalidatesDelta atomic.Bool
+	// flushing is taken once, by whichever comes first: the signal goroutine
+	// starting a flush, or Run's teardown. When the signal goroutine took it,
+	// the teardown waits for flushDone, so the process cannot exit while a
+	// signal upload or the cancellation report is still in flight.
+	var flushing atomic.Bool
+	// flushDone is closed when the flush lets the scan end normally, or when
+	// exitProcess returns (tests).
+	flushDone := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	stopSignals := notifySignals(sigCh)
 	sigHandlerDone := make(chan struct{})
+	// flushOnSignal uploads the collected sections within the flush budget,
+	// then reports the run cancelled. It returns false when the final
+	// upload was already under way and finished within the budget: the scan
+	// then ends normally.
+	flushOnSignal := func(fcp *checkpointer, sig os.Signal) bool {
+		reason := signalReason(sig)
+		// The run-status report has its own slice at the end of the budget:
+		// the upload, or the wait for the final upload, stops short of it, so
+		// a slow upload cannot leave the cancellation unreported.
+		total := flushBudget()
+		deadline := time.Now().Add(total)
+		flushCtx, cancelFlush := context.WithDeadline(context.Background(), deadline.Add(-flushStatusReserve(total)))
+		defer cancelFlush()
+		// Close the checkpointer before cancelling, so a phase cut short by
+		// the cancel is never listed as complete.
+		p := fcp.flush(reason)
+		cancelScan()
+		if p == nil {
+			fmt.Fprintf(os.Stderr, "\n[cancel] received %s during the final upload, waiting for it\n", signalName(sig))
+			// runCtx is cancelled as soon as the scan body has returned,
+			// before Run's teardown joins the progress worker, so a slow
+			// progress post cannot make a finished upload look cut short.
+			select {
+			case <-runCtx.Done():
+				return false
+			case <-flushCtx.Done():
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "\n[cancel] received %s, uploading %d completed section(s) (%s) before exit\n",
+				signalName(sig), len(p.CompletedSections), reason)
+			if flushInvalidatesDelta.Load() {
+				// The delta baseline must not outlive an upload it did not plan.
+				if err := state.Invalidate(paths.ScanStateFile()); err != nil {
+					log.Warn("scan-state: could not invalidate before the signal upload (%v), proceeding", err)
+				}
+			}
+			if err := fcp.upload(flushCtx, p); err != nil {
+				log.Warn("signal upload %d failed: %v", p.CheckpointSeq, err)
+			} else {
+				log.Progress("Signal upload %d done", p.CheckpointSeq)
+			}
+		}
+		if reportedFailed.CompareAndSwap(false, true) {
+			statusCtx, cancelStatus := context.WithDeadline(context.Background(), deadline)
+			defer cancelStatus()
+			reportRunStatus(statusCtx, log, executionID, deviceID, runStatusFailed, fmt.Sprintf("%s: %s", runStatusCancelled, sig), invocationMethod)
+		}
+		return true
+	}
 	go func() {
 		select {
 		case sig := <-sigCh:
-			fmt.Fprintf(os.Stderr, "\n[cancel] received %s, reporting failure before exit\n", sig)
-			reportFailedOnce(fmt.Sprintf("%s: %s", runStatusCancelled, sig))
+			if fcp := flushCP.Load(); fcp != nil {
+				if !flushing.CompareAndSwap(false, true) {
+					return // Run is already tearing down
+				}
+				if !flushOnSignal(fcp, sig) {
+					close(flushDone)
+					return
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "\n[cancel] received %s, reporting failure before exit\n", sig)
+				reportFailedOnce(fmt.Sprintf("%s: %s", runStatusCancelled, sig))
+			}
 			// The OS drops the instance lock on exit.
-			os.Exit(130) // conventional exit code for SIGINT
+			exitProcess(130) // conventional exit code for SIGINT
+			close(flushDone)
 		case <-sigHandlerDone:
 			return
 		}
@@ -413,8 +502,14 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	defer func() {
 		// Stop the signal goroutine so it doesn't leak between test runs /
 		// subsequent invocations in long-running processes.
-		signal.Stop(sigCh)
+		stopSignals()
 		close(sigHandlerDone)
+		// A signal flush in flight ends the process itself, or lets the scan
+		// end once the final upload has finished. Returning before it does
+		// could exit before its upload or cancellation report lands.
+		if !flushing.CompareAndSwap(false, true) {
+			<-flushDone
+		}
 
 		if r := recover(); r != nil {
 			err = fmt.Errorf("%w: %v", ErrPanic, r)
@@ -616,11 +711,75 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		endPhase(wslCtx, wslCancel, tracker, log, "wsl_scan")
 	}
 
+	// Checkpoint uploads: only on the first scan of a container run whose
+	// backend accepts partial uploads, and never in the local-dump dev mode.
+	// A later scan of such a run gets a flush-only checkpointer, which sends
+	// nothing unless a signal arrives. cp stays nil otherwise, and every cp
+	// call below is then a no-op.
+	var cp *checkpointer
+	if partialUploadsAllowed() && cfg.TelemetryOutFile == "" {
+		cpIdentity, cpIdentitySource := payloadIdentity(dev, wslGuest)
+		cp = &checkpointer{
+			log:     log,
+			now:     time.Now,
+			start:   startTime,
+			cadence: checkpointCadenceFromEnv(),
+			header: func(p *Payload) {
+				statusInfo := tracker.Snapshot()
+				now := time.Now()
+				p.CustomerID = config.CustomerID
+				p.DeviceIDSource = cpIdentitySource
+				p.DeviceIDTemplate = dev.DeviceIDTemplate
+				p.DeviceTag = dev.DeviceTag
+				p.Virtualization = dev.Virtualization
+				p.WSL = dev.WSL
+				p.WSLGuest = wslGuest
+				p.AgentVersion = buildinfo.Version
+				p.CollectedAt = now.Unix()
+				p.InvocationMethod = invocationMethod
+				p.StatusInfo = &statusInfo
+				p.StartID = containerStartID()
+				capture.Sync()
+				p.ExecutionLogs = &ExecutionLogs{
+					OutputBase64: capture.SnapshotBase64(),
+					StartTime:    startTime.Unix(),
+					EndTime:      now.Unix(),
+					AgentVersion: buildinfo.Version,
+				}
+				p.applyDevice(dev, deviceID, cpIdentity)
+			},
+			upload: func(ctx context.Context, p *Payload) error {
+				ingest, err := uploadToS3(ctx, log, p, executionID, nil, capture)
+				if err == nil && ingest == ingestRejected {
+					log.Warn("checkpoint %d: backend rejected the payload", p.CheckpointSeq)
+				}
+				return err
+			},
+			flushOnly:   !checkpointsAllowed(),
+			interrupted: tracker.wasInterrupted,
+		}
+		if cp.flushOnly {
+			log.Debug("checkpoints off for a later scan of the run; a signal uploads the completed sections")
+		} else {
+			log.Debug("checkpoints armed: first after %s, then every %s, at most %d",
+				cp.cadence.firstAfter, cp.cadence.interval, cp.cadence.max)
+		}
+	}
+
 	// Delta requires this run's backend opt-in; there are no local overrides.
+	// A scan that may send checkpoints sends full snapshots instead (see
+	// checkpoint.go). A full checkpoint can replace the backend inventory the
+	// delta baseline points at, so the baseline is invalidated before any
+	// upload, as the final full upload below does for every legacy run.
 	var scanState *state.State
 	var scanStatePath string
 	var scanStateFullSync bool
-	if cfg.DeltaScanEnabled {
+	if cp != nil && !cp.flushOnly {
+		log.Debug("scan-state: checkpoints on, using full-snapshot uploads for this scan")
+		if err := state.Invalidate(paths.ScanStateFile()); err != nil {
+			log.Warn("scan-state: could not invalidate before checkpoint uploads (%v), proceeding", err)
+		}
+	} else if cfg.DeltaScanEnabled {
 		scanStatePath = paths.ScanStateFile()
 		if scanStatePath != "" {
 			loaded, loadErr := state.Load(scanStatePath, buildinfo.Version)
@@ -635,6 +794,15 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	} else {
 		log.Debug("scan-state: using legacy full-snapshot uploads")
 	}
+	if cp != nil && scanState != nil {
+		// A delta scan lists only the node and python projects that changed
+		// since the last upload, so a signal upload, which is a full snapshot,
+		// must not carry them: the backend would take every unchanged project
+		// as removed. The other sections are complete in either mode.
+		cp.withhold("node_scan", "python_scan")
+		flushInvalidatesDelta.Store(true)
+	}
+	flushCP.Store(cp)
 
 	// Report "started" now that we have a device_id. Once the backend has
 	// it, mark the bootstrap's run record (self-update health, spec §4).
@@ -740,6 +908,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ide_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.IDEInstallations = ides }, "ide_scan")
 
 	// Collect extensions
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "extension_scan")
@@ -761,6 +930,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "extension_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.IDEExtensions = extensions }, "extension_scan")
 
 	// Detect AI tools — CLI + general agents + frameworks roll up into one
 	// phase since they're all quick discovery passes against the same user
@@ -806,6 +976,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	allAI := append(append(cliTools, agents...), frameworks...)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ai_tools_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.AIAgents = allAI }, "ai_tools_scan")
 
 	// MCP configs
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "mcp_config_scan")
@@ -826,6 +997,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "mcp_config_scan")
 	postPhase()
+	// mcp_config_scan is not checkpointed yet: agent_plugins_scan removes the
+	// configs a plugin owns, so its section is final only after that phase.
 
 	// Malicious-file detection (enterprise only). Rules live only in the
 	// backend: fetched at run start, evaluated against searchDirs. On any
@@ -868,6 +1041,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			fmt.Fprintln(os.Stderr)
 			endPhase(phaseCtx, phaseCancel, tracker, log, "malicious_file_scan")
 			postPhase()
+			cp.complete(ctx, func(p *Payload) { p.RuleScan = ruleScan }, "malicious_file_scan")
 		}
 	}
 
@@ -908,6 +1082,10 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "brew_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.BrewPkgManager, p.BrewScans = brewPkgMgr, orEmpty(brewScans)
+			p.BrewFormulae, p.BrewCasks = brewFormulae, brewCasks
+		}, "brew_scan")
 	} else {
 		log.Progress("Homebrew scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -970,6 +1148,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "python_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.PythonPkgManagers = orEmpty(pythonPkgManagers)
+			p.PythonGlobalPackages = orEmpty(pythonGlobalPkgs)
+			p.PythonProjects = orEmpty(pythonProjects)
+		}, "python_scan")
 	} else {
 		log.Progress("Python scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1055,6 +1238,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "syspkg_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.SystemPackageScans = orEmpty(systemPackageScans) }, "syspkg_scan")
 	} else if exec.GOOS() == model.PlatformWindows {
 		phaseCtx, phaseCancel = startPhase(ctx, tracker, "syspkg_scan")
 		log.Progress("Detecting system packages...")
@@ -1065,6 +1249,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "syspkg_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.SystemPackageScans = orEmpty(systemPackageScans) }, "syspkg_scan")
 	} else {
 		// No phase here: the phase list is part of the payload, and a Mac
 		// without Nix must upload what it did before.
@@ -1095,6 +1280,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "runtime_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) { p.RuntimeScan = runtimeScan }, "runtime_scan")
 	} else {
 		log.Progress("Runtime inventory is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1167,6 +1353,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		fmt.Fprintln(os.Stderr)
 		endPhase(phaseCtx, phaseCancel, tracker, log, "node_scan")
 		postPhase()
+		cp.complete(ctx, func(p *Payload) {
+			p.NodePkgManagers = pkgManagers
+			p.NodeGlobalPackages = orEmpty(globalPkgs)
+			p.NodeProjects = orEmpty(nodeProjects)
+		}, "node_scan")
 	} else {
 		log.Progress("Node.js package scanning is DISABLED")
 		fmt.Fprintln(os.Stderr)
@@ -1206,6 +1397,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_skills_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) {
+		p.AgentSkills, p.AgentSkillScan = agentSkillsSection(agentSkills), agentSkillScan
+	}, "agent_skills_scan")
 
 	// Settings sources, posture keys and hooks per AI agent, read from the
 	// project list the skills phase resolved.
@@ -1227,6 +1421,15 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_plugins_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) {
+		p.MCPConfigs = mcpConfigs
+		p.AgentPlugins = skillsResult.Plugins
+		// The plugins phase set each skill's usage; uploads from here on carry
+		// it, unless the skills phase itself was cut short.
+		if !tracker.wasInterrupted("agent_skills_scan") {
+			p.AgentSkills = agentSkillsSection(skillsResult.Skills)
+		}
+	}, "mcp_config_scan", "agent_plugins_scan")
 
 	// Credential-location inventory — where this machine's developer tools keep
 	// credentials, and how well guarded each location is. Exact paths and bounded
@@ -1248,6 +1451,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 				WithProjects(skillsResult.CredentialCandidates).
 				WithKeyFragments(cfg.CredentialKeyFragments).Detect(phaseCtx)
 		}, postPhase)
+	if !cfg.CredentialScanningDisabled {
+		cp.complete(ctx, func(p *Payload) { p.CredentialScan = credentialScan }, "credentials_scan")
+	}
 
 	// Browser extension inventory — which extensions are installed in this
 	// machine's browsers, whether they are enabled and why not, where they came
@@ -1271,6 +1477,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "browser_extensions_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.BrowserExtensionScan = browserExtensionScan }, "browser_extensions_scan")
 
 	// Go modules and configuration, read statically: no go command, shell or
 	// network. The raw executor is deliberate: UserAwareExecutor.Getenv sources
@@ -1284,6 +1491,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "go_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.GoInventory, p.GoConfigAudit = goInventory, goConfigAudit }, "go_scan")
 
 	// Rust packages and Cargo configuration, read statically the same way: no
 	// cargo, rustc or git command, shell or network, and the raw executor.
@@ -1295,6 +1503,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "cargo_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.CargoInventory, p.CargoConfigAudit = cargoInventory, cargoConfigAudit }, "cargo_scan")
 
 	// Composer metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "composer_scan")
@@ -1303,6 +1512,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  PHP: %d projects, %d package facts (inventory %s, config %s)", len(composerInventory.Projects), len(composerInventory.Packages), composerInventory.Status, composerConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "composer_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.ComposerInventory, p.ComposerConfigAudit = composerInventory, composerConfigAudit }, "composer_scan")
 
 	// NuGet metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "nuget_scan")
@@ -1311,6 +1521,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  .NET: %d projects, %d package facts (inventory %s, config %s)", len(nugetInventory.Projects), len(nugetInventory.Packages), nugetInventory.Status, nugetConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "nuget_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.NuGetInventory, p.NuGetConfigAudit = nugetInventory, nugetConfigAudit }, "nuget_scan")
 
 	// Ruby metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "ruby_scan")
@@ -1319,6 +1530,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Ruby: %d projects, %d package facts (inventory %s, config %s)", len(rubyInventory.Projects), len(rubyInventory.Packages), rubyInventory.Status, rubyConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ruby_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.RubyInventory, p.RubyConfigAudit = rubyInventory, rubyConfigAudit }, "ruby_scan")
 
 	// Conda metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "conda_scan")
@@ -1327,6 +1539,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Conda: %d projects, %d package facts (inventory %s, config %s)", len(condaInventory.Projects), len(condaInventory.Packages), condaInventory.Status, condaConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "conda_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.CondaInventory, p.CondaConfigAudit = condaInventory, condaConfigAudit }, "conda_scan")
 
 	// Maven and Gradle metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "maven_scan")
@@ -1335,6 +1548,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Java/JVM: %d projects, %d package facts (inventory %s, maven config %s, gradle config %s)", len(mavenInventory.Projects), len(mavenInventory.Packages), mavenInventory.Status, mavenConfigAudit.Status, gradleConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "maven_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) {
+		p.MavenInventory, p.MavenConfigAudit, p.GradleConfigAudit = mavenInventory, mavenConfigAudit, gradleConfigAudit
+	}, "maven_scan")
 
 	// SwiftPM and Xcode metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "swift_scan")
@@ -1343,6 +1559,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	log.Progress("  Swift: %d projects, %d package facts (inventory %s, config %s)", len(swiftInventory.Projects), len(swiftInventory.Packages), swiftInventory.Status, swiftConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "swift_scan")
 	postPhase()
+	cp.complete(ctx, func(p *Payload) { p.SwiftInventory, p.SwiftConfigAudit = swiftInventory, swiftConfigAudit }, "swift_scan")
 
 	// npm + pip configuration audits — surface-only inventory of every
 	// .npmrc and pip.conf on the host, plus the merged effective views
@@ -1455,10 +1672,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// machine id) while serial_number stays the machine identity, so a rebuilt
 	// virtual desktop that keeps its configured identity still reports the
 	// hardware change.
-	deviceIdentity, identitySource := dev.SerialNumber, dev.DeviceIDSource
+	deviceIdentity, identitySource := payloadIdentity(dev, wslGuest)
 	if wslGuest != nil {
-		deviceIdentity = wslguest.DeviceID(wslGuest.HostDeviceID, wslGuest.DistroID)
-		identitySource = "wsl_guest"
 		log.Progress("WSL guest: distro %s on host %s — device id %s",
 			wslGuest.DistroID, wslGuest.HostDeviceID, deviceIdentity)
 	}
@@ -1478,6 +1693,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 
 		InvocationMethod: invocationMethod,
 		StatusInfo:       &finalStatusInfo,
+		StartID:          containerStartID(),
+		CheckpointSeq:    cp.finalSeq(),
 
 		IDEExtensions:        extensions,
 		IDEInstallations:     ides,
@@ -1608,6 +1825,12 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// data still ships when the scan deadline trips earlier. We still
 	// apply the per-phase telemetry_upload budget on top so the upload
 	// itself cannot wedge the agent indefinitely.
+	if !cp.claimFinal() {
+		// A signal took this scan's last upload; the signal goroutine ends
+		// the process once it lands.
+		<-flushDone
+		return errSignalFlushed
+	}
 	phaseCtx, phaseCancel = startPhase(runCtx, tracker, "telemetry_upload")
 	log.Progress("Requesting upload URL from backend...")
 	ingest, uploadErr := uploadToS3(phaseCtx, log, payload, executionID, tracker, capture)
@@ -1655,6 +1878,16 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// os.Stderr on return, after the phase-post worker has drained this snapshot.
 	postPhaseFinal()
 	return nil
+}
+
+// payloadIdentity is the serial_number and device_id_source the payload
+// carries. A run inside a WSL distro identifies itself by its host + distro
+// pair; otherwise it is the machine identity and the resolved source.
+func payloadIdentity(dev model.Device, wslGuest *model.WSLGuest) (identity, source string) {
+	if wslGuest != nil {
+		return wslguest.DeviceID(wslGuest.HostDeviceID, wslGuest.DistroID), "wsl_guest"
+	}
+	return dev.SerialNumber, dev.DeviceIDSource
 }
 
 // recordNix remembers whether this upload found Nix, in delta and
@@ -1728,6 +1961,14 @@ func totalSystemPackagesCount(scans []model.SystemPackageScanResult) int {
 		total += s.PackagesCount
 	}
 	return total
+}
+
+// agentSkillsSection is the agent_skills_scan section as the checkpointer
+// keeps it: a copy of the skill elements. The plugins phase that follows
+// writes each skill's Usage in place (associateSkillUsage), while a signal
+// upload may be marshalling the section on another goroutine.
+func agentSkillsSection(skills []model.AgentSkill) []model.AgentSkill {
+	return slices.Clone(skills)
 }
 
 // collectProjectRoots flattens the enterprise node and python project lists
