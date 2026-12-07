@@ -211,7 +211,7 @@ Projects come from their own list of up to 2,000 folders, which never changes th
 | GitHub Copilot | `managed-settings.json`, `policy.d/*.json`; macOS profile `com.github.copilot`; registry `HKLM\SOFTWARE\Policies\GitHubCopilot`; VS Code policies `ChatToolsAutoApprove` and `ChatHooks` (`/etc/vscode/policy.json`, macOS profile `com.microsoft.VSCode`, `HKLM\Software\Policies\Microsoft\VSCode`) | `settings.json` and `hooks/*.json` (`COPILOT_HOME` respected); VS Code and Insiders user and profile `settings.json` | `.github/hooks/*.json`, `.github/copilot/settings*.json` |
 | Cursor | `hooks.json` in the system folder | `~/.cursor/{hooks,cli-config,permissions,sandbox}.json` | `.cursor/{hooks,cli,permissions,sandbox}.json` |
 | Gemini CLI | system `settings.json` and `policies/*.toml` beside it | `~/.gemini/settings.json` and `~/.gemini/policies/*.toml` | `.gemini/settings.json` |
-| Windsurf and Devin | `hooks.json` under `/Library/Application Support/Windsurf`, `/etc/windsurf` or `%ProgramData%/Windsurf` | `~/.codeium/windsurf/hooks.json` and the `hooks` key in `~/.config/devin/config.json` (`%APPDATA%/devin/config.json` on Windows) | `.windsurf/hooks.json`, `.devin/{hooks.v1,hooks,config,config.local}.json` |
+| Windsurf and Devin | `hooks.json` under `/Library/Application Support/{Windsurf,Devin}` on macOS, `/etc/{windsurf,devin}` on Linux, or `%ProgramData%/{Windsurf,Devin}` on Windows | `~/.codeium/windsurf/hooks.json` and the `hooks` key in `~/.config/devin/config.json` (`%APPDATA%/devin/config.json` on Windows) | `.windsurf/hooks.json`, `.devin/{hooks.v1,hooks,config,config.local}.json` |
 
 Both project hook files count when both exist.
 

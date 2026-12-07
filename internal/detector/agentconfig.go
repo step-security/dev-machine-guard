@@ -435,13 +435,14 @@ func (c *configScan) cursor(a *configAgent) func(string) {
 
 func (c *configScan) windsurf(a *configAgent) func(string) {
 	s := c.s
-	managed := "/etc/windsurf"
+	windsurfManaged, devinManaged := "/etc/windsurf", "/etc/devin"
 	configBase := filepath.Join(s.home, ".config")
 	switch s.goos {
 	case model.PlatformDarwin:
-		managed = "/Library/Application Support/Windsurf"
+		windsurfManaged, devinManaged = "/Library/Application Support/Windsurf", "/Library/Application Support/Devin"
 	case model.PlatformWindows:
-		managed = filepath.Join(s.programData(), "Windsurf")
+		base := s.programData()
+		windsurfManaged, devinManaged = filepath.Join(base, "Windsurf"), filepath.Join(base, "Devin")
 		configBase = s.d.exec.Getenv("APPDATA")
 	}
 	root := filepath.Join(s.home, ".codeium", "windsurf")
@@ -449,8 +450,9 @@ func (c *configScan) windsurf(a *configAgent) func(string) {
 	if filepath.IsAbs(configBase) {
 		devin = filepath.Join(configBase, "devin")
 	}
-	a.guard(managed, root, devin)
-	a.file(managedRef(filepath.Join(managed, "hooks.json")), windsurfHooksDoc)
+	a.guard(windsurfManaged, devinManaged, root, devin)
+	a.file(managedRef(filepath.Join(windsurfManaged, "hooks.json")), windsurfHooksDoc)
+	a.file(managedRef(filepath.Join(devinManaged, "hooks.json")), windsurfHooksDoc)
 	a.file(userRef(filepath.Join(root, "hooks.json")), jsoncDoc)
 	if devin != "" {
 		ref := userRef(filepath.Join(devin, "config.json"))

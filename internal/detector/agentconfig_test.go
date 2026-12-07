@@ -2751,7 +2751,10 @@ func TestAgentConfig_WindsurfHooks(t *testing.T) {
 	}
 	direct := `{"hooks":{"pre_run_command":[{"command":"echo widgets"}]}}`
 	group := `{"PreToolUse":[{"matcher":"exec","hooks":[{"type":"command","command":"echo widgets"}]}]}`
-	f.fs.addFile(filepath.Join("/etc/windsurf", "hooks.json"), direct)
+	windsurfManaged := filepath.Join("/etc/windsurf", "hooks.json")
+	devinManaged := filepath.Join("/etc/devin", "hooks.json")
+	f.fs.addFile(windsurfManaged, direct)
+	f.fs.addFile(devinManaged, group)
 	f.fs.addFile(filepath.Join(f.home, ".config", "devin", "config.json"), "{// hooks\n\"hooks\":"+group+"}")
 	projects := filepath.Join(f.home, "repos")
 	f.fs.addFile(filepath.Join(projects, "widgets", ".devin", "hooks.v1.json"), group)
@@ -2761,7 +2764,12 @@ func TestAgentConfig_WindsurfHooks(t *testing.T) {
 	r := d.DetectSkills(t.Context(), nil, []string{projects})
 	d.DetectAgentConfig(t.Context(), &r)
 	a := agentOf(t, r.AgentConfig, "windsurf")
-	if len(a.Sources) != 4 {
+	for _, path := range []string{windsurfManaged, devinManaged} {
+		if src := sourceAt(t, a, path); src.Scope != model.AgentConfigScopeManaged {
+			t.Fatalf("%s scope = %q", path, src.Scope)
+		}
+	}
+	if len(a.Sources) != 5 {
 		t.Fatal(sourceList(a))
 	}
 	for _, s := range a.Sources {
