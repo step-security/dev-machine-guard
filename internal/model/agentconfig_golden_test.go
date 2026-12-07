@@ -98,7 +98,7 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"agent:claude-code", "agent:codex", "agent:cursor", "agent:gemini-cli", "agent:github-copilot",
+		"agent:claude-code", "agent:codex", "agent:cursor", "agent:gemini-cli", "agent:github-copilot", "agent:windsurf",
 		"scope:" + AgentConfigScopeManaged, "scope:" + AgentConfigScopeUser, "scope:" + AgentConfigScopeProject,
 		"channel:" + AgentConfigChannelFile, "channel:" + AgentConfigChannelMacOSProfile, "channel:" + AgentConfigChannelWindowsRegistry,
 		"state:" + AgentConfigStateRead, "state:" + AgentConfigStateUnreadable,

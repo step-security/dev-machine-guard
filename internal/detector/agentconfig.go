@@ -47,11 +47,12 @@ const (
 )
 
 const (
-	configAgentClaude  = "claude-code"
-	configAgentCodex   = "codex"
-	configAgentCursor  = "cursor"
-	configAgentGemini  = "gemini-cli"
-	configAgentCopilot = "github-copilot"
+	configAgentClaude   = "claude-code"
+	configAgentCodex    = "codex"
+	configAgentWindsurf = "windsurf"
+	configAgentCursor   = "cursor"
+	configAgentGemini   = "gemini-cli"
+	configAgentCopilot  = "github-copilot"
 
 	managedPrefsDir = "/Library/Managed Preferences"
 )
@@ -270,6 +271,7 @@ func (c *configScan) run(detected map[string]bool) *model.AgentConfigScan {
 		{configAgentCursor, c.cursor},
 		{configAgentGemini, c.gemini},
 		{configAgentCopilot, c.copilot},
+		{configAgentWindsurf, c.windsurf},
 	}
 	agents := make([]*configAgent, len(readers))
 	found := make([]bool, len(readers))
@@ -428,6 +430,64 @@ func (c *configScan) cursor(a *configAgent) func(string) {
 			a.file(projectRef(p, filepath.Join(p, ".cursor", name)), jsoncDoc)
 		}
 	}
+}
+
+func (c *configScan) windsurf(a *configAgent) func(string) {
+	s := c.s
+	managed := "/etc/windsurf"
+	configBase := filepath.Join(s.home, ".config")
+	switch s.goos {
+	case model.PlatformDarwin:
+		managed = "/Library/Application Support/Windsurf"
+	case model.PlatformWindows:
+		managed = filepath.Join(s.programData(), "Windsurf")
+		configBase = s.d.exec.Getenv("APPDATA")
+	case model.PlatformLinux:
+		if xdg := s.d.exec.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
+			configBase = xdg
+		}
+	}
+	root := filepath.Join(s.home, ".codeium", "windsurf")
+	var devin string
+	if filepath.IsAbs(configBase) {
+		devin = filepath.Join(configBase, "devin")
+	}
+	a.guard(managed, root, devin)
+	a.file(managedRef(filepath.Join(managed, "hooks.json")), windsurfHooksDoc)
+	a.file(userRef(filepath.Join(root, "hooks.json")), jsoncDoc)
+	if devin != "" {
+		ref := userRef(filepath.Join(devin, "config.json"))
+		data, fi, absent, code := s.readMetadataInfo(a.gd, ref.path)
+		if !absent {
+			ref.modified = modUnix(fi)
+			src := a.source(ref)
+			if doc, ok := jsoncDoc(data); code == "" && ok {
+				src.State = model.AgentConfigStateRead
+				src.Hooks = a.hooks(doc, ref)
+			}
+			// A general Devin config can exist without configuring any hooks.
+			if src.State == model.AgentConfigStateUnreadable || len(src.Hooks) > 0 {
+				a.keep(ref, src)
+			}
+		}
+	}
+	return func(project string) {
+		a.file(projectRef(project, filepath.Join(project, ".windsurf", "hooks.json")), jsoncDoc)
+		for _, name := range []string{"hooks.v1.json", "hooks.json"} {
+			a.file(projectRef(project, filepath.Join(project, ".devin", name)), windsurfHooksDoc)
+		}
+		for _, name := range []string{"config.json", "config.local.json"} {
+			a.file(projectRef(project, filepath.Join(project, ".devin", name)), jsoncDoc)
+		}
+	}
+}
+
+func windsurfHooksDoc(data []byte) (gjson.Result, bool) {
+	doc, ok := jsoncDoc(data)
+	if !ok || doc.Get("hooks").Exists() {
+		return doc, ok
+	}
+	return gjson.Parse(`{"hooks":` + doc.Raw + "}"), true
 }
 
 func (c *configScan) gemini(a *configAgent) func(string) {

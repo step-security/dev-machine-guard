@@ -495,6 +495,30 @@
             "hooks": []
           }
         ]
+      },
+      {
+        "agent": "windsurf",
+        "partial_scan": false,
+        "partial_scan_reasons": [],
+        "sources": [
+          {
+            "scope": "user",
+            "channel": "file",
+            "path": "~/.codeium/windsurf/hooks.json",
+            "state": "read",
+            "settings": [],
+            "hooks": [
+              {
+                "kind": "hook",
+                "event": "pre_run_command",
+                "matcher": "",
+                "handler_type": "command",
+                "command_display": "echo widgets",
+                "command_sha256": "b2ca6a580705a4301fb8e160f1e88b101d9b4e4cd6527f276d6be69f472fdc29"
+              }
+            ]
+          }
+        ]
       }
     ]
   }

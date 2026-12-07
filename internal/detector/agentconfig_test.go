@@ -1680,7 +1680,7 @@ func TestAgentConfig_ProjectCapMarksPartial(t *testing.T) {
 		}
 		scan := result.AgentConfig
 		// Every agent is cut, so the agents with no source are sent too.
-		if scan == nil || scan.ProjectsFound != 2 || scan.ProjectsScanned != 2 || len(scan.Agents) != 5 {
+		if scan == nil || scan.ProjectsFound != 2 || scan.ProjectsScanned != 2 || len(scan.Agents) != 6 {
 			t.Fatalf("agent config = %+v", scan)
 		}
 		for _, a := range scan.Agents {
@@ -1718,15 +1718,15 @@ func (m *cutMock) Stat(p string) (os.FileInfo, error) {
 func TestAgentConfig_TimeLimit(t *testing.T) {
 	repos := filepath.Join(testHome, "repos")
 	projects := []string{filepath.Join(repos, "p1"), filepath.Join(repos, "p2")}
-	all := []string{"claude-code", "codex", "cursor", "gemini-cli", "github-copilot"}
+	all := []string{"claude-code", "codex", "cursor", "gemini-cli", "github-copilot", "windsurf"}
 	tests := []struct {
 		name, cut string
 		cutAgents []string       // agents marked time limited
 		sources   map[string]int // sources sent per agent
 	}{
-		{"no cut", "", nil, map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 3, "github-copilot": 3}},
-		{"gemini projects", filepath.Join(projects[0], ".gemini", "settings.json"), []string{"gemini-cli", "github-copilot"},
-			map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 1, "github-copilot": 1}},
+		{"no cut", "", nil, map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 3, "github-copilot": 3, "windsurf": 1}},
+		{"gemini projects", filepath.Join(projects[0], ".gemini", "settings.json"), []string{"gemini-cli", "github-copilot", "windsurf"},
+			map[string]int{"claude-code": 3, "codex": 3, "cursor": 3, "gemini-cli": 1, "github-copilot": 1, "windsurf": 1}},
 		{"before any read", filepath.Join(testHome, ".copilot"), all, map[string]int{}},
 	}
 	for _, tc := range tests {
@@ -1734,6 +1734,7 @@ func TestAgentConfig_TimeLimit(t *testing.T) {
 			f := newConfigFixture(model.PlatformLinux)
 			f.fs.addFile(testHome+"/.claude/settings.json", `{"disableAllHooks": true}`)
 			f.fs.addFile(testHome+"/.codex/config.toml", `approval_policy = "never"`)
+			f.fs.addFile(testHome+"/.codeium/windsurf/hooks.json", `{"hooks":{"E":[{"command":"echo ok"}]}}`)
 			f.fs.addFile(testHome+"/.cursor/permissions.json", `{}`)
 			f.fs.addFile(testHome+"/.gemini/settings.json", `{"tools": {"sandbox": true}}`)
 			f.fs.addFile(testHome+"/.copilot/settings.json", `{"disableAllHooks": true}`)
@@ -2735,5 +2736,44 @@ func TestAgentConfig_ScriptAndRulesSymlinks(t *testing.T) {
 	}
 	if got := sourceAt(t, claude, "~/repos/linked/.claude/settings.json").GitRemoteURL; got != "" {
 		t.Errorf("remote through a git folder outside the readable folders = %q", got)
+	}
+}
+
+func TestAgentConfig_WindsurfHooks(t *testing.T) {
+	f := newConfigFixture(model.PlatformLinux)
+	f.home = t.TempDir()
+	f.m.SetHomeDir(f.home)
+	f.fs.addFile(filepath.Join(f.home, ".config", "devin", "config.json"), `{"other":true}`)
+	for _, a := range f.run(t).Agents {
+		if a.Agent == "windsurf" {
+			t.Fatal("hookless user config produced an agent")
+		}
+	}
+	direct := `{"hooks":{"pre_run_command":[{"command":"echo widgets"}]}}`
+	group := `{"PreToolUse":[{"matcher":"exec","hooks":[{"type":"command","command":"echo widgets"}]}]}`
+	f.fs.addFile(filepath.Join("/etc/windsurf", "hooks.json"), direct)
+	f.fs.addFile(filepath.Join(f.home, ".config", "devin", "config.json"), "{// hooks\n\"hooks\":"+group+"}")
+	projects := filepath.Join(f.home, "repos")
+	f.fs.addFile(filepath.Join(projects, "widgets", ".devin", "hooks.v1.json"), group)
+	f.fs.addFile(filepath.Join(projects, "other", ".windsurf", "hooks.json"), direct)
+	f.fs.commit()
+	d := NewSkillsDetector(f.m)
+	r := d.DetectSkills(t.Context(), nil, []string{projects})
+	d.DetectAgentConfig(t.Context(), &r)
+	a := agentOf(t, r.AgentConfig, "windsurf")
+	if len(a.Sources) != 4 {
+		t.Fatal(sourceList(a))
+	}
+	for _, s := range a.Sources {
+		if len(s.Hooks) != 1 || s.Hooks[0].CommandDisplay != "echo widgets" {
+			t.Fatal(s)
+		}
+		if strings.Contains(s.Path, "devin") {
+			if s.Hooks[0].Event != "PreToolUse" || s.Hooks[0].Matcher != "exec" {
+				t.Fatal(s)
+			}
+		} else if s.Hooks[0].Event != "pre_run_command" {
+			t.Fatal(s)
+		}
 	}
 }
