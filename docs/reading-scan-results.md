@@ -233,7 +233,7 @@ When you run with `--json`, the scanner outputs a single JSON object to stdout. 
 
 ### IDE settings
 
-VS Code, Cursor, Windsurf, Antigravity and Kiro can include `settings` on an installation row. The fields describe values observed on disk. A never-started IDE can report empty collections or carry machine policies. If the settings pass panics, every installation still appears without settings. If its 15-second budget expires, completed blocks are retained.
+VS Code, Cursor, Windsurf, Antigravity and Kiro can include `settings` on an installation row. The fields describe values observed on disk. If collection stops early, IDE rows keep any settings already read.
 
 | Field under `ide_installations[].settings` | Meaning |
 | --- | --- |

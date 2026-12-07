@@ -443,10 +443,6 @@ func (c *configScan) windsurf(a *configAgent) func(string) {
 	case model.PlatformWindows:
 		managed = filepath.Join(s.programData(), "Windsurf")
 		configBase = s.d.exec.Getenv("APPDATA")
-	case model.PlatformLinux:
-		if xdg := s.d.exec.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
-			configBase = xdg
-		}
 	}
 	root := filepath.Join(s.home, ".codeium", "windsurf")
 	var devin string

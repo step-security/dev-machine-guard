@@ -33,7 +33,7 @@ Detection uses platform-specific paths: `/Applications/*.app` on macOS, `%LOCALA
 
 VS Code, Cursor, Windsurf, Antigravity and Kiro installations report an optional `settings` object. The scanner reads six literal keys from the first existing user settings folder. They cover workspace trust, automatic tasks, extension updates, update delay, install cooldown and signature verification. Devin precedes Windsurf, and Antigravity IDE precedes Antigravity. A file that cannot be read or parsed sets `unreadable`.
 
-VS Code and Cursor also report `ExtensionsAutoUpdate`, `ExtensionsAutoUpdateDelay` and `WorkspaceTrustEnabled` from managed preferences on macOS, the registry on Windows and the policy JSON file on Linux. Machine policy takes precedence per name. Settings and policy values are strings of up to 64 bytes. Local trusted folders come from the editor's trust record in global storage and, for VS Code, Devin and Kiro, shared storage. The scan replaces the user's home with `~`, drops paths over 512 bytes, and keeps up to 25 unique folders, shortest first. Policies and shared storage can supply data before a user settings folder exists.
+VS Code and Cursor also report `ExtensionsAutoUpdate`, `ExtensionsAutoUpdateDelay` and `WorkspaceTrustEnabled` from managed preferences on macOS, the registry on Windows and the policy JSON file on Linux. Machine policy takes precedence per name. Settings and policy values are strings of up to 64 bytes. Local trusted folders come from the editor's trust record in global storage and, for VS Code, Devin and Kiro, shared storage. The scan replaces the user's home with `~`, drops paths over 512 bytes, and keeps up to 25 unique folders, shortest first.
 
 JetBrains Windows paths use glob patterns to match version-numbered directories (e.g., `IntelliJ IDEA 2024.3.2`). On Linux, IDEs are also discovered via `.desktop` files in XDG directories (`~/.local/share/applications`, `/usr/share/applications`, etc.).
 
@@ -134,7 +134,7 @@ On Windows, `~` refers to the user's home directory (`%USERPROFILE%`). Claude De
 | Pi                 | `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`)      | _(same)_                                       | Pi        |
 | Pi (project)       | `.pi/mcp.json` in a project directory                            | _(same)_                                       | Pi        |
 
-Both desktop MCP files count when a Devin migration leaves a Windsurf copy. A server that remains only in the old copy can still appear. Kiro workspace and power-provided servers are outside this inventory.
+Both desktop MCP files count when a Devin migration leaves a Windsurf copy. Kiro workspace and power-provided servers are outside this inventory.
 
 A file that starts with a UTF-8 byte order mark is read. A server entry that is not an object is skipped without dropping the other servers of its file. A server URL written as Gemini CLI's `httpUrl` or as Cline's nested `transport.url` is sent as `url`.
 
@@ -211,9 +211,9 @@ Projects come from their own list of up to 2,000 folders, which never changes th
 | GitHub Copilot | `managed-settings.json`, `policy.d/*.json`; macOS profile `com.github.copilot`; registry `HKLM\SOFTWARE\Policies\GitHubCopilot`; VS Code policies `ChatToolsAutoApprove` and `ChatHooks` (`/etc/vscode/policy.json`, macOS profile `com.microsoft.VSCode`, `HKLM\Software\Policies\Microsoft\VSCode`) | `settings.json` and `hooks/*.json` (`COPILOT_HOME` respected); VS Code and Insiders user and profile `settings.json` | `.github/hooks/*.json`, `.github/copilot/settings*.json` |
 | Cursor | `hooks.json` in the system folder | `~/.cursor/{hooks,cli-config,permissions,sandbox}.json` | `.cursor/{hooks,cli,permissions,sandbox}.json` |
 | Gemini CLI | system `settings.json` and `policies/*.toml` beside it | `~/.gemini/settings.json` and `~/.gemini/policies/*.toml` | `.gemini/settings.json` |
-| Windsurf and Devin | `hooks.json` under `/Library/Application Support/Windsurf`, `/etc/windsurf` or `%ProgramData%/Windsurf` | `~/.codeium/windsurf/hooks.json` and the `hooks` key in `~/.config/devin/config.json` (absolute `XDG_CONFIG_HOME` on Linux, `%APPDATA%/devin/config.json` on Windows) | `.windsurf/hooks.json`, `.devin/{hooks.v1,hooks,config,config.local}.json` |
+| Windsurf and Devin | `hooks.json` under `/Library/Application Support/Windsurf`, `/etc/windsurf` or `%ProgramData%/Windsurf` | `~/.codeium/windsurf/hooks.json` and the `hooks` key in `~/.config/devin/config.json` (`%APPDATA%/devin/config.json` on Windows) | `.windsurf/hooks.json`, `.devin/{hooks.v1,hooks,config,config.local}.json` |
 
-Windsurf and Devin hook events retain their names. Both project hook files count when both exist. A readable Devin configuration with no hooks adds no source.
+Both project hook files count when both exist.
 
 macOS profiles are read machine-wide and for the console user; the per-user file is reported under `/Library/Managed Preferences/~/`.
 

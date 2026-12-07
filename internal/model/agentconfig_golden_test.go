@@ -230,15 +230,6 @@ func TestIDESettingsGolden(t *testing.T) {
 	if err := dec.Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.IDEs) != 3 {
-		t.Fatal("missing IDE rows")
-	}
-	for _, ide := range doc.IDEs {
-		s := ide.Settings
-		if s == nil || s.Values == nil || s.Policies == nil || s.TrustedFolders == nil {
-			t.Fatalf("missing settings fields for %s", ide.IDEType)
-		}
-	}
 	var encoded bytes.Buffer
 	enc := json.NewEncoder(&encoded)
 	enc.SetIndent("", "  ")

@@ -1183,3 +1183,31 @@ func TestFilterMCPContent_InventoryChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestKiroMCPConfig(t *testing.T) {
+	m, _ := newPluginMock()
+	home := t.TempDir()
+	m.SetHomeDir(home)
+	dir := filepath.Join(home, ".kiro", "settings")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "mcp.json")
+	content := []byte(`{// widgets
+ "mcpServers":{"widgets":{"command":"widgets"},},"powers":{"mcpServers":{"extra":{"command":"extra"}}}}`)
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.SetFile(path, content)
+	configs := NewMCPDetector(m).DetectEnterprise(t.Context(), []string{dir})
+	if len(configs) != 1 || configs[0].ConfigSource != "kiro" {
+		t.Fatal(configs)
+	}
+	b, err := base64.StdEncoding.DecodeString(configs[0].ConfigContentBase64)
+	if err != nil || !strings.Contains(string(b), "widgets") || strings.Contains(string(b), "extra") {
+		t.Fatalf("content %s, err %v", b, err)
+	}
+	if ds := mcpDeclarations("kiro", path, content); len(ds) != 1 || ds[0].name != "widgets" {
+		t.Fatal(ds)
+	}
+}
