@@ -9,8 +9,8 @@ Detection uses platform-specific paths: `/Applications/*.app` on macOS, `%LOCALA
 | Application            | Vendor             | macOS Detection                          | Windows Detection                                                | Linux Detection                          |
 |------------------------|--------------------|------------------------------------------|------------------------------------------------------------------|------------------------------------------|
 | Visual Studio Code     | Microsoft          | `/Applications/Visual Studio Code.app`   | `%PROGRAMFILES%\Microsoft VS Code`                               | `/usr/share/code`, `/snap/code`, LookPath |
-| Cursor                 | Cursor             | `/Applications/Cursor.app`               | `%LOCALAPPDATA%\Programs\cursor`                                 | LookPath, `.desktop` files               |
-| Windsurf               | Codeium            | `/Applications/Windsurf.app`             | `%LOCALAPPDATA%\Programs\Windsurf`                               | LookPath, `.desktop` files               |
+| Cursor                 | Cursor             | `/Applications/Cursor.app`, `/Applications/Grok Build.app` | `%LOCALAPPDATA%\Programs\cursor`                                 | LookPath, `.desktop` files               |
+| Windsurf               | Codeium            | `/Applications/Windsurf.app`, `/Applications/Devin.app` | `%LOCALAPPDATA%\Programs\Windsurf`, `%LOCALAPPDATA%\Programs\Devin` | `/usr/share/devin-desktop`, `/opt/Devin`, Windsurf install paths, LookPath and `.desktop` files |
 | Antigravity            | Google             | `/Applications/Antigravity.app`          | `%LOCALAPPDATA%\Programs\Antigravity`                            | LookPath, `.desktop` files               |
 | Kiro                   | Amazon             | `/Applications/Kiro.app`‡                | `%LOCALAPPDATA%\Programs\Kiro`‡                                  | `/usr/share/kiro`‡                              |
 | Zed                    | Zed                | `/Applications/Zed.app`                  | `%LOCALAPPDATA%\Zed`                                             | LookPath, `.desktop` files               |
@@ -30,6 +30,10 @@ Detection uses platform-specific paths: `/Applications/*.app` on macOS, `%LOCALA
 | Fleet                  | JetBrains          | `/Applications/Fleet.app`                | `%LOCALAPPDATA%\Programs\Fleet`                                  | LookPath, `.desktop` files               |
 | Android Studio         | Google             | `/Applications/Android Studio.app`       | `%PROGRAMFILES%\Android\Android Studio`                          | `/opt/android-studio`, LookPath         |
 | Eclipse IDE            | Eclipse Foundation | `/Applications/Eclipse.app`              | `%PROGRAMFILES%\eclipse`, `C:\eclipse`, `%USERPROFILE%\eclipse`  | LookPath, `.desktop` files               |
+
+VS Code, Cursor, Windsurf, Antigravity and Kiro installations report an optional `settings` object. The scanner reads six literal keys from the first existing user settings folder. They cover workspace trust, automatic tasks, extension updates, update delay, install cooldown and signature verification. Devin precedes Windsurf, and Antigravity IDE precedes Antigravity. A file that cannot be read or parsed sets `unreadable`.
+
+VS Code and Cursor also report `ExtensionsAutoUpdate`, `ExtensionsAutoUpdateDelay` and `WorkspaceTrustEnabled` from managed preferences on macOS, the registry on Windows and the policy JSON file on Linux. Machine policy takes precedence per name. Settings and policy values are strings of up to 64 bytes. Local trusted folders come from the editor's trust record in global storage and, for VS Code, Devin and Kiro, shared storage. The scan replaces the user's home with `~`, drops paths over 512 bytes, and keeps up to 25 unique folders, shortest first. Policies and shared storage can supply data before a user settings folder exists.
 
 JetBrains Windows paths use glob patterns to match version-numbered directories (e.g., `IntelliJ IDEA 2024.3.2`). On Linux, IDEs are also discovered via `.desktop` files in XDG directories (`~/.local/share/applications`, `/usr/share/applications`, etc.).
 
@@ -117,6 +121,8 @@ On Windows, `~` refers to the user's home directory (`%USERPROFILE%`). Claude De
 | Claude Code        | `~/.claude.json`, or the legacy `~/.claude/.config.json` (or `$CLAUDE_CONFIG_DIR/.config.json`) when it is not empty, as Claude Code itself chooses | _(same)_ | Anthropic |
 | Cursor             | `~/.cursor/mcp.json`                                             | _(same)_                                       | Cursor    |
 | Windsurf           | `~/.codeium/windsurf/mcp_config.json`                            | _(same)_                                       | Codeium   |
+| Windsurf and Devin desktop | `~/Library/Application Support/{Windsurf,Devin}/User/mcp.json` on macOS, `~/.config/{Windsurf,Devin}/User/mcp.json` on Linux | `%APPDATA%/{Windsurf,Devin}/User/mcp.json` | Codeium |
+| Kiro | `~/.kiro/settings/mcp.json` (top-level `mcpServers`, comments allowed) | _(same)_ | Amazon |
 | Antigravity        | `~/.gemini/config/mcp_config.json` and the older `~/.gemini/antigravity/mcp_config.json` | _(same)_          | Google    |
 | Gemini CLI         | `~/.gemini/settings.json` (`mcpServers`)                         | _(same)_                                       | Google    |
 | Devin              | `~/.config/devin/mcp_config.json`                                | `%APPDATA%/devin/mcp_config.json`              | Cognition |
@@ -127,6 +133,8 @@ On Windows, `~` refers to the user's home directory (`%USERPROFILE%`). Claude De
 | OpenCode (project) | `opencode.json` / `opencode.jsonc` in a project directory        | _(same)_                                       | OpenCode  |
 | Pi                 | `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`)      | _(same)_                                       | Pi        |
 | Pi (project)       | `.pi/mcp.json` in a project directory                            | _(same)_                                       | Pi        |
+
+Both desktop MCP files count when a Devin migration leaves a Windsurf copy. A server that remains only in the old copy can still appear. Kiro workspace and power-provided servers are outside this inventory.
 
 A file that starts with a UTF-8 byte order mark is read. A server entry that is not an object is skipped without dropping the other servers of its file. A server URL written as Gemini CLI's `httpUrl` or as Cline's nested `transport.url` is sent as `url`.
 
@@ -194,7 +202,7 @@ Reads are guarded and bounded: 5 MiB metadata, 1 MiB definitions, 1,024 plugin o
 
 The `agent_config_scan` phase runs after `agent_skills_scan` and reports, per AI coding agent, every settings source found on the device with its allowlisted posture, command and traffic settings and the hooks declared in it. It reports file contents only: it does not decide whether a hook runs, whether a project is trusted, or which of several values the agent applies.
 
-Projects come from their own list of up to 2,000 folders, which never changes the skills and plugins results. Folders the home walk finds with agent settings, hook or rules files come first (`.claude/settings*.json`, `.codex/{hooks.json,config.toml}` or a `.codex/rules` folder, `.cursor/{hooks,cli,permissions,sandbox}.json`, `.gemini/settings.json`, `.github/hooks/`, `.github/copilot/`; a symlinked settings file counts, a symlinked folder does not), up to 2,000 of them; the Claude project registry and the other discovered project roots follow. The Claude project registry is the file Claude Code itself uses: `~/.claude.json`, or a non-empty `.config.json` in the Claude config folder. `projects_found` counts the folders before the cap and `projects_scanned` the folders read.
+Projects come from their own list of up to 2,000 folders, which never changes the skills and plugins results. Folders the home walk finds with agent settings, hook or rules files come first (`.claude/settings*.json`, `.codex/{hooks.json,config.toml}` or a `.codex/rules` folder, `.cursor/{hooks,cli,permissions,sandbox}.json`, `.gemini/settings.json`, `.github/hooks/`, `.github/copilot/`, `.windsurf/hooks.json` and `.devin/{hooks.v1,hooks,config,config.local}.json`; a symlinked settings file counts, a symlinked folder does not), up to 2,000 of them; the Claude project registry and the other discovered project roots follow. The Claude project registry is the file Claude Code itself uses: `~/.claude.json`, or a non-empty `.config.json` in the Claude config folder. `projects_found` counts the folders before the cap and `projects_scanned` the folders read.
 
 | Agent | Managed | User | Project |
 | --- | --- | --- | --- |
@@ -203,6 +211,9 @@ Projects come from their own list of up to 2,000 folders, which never changes th
 | GitHub Copilot | `managed-settings.json`, `policy.d/*.json`; macOS profile `com.github.copilot`; registry `HKLM\SOFTWARE\Policies\GitHubCopilot`; VS Code policies `ChatToolsAutoApprove` and `ChatHooks` (`/etc/vscode/policy.json`, macOS profile `com.microsoft.VSCode`, `HKLM\Software\Policies\Microsoft\VSCode`) | `settings.json` and `hooks/*.json` (`COPILOT_HOME` respected); VS Code and Insiders user and profile `settings.json` | `.github/hooks/*.json`, `.github/copilot/settings*.json` |
 | Cursor | `hooks.json` in the system folder | `~/.cursor/{hooks,cli-config,permissions,sandbox}.json` | `.cursor/{hooks,cli,permissions,sandbox}.json` |
 | Gemini CLI | system `settings.json` and `policies/*.toml` beside it | `~/.gemini/settings.json` and `~/.gemini/policies/*.toml` | `.gemini/settings.json` |
+| Windsurf and Devin | `hooks.json` under `/Library/Application Support/Windsurf`, `/etc/windsurf` or `%ProgramData%/Windsurf` | `~/.codeium/windsurf/hooks.json` and the `hooks` key in `~/.config/devin/config.json` (absolute `XDG_CONFIG_HOME` on Linux, `%APPDATA%/devin/config.json` on Windows) | `.windsurf/hooks.json`, `.devin/{hooks.v1,hooks,config,config.local}.json` |
+
+Windsurf and Devin hook events retain their names. Both project hook files count when both exist. A readable Devin configuration with no hooks adds no source.
 
 macOS profiles are read machine-wide and for the console user; the per-user file is reported under `/Library/Managed Preferences/~/`.
 
@@ -230,7 +241,7 @@ macOS profiles are read machine-wide and for the console user; the per-user file
 | `size_limit` | A source or hook was dropped by the source, hook or JSON bound. |
 | `time_limit` | The 30-second read budget ran out before the agent's reads finished. |
 
-More than 50 values set `values_cut` on that setting only, and a shortened string sets nothing. The managed and user sources of every agent are read first, then project sources agent by agent in the order Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, so GitHub Copilot is the first agent cut by time. An agent with `partial_scan` is sent even when it was not detected, so a cut is not read as a removal. Managed and user sources are never dropped by these bounds, so on their own they can exceed 250 sources or 128 KiB; the backend applies its own caps. The section is left out when the project list could not be built, the scanned user's environment could not be read or the phase deadline passed, so stored sources are kept; a device where that environment can never be read reports no agent configuration.
+More than 50 values set `values_cut` on that setting only, and a shortened string sets nothing. The managed and user sources of every agent are read first, then project sources agent by agent in the order Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot and Windsurf. An agent with `partial_scan` is sent even when it was not detected, so a cut is not read as a removal. Managed and user sources are never dropped by these bounds, so on their own they can exceed 250 sources or 128 KiB; the backend applies its own caps. The section is left out when the project list could not be built, the scanned user's environment could not be read or the phase deadline passed, so stored sources are kept; a device where that environment can never be read reports no agent configuration.
 
 Not covered: Copilot policy subkeys under `HKLM\Software\Policies\GitHub\Copilot`, Codex `config_toml_base64` and `managed_config.toml`, VS Code `HKCU` policy, the Insiders policy domain and project `.vscode/settings.json`, Gemini system settings path overrides and `system-defaults.json`, Cursor `$XDG_CONFIG_HOME/cursor/cli-config.json`, and a VS Code `settings.json` that links into a macOS protected folder (such as `~/Documents`) or outside the home folder, which is skipped so the scan never triggers a permission prompt.
 
@@ -244,8 +255,11 @@ Extension directories are cross-platform (`~` is the user's home directory on al
 |--------------|-----------------------------------|
 | VS Code      | `~/.vscode/extensions`            |
 | Cursor       | `~/.cursor/extensions`            |
-| Windsurf     | `~/.windsurf/extensions`          |
-| Antigravity  | `~/.antigravity/extensions`       |
+| Windsurf     | `~/.devin/extensions`, then `~/.windsurf/extensions` |
+| Antigravity  | `~/.antigravity-ide/extensions`, then `~/.antigravity/extensions` |
+| Kiro         | `~/.kiro/extensions` |
+
+For IDEs with two paths, the first existing directory wins, including an empty directory.
 
 Each extension entry includes: ID, name, version, publisher, install date, and IDE type.
 
@@ -257,7 +271,7 @@ JetBrains plugin detection reads `product-info.json` from the IDE install path t
 |----------|------------------------------------------------------------------|
 | macOS    | `~/Library/Application Support/JetBrains/<dataDir>/plugins/`     |
 | Windows  | `%APPDATA%\JetBrains\<dataDir>\plugins\`                        |
-| Linux    | `~/.config/JetBrains/<dataDir>/plugins/`                         |
+| Linux    | `$XDG_DATA_HOME/JetBrains/<dataDir>/` if `XDG_DATA_HOME` is absolute, otherwise `~/.local/share/JetBrains/<dataDir>/`                         |
 
 Android Studio uses the same mechanism with a different config path: `~/Library/Application Support/Google/AndroidStudio*/plugins/` (macOS), `%APPDATA%\Google\AndroidStudio*\plugins\` (Windows).
 

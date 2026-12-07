@@ -138,7 +138,12 @@ When you run with `--json`, the scanner outputs a single JSON object to stdout. 
       "version": "1.96.0",
       "install_path": "/Applications/Visual Studio Code.app",
       "vendor": "Microsoft",
-      "is_installed": true
+      "is_installed": true,
+      "settings": {
+        "values": {"extensions.verifySignature": "true"},
+        "policies": {"WorkspaceTrustEnabled": "1"},
+        "trusted_folders": ["~/widgets"]
+      }
     }
   ],
   "ide_extensions": [
@@ -226,6 +231,17 @@ When you run with `--json`, the scanner outputs a single JSON object to stdout. 
 | `flatpak_packages` | array | Installed flatpak packages (Linux) |
 | `summary` | object | Count summaries |
 
+### IDE settings
+
+VS Code, Cursor, Windsurf, Antigravity and Kiro can include `settings` on an installation row. The fields describe values observed on disk. A never-started IDE can report empty collections or carry machine policies. If the settings pass panics, every installation still appears without settings. If its 15-second budget expires, completed blocks are retained.
+
+| Field under `ide_installations[].settings` | Meaning |
+| --- | --- |
+| `values` | User settings for trust, automatic tasks and extension security. Values are strings. A missing key has no reported user value. |
+| `policies` | Configured VS Code or Cursor policy values. A machine value takes precedence over a user value for the same name. |
+| `trusted_folders` | Up to 25 unique local folders marked trusted. The scanning user's home appears as `~`. |
+| `unreadable` | Present and true when the scanner could not access the user folder or read or parse its settings file. Other sources can still contribute policies and trusted folders. |
+
 ### AI Tool Types
 
 | `type` value | Description |
@@ -241,8 +257,9 @@ These values appear in both `ide_installations[].ide_type` and `ide_extensions[]
 | `ide_type` value | Description |
 |------------------|-------------|
 | `vscode` | Visual Studio Code |
-| `cursor` | Cursor |
-| `windsurf` | Windsurf |
+| `cursor` | Cursor, including Grok Build |
+| `windsurf` | Windsurf, including Devin |
+| `kiro` | Kiro |
 | `antigravity` | Antigravity (Google) |
 | `zed` | Zed |
 | `claude_desktop` | Claude Desktop |
