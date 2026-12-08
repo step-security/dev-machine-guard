@@ -103,7 +103,15 @@ func (s *GoScanner) Scan(ctx context.Context, target *user.User, searchDirs []st
 	}
 
 	home := filepath.Clean(target.HomeDir)
-	guard, volume := s.protection(home, includeTCCProtected, includeNetworkVolumes, searchDirs)
+	auditGuard, volume := s.protection(home, includeTCCProtected, includeNetworkVolumes, searchDirs)
+	// The inventory names a refused network volume as such; the config audit
+	// keeps its own closed set of reasons.
+	guard := func(p string) string {
+		if r := auditGuard(p); r == "" || !volume(p) {
+			return r
+		}
+		return model.GoReasonRefusedNetworkVolume
+	}
 	g := &goScan{
 		ctx: ctx, exec: s.exec, goos: s.exec.GOOS(), identity: target.Username, home: home, guard: guard, volume: volume,
 		roots: []string{home}, byID: map[string]*model.GoSource{}, budget: maxGoRecords, manifests: map[string]*goProjectState{},
@@ -126,7 +134,7 @@ func (s *GoScanner) Scan(ctx context.Context, target *user.User, searchDirs []st
 	current, err := s.exec.CurrentUser()
 	verified := err == nil && target.Uid != "" && current.Uid == target.Uid
 	audit, snap := envDetector.Detect(ctx, configaudit.GoEnvScope{
-		Username: g.identity, Home: home, Roots: g.roots, Protected: guard, Volume: volume, ProcessVerified: verified,
+		Username: g.identity, Home: home, Roots: g.roots, Protected: auditGuard, Volume: volume, ProcessVerified: verified,
 	})
 	g.snap = snap
 
@@ -475,7 +483,7 @@ func (g *goScan) walkRoot(r goRoot) (mods, works []goDiscovered) {
 				// the root complete. An excluded mount depends on configuration,
 				// so the root reads as partial and nothing under it as deleted.
 				if g.volume(p) {
-					goDegrade(r.src, model.GoStatusPartial, model.GoReasonSkippedProtected)
+					goDegrade(r.src, model.GoStatusPartial, model.GoReasonRefusedNetworkVolume)
 				} else {
 					g.globalReason(model.GoReasonSkippedProtected)
 				}
@@ -556,9 +564,10 @@ func (g *goScan) readWorkspace(d goDiscovered) {
 		}
 		m.ResolvedPath = filepath.Clean(p)
 		state := g.manifests[g.key(filepath.Join(m.ResolvedPath, "go.mod"))]
+		refused := g.guard(m.ResolvedPath)
 		switch {
-		case g.guard(m.ResolvedPath) != "":
-			m.Reason = model.GoReasonSkippedProtected
+		case refused != "":
+			m.Reason = refused
 		case !configaudit.GoWithinRoots(g.goos, m.ResolvedPath, g.roots):
 			m.Reason = model.GoReasonOutsideApprovedRoots
 		case state == nil:

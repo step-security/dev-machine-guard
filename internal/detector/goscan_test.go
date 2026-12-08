@@ -863,10 +863,25 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 	}
 	mount := filepath.Join(code, "mnt")
 	goWrite(t, filepath.Join(mount, "go.mod"), "module example.com/mnt\n", 0o644)
+	share := filepath.Join(home, "share") // a configured root on a skipped mount
+	// The toolchain go.env links onto the mount; the config audit keeps its own reason.
+	userEnv := filepath.Join(home, ".config", "go", "env")
+	if runtime.GOOS == model.PlatformDarwin {
+		userEnv = filepath.Join(home, "Library", "Application Support", "go", "env")
+	}
+	goroot := filepath.Join(home, "sdk")
+	goWrite(t, userEnv, "GOROOT="+goroot+"\n", 0o644)
+	goWrite(t, filepath.Join(mount, "go.env"), "GOTOOLCHAIN=local\n", 0o644)
+	goMkdir(t, goroot)
+	if err := os.Symlink(filepath.Join(mount, "go.env"), filepath.Join(goroot, "go.env")); err != nil {
+		t.Fatal(err)
+	}
 
 	s := goTestScanner(t, nil)
 	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
-		volume := func(p string) bool { return p == mount || goPathWithin(p, mount) }
+		volume := func(p string) bool {
+			return p == mount || goPathWithin(p, mount) || p == share || goPathWithin(p, share)
+		}
 		return func(p string) string {
 			if volume(p) {
 				return model.GoReasonSkippedProtected
@@ -874,7 +889,7 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 			return ""
 		}, volume
 	}
-	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{code, share}, nil, nil)
 	goCheckIntegrity(t, inv)
 
 	if len(inv.Projects) != 0 {
@@ -887,8 +902,16 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 	}
 	root := goMustSource(t, inv, model.GoSourceProjectSearchRoot, code)
 	goStatusOf(t, root.Status, model.GoStatusPartial, "root with excluded mount")
-	if !slices.Contains(root.Reasons, model.GoReasonSkippedProtected) {
-		t.Errorf("root reasons = %v, want skipped_protected for the volume", root.Reasons)
+	if !slices.Contains(root.Reasons, model.GoReasonRefusedNetworkVolume) {
+		t.Errorf("root reasons = %v, want refused_network_volume for the volume", root.Reasons)
+	}
+	mounted := goMustSource(t, inv, model.GoSourceProjectSearchRoot, share)
+	if mounted.Status != model.GoStatusSkipped || !slices.Equal(mounted.Reasons, []string{model.GoReasonRefusedNetworkVolume}) {
+		t.Errorf("mounted root = %s %v, want skipped with refused_network_volume", mounted.Status, mounted.Reasons)
+	}
+	i := slices.IndexFunc(audit.Files, func(f model.GoConfigFile) bool { return f.Scope == model.GoConfigScopeToolchain })
+	if i < 0 || audit.Files[i].Status != model.GoConfigSkippedProtected || !slices.Equal(audit.Files[i].Reasons, []string{model.GoReasonSkippedProtected}) {
+		t.Errorf("audit files = %+v, want the toolchain go.env on a mount skipped_protected", audit.Files)
 	}
 }
 

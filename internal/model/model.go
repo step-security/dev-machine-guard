@@ -1100,6 +1100,7 @@ const (
 const (
 	GoReasonUserUnresolved              = "user_unresolved"
 	GoReasonSkippedProtected            = "skipped_protected"
+	GoReasonRefusedNetworkVolume        = "refused_network_volume"
 	GoReasonOutsideApprovedRoots        = "outside_approved_roots"
 	GoReasonPathUnresolved              = "path_unresolved"
 	GoReasonPermissionDenied            = "permission_denied"
@@ -1449,7 +1450,7 @@ const (
 	CargoReasonPathUnresolved          = GoReasonPathUnresolved
 	CargoReasonSkippedProtected        = GoReasonSkippedProtected
 	CargoReasonOutsideApprovedRoots    = GoReasonOutsideApprovedRoots
-	CargoReasonRefusedNetworkVolume    = "refused_network_volume"
+	CargoReasonRefusedNetworkVolume    = GoReasonRefusedNetworkVolume
 	CargoReasonPermissionDenied        = GoReasonPermissionDenied
 	CargoReasonUnreadable              = "unreadable"
 	CargoReasonChangedDuringScan       = GoReasonChangedDuringScan
