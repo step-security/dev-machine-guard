@@ -325,9 +325,10 @@ type cargoLockEntry struct {
 	reasons               []string // checksum_invalid, checksum_mismatch
 }
 
-// parseCargoLock reads lockfile formats 3 and 4. Any other or missing version
-// is unsupported_format; unused patches are not selected packages and are not
-// read.
+// parseCargoLock reads lockfile formats 1 to 4. Formats 1 and 2 have no
+// version key and share the package layout; format 1 keeps its checksums in
+// [metadata], which is not read. Any other version is unsupported_format;
+// unused patches are not selected packages and are not read.
 func parseCargoLock(data []byte) ([]cargoLockEntry, string) {
 	var t struct {
 		Version *int64 `toml:"version"`
@@ -341,7 +342,7 @@ func parseCargoLock(data []byte) ([]cargoLockEntry, string) {
 	if err := toml.Unmarshal(data, &t); err != nil {
 		return nil, model.CargoReasonParseError
 	}
-	if t.Version == nil || (*t.Version != 3 && *t.Version != 4) {
+	if t.Version != nil && *t.Version != 3 && *t.Version != 4 {
 		return nil, model.CargoReasonUnsupportedFormat
 	}
 	type key struct{ name, version, source string }
