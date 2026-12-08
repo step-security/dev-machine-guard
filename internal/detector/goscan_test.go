@@ -649,6 +649,9 @@ func TestGoScanner_Fixture(t *testing.T) {
 			model.GoReasonBuildInfoUnusable, model.GoReasonExtractionIncomplete, model.GoReasonOutsideApprovedRoots,
 			model.GoReasonParseError, model.GoReasonUnsupportedEntry,
 		}
+		if runtime.GOOS == model.PlatformDarwin { // the walk skips the protected Documents folder
+			want = slices.Insert(want, 4, model.GoReasonSkippedProtected)
+		}
 		if !slices.Equal(inv.Reasons, want) {
 			t.Errorf("inventory reasons = %v, want %v", inv.Reasons, want)
 		}
@@ -886,6 +889,38 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 	goStatusOf(t, root.Status, model.GoStatusPartial, "root with excluded mount")
 	if !slices.Contains(root.Reasons, model.GoReasonSkippedProtected) {
 		t.Errorf("root reasons = %v, want skipped_protected for the volume", root.Reasons)
+	}
+}
+
+func TestGoScanner_ProtectedFolderReportedOnce(t *testing.T) {
+	home := goTestHome(t)
+	code := filepath.Join(home, "code")
+	private := filepath.Join(code, "private")
+	goWrite(t, filepath.Join(private, "go.mod"), "module example.com/private\n", 0o644)
+	goWrite(t, filepath.Join(code, "app", "go.mod"), "module example.com/app\n", 0o644)
+
+	s := goTestScanner(t, nil)
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
+		return func(p string) string {
+			if p == private || goPathWithin(p, private) {
+				return model.GoReasonSkippedProtected
+			}
+			return ""
+		}, func(string) bool { return false }
+	}
+	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+	goCheckIntegrity(t, inv)
+
+	if goFindProject(inv, filepath.Join(code, "app", "go.mod")) == nil || goFindProject(inv, filepath.Join(private, "go.mod")) != nil {
+		t.Errorf("projects = %+v, want app only", inv.Projects)
+	}
+	goStatusOf(t, inv.Status, model.GoStatusPartial, "inventory status")
+	if !slices.Contains(inv.Reasons, model.GoReasonSkippedProtected) {
+		t.Errorf("inventory reasons = %v, want skipped_protected", inv.Reasons)
+	}
+	root := goMustSource(t, inv, model.GoSourceProjectSearchRoot, code)
+	if root.Status != model.GoStatusComplete || len(root.Reasons) != 0 {
+		t.Errorf("root = %s %v, want complete with no reasons", root.Status, root.Reasons)
 	}
 }
 

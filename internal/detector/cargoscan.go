@@ -497,10 +497,13 @@ func (g *cargoScan) walkRoot(r cargoRoot) {
 			case cargoSkippedDirNames[e.Name()], skip[g.key(p)]:
 				continue
 			case g.guard(p) != "":
-				// Protected directories are deliberate scope; an excluded mount
-				// depends on configuration, so it must not read as deletion.
+				// A protected directory is reported once for the run and leaves
+				// the root complete. An excluded mount depends on configuration,
+				// so the root reads as partial and nothing under it as deleted.
 				if g.volume(p) {
 					cargoDegrade(r.src, model.CargoReasonRefusedNetworkVolume)
+				} else {
+					g.globalReason(model.CargoReasonSkippedProtected)
 				}
 				continue
 			case d.depth+1 > maxCargoWalkDepth:

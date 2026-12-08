@@ -61,6 +61,40 @@ func TestCargoScan_CleanScanHasNoNullArrays(t *testing.T) {
 	}
 }
 
+func TestCargoScan_ProtectedFolderReportedOnce(t *testing.T) {
+	home := goTestHome(t)
+	code := filepath.Join(home, "code")
+	private := filepath.Join(code, "private")
+	cargoWritePackage(t, filepath.Join(code, "app"), "app")
+	cargoWritePackage(t, private, "private")
+
+	exec := &goTrap{Executor: executor.NewReal(), t: t, current: &user.User{Username: "agent", Uid: "1001"}}
+	s := NewCargoScanner(exec, progress.NewNoop())
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
+		return func(p string) string {
+			if p == private || goPathWithin(p, private) {
+				return model.CargoReasonSkippedProtected
+			}
+			return ""
+		}, func(string) bool { return false }
+	}
+	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+
+	if inv.Status != model.CargoStatusPartial || !slices.Equal(inv.Reasons, []string{model.CargoReasonSkippedProtected}) {
+		t.Errorf("inventory = %s %v, want partial with skipped_protected", inv.Status, inv.Reasons)
+	}
+	for _, src := range inv.Sources {
+		if src.Kind == model.CargoSourceProjectSearchRoot && (src.Status != model.CargoStatusComplete || len(src.Reasons) != 0) {
+			t.Errorf("root = %s %v, want complete with no reasons", src.Status, src.Reasons)
+		}
+	}
+	for _, p := range inv.Packages {
+		if p.PackageName == "private" {
+			t.Errorf("protected package was read: %+v", p)
+		}
+	}
+}
+
 // cargoOwned counts the rows each source owns and lists its children.
 func cargoOwned(inv *model.CargoInventory) map[string]string {
 	counts := map[string][3]int{}

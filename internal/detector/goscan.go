@@ -471,10 +471,13 @@ func (g *goScan) walkRoot(r goRoot) (mods, works []goDiscovered) {
 			case goSkippedDirNames[e.Name()], e.Name() == "vendor" && manifestHere, skipDirs[g.key(p)]:
 				continue
 			case g.guard(p) != "":
-				// Protected directories are deliberate scope; an excluded mount
-				// depends on configuration, so it must not read as deletion.
+				// A protected directory is reported once for the run and leaves
+				// the root complete. An excluded mount depends on configuration,
+				// so the root reads as partial and nothing under it as deleted.
 				if g.volume(p) {
 					goDegrade(r.src, model.GoStatusPartial, model.GoReasonSkippedProtected)
+				} else {
+					g.globalReason(model.GoReasonSkippedProtected)
 				}
 				continue
 			case d.depth+1 > maxGoWalkDepth:
