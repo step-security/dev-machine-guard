@@ -45,7 +45,7 @@ type GoScanner struct {
 	log  *progress.Logger
 	// protection builds the Go path guards; a seam so tests can place protected
 	// directories and network volumes under a temp home.
-	protection func(home string, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
+	protection func(home string, includeTCCProtected, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
 }
 
 // NewGoScanner must be given the raw executor, never a UserAwareExecutor,
@@ -91,7 +91,7 @@ type goProjectState struct {
 // Scan returns both Go sections, always non-nil. An unresolvable or service
 // identity is declined with user_unresolved and no filesystem access: a root
 // account's home is never a silent substitute for the developer's.
-func (s *GoScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.GoInventory, *model.GoConfigAudit) {
+func (s *GoScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.GoInventory, *model.GoConfigAudit) {
 	start := time.Now()
 	envDetector := configaudit.NewGoEnvDetector(s.exec)
 	if target == nil || target.Username == "" || target.HomeDir == "" || isGoServiceIdentity(s.exec.GOOS(), target) {
@@ -103,7 +103,7 @@ func (s *GoScanner) Scan(ctx context.Context, target *user.User, searchDirs []st
 	}
 
 	home := filepath.Clean(target.HomeDir)
-	guard, volume := s.protection(home, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(home, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	g := &goScan{
 		ctx: ctx, exec: s.exec, goos: s.exec.GOOS(), identity: target.Username, home: home, guard: guard, volume: volume,
 		roots: []string{home}, byID: map[string]*model.GoSource{}, budget: maxGoRecords, manifests: map[string]*goProjectState{},

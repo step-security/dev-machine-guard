@@ -1168,7 +1168,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	var nixPresent bool
 	scanNix := func(ctx context.Context, existing map[string]bool) *model.SystemPackageScanResult {
 		var scan *model.SystemPackageScanResult
-		scan, nixPresent = detector.NewNixScanner(exec, log).Scan(ctx, browserTarget, cfg.IncludeNetworkVolumes, existing, nixReported)
+		scan, nixPresent = detector.NewNixScanner(exec, log).Scan(ctx, browserTarget, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes, existing, nixReported)
 		if scan != nil {
 			systemPackageScans = append(systemPackageScans, *scan)
 			log.Progress("  nix: %d packages in %dms", scan.PackagesCount, scan.ScanDurationMs)
@@ -1485,7 +1485,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// /dev/console again.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "go_scan")
 	log.Progress("Collecting Go modules and configuration...")
-	goInventory, goConfigAudit := detector.NewGoScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	goInventory, goConfigAudit := detector.NewGoScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Go: %d projects, %d cached modules, %d tools (inventory %s, config %s)",
 		len(goInventory.Projects), len(goInventory.CachedModules), len(goInventory.InstalledTools), goInventory.Status, goConfigAudit.Status)
 	fmt.Fprintln(os.Stderr)
@@ -1497,7 +1497,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// cargo, rustc or git command, shell or network, and the raw executor.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "cargo_scan")
 	log.Progress("Collecting Rust packages and Cargo configuration...")
-	cargoInventory, cargoConfigAudit := detector.NewCargoScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	cargoInventory, cargoConfigAudit := detector.NewCargoScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Rust: %d projects, %d packages (inventory %s, config %s)",
 		len(cargoInventory.Projects), len(cargoInventory.Packages), cargoInventory.Status, cargoConfigAudit.Status)
 	fmt.Fprintln(os.Stderr)
@@ -1508,7 +1508,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// Composer metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "composer_scan")
 	log.Progress("Collecting PHP packages and Composer configuration...")
-	composerInventory, composerConfigAudit := detector.NewComposerScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	composerInventory, composerConfigAudit := detector.NewComposerScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  PHP: %d projects, %d package facts (inventory %s, config %s)", len(composerInventory.Projects), len(composerInventory.Packages), composerInventory.Status, composerConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "composer_scan")
 	postPhase()
@@ -1517,7 +1517,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// NuGet metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "nuget_scan")
 	log.Progress("Collecting .NET packages and NuGet configuration...")
-	nugetInventory, nugetConfigAudit := detector.NewNuGetScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	nugetInventory, nugetConfigAudit := detector.NewNuGetScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  .NET: %d projects, %d package facts (inventory %s, config %s)", len(nugetInventory.Projects), len(nugetInventory.Packages), nugetInventory.Status, nugetConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "nuget_scan")
 	postPhase()
@@ -1526,7 +1526,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// Ruby metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "ruby_scan")
 	log.Progress("Collecting Ruby packages and RubyGems/Bundler configuration...")
-	rubyInventory, rubyConfigAudit := detector.NewRubyScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	rubyInventory, rubyConfigAudit := detector.NewRubyScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Ruby: %d projects, %d package facts (inventory %s, config %s)", len(rubyInventory.Projects), len(rubyInventory.Packages), rubyInventory.Status, rubyConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "ruby_scan")
 	postPhase()
@@ -1535,7 +1535,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// Conda metadata uses the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "conda_scan")
 	log.Progress("Collecting Conda packages and configuration...")
-	condaInventory, condaConfigAudit := detector.NewCondaScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	condaInventory, condaConfigAudit := detector.NewCondaScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Conda: %d projects, %d package facts (inventory %s, config %s)", len(condaInventory.Projects), len(condaInventory.Packages), condaInventory.Status, condaConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "conda_scan")
 	postPhase()
@@ -1544,7 +1544,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// Maven and Gradle metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "maven_scan")
 	log.Progress("Collecting Java/JVM packages and configuration...")
-	mavenInventory, mavenConfigAudit, gradleConfigAudit := detector.NewMavenScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	mavenInventory, mavenConfigAudit, gradleConfigAudit := detector.NewMavenScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Java/JVM: %d projects, %d package facts (inventory %s, maven config %s, gradle config %s)", len(mavenInventory.Projects), len(mavenInventory.Packages), mavenInventory.Status, mavenConfigAudit.Status, gradleConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "maven_scan")
 	postPhase()
@@ -1555,7 +1555,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	// SwiftPM and Xcode metadata use the raw executor and the same developer as Go/Cargo.
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "swift_scan")
 	log.Progress("Collecting Swift packages and configuration...")
-	swiftInventory, swiftConfigAudit := detector.NewSwiftScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeNetworkVolumes)
+	swiftInventory, swiftConfigAudit := detector.NewSwiftScanner(exec, log).Scan(phaseCtx, browserTarget, searchDirs, cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 	log.Progress("  Swift: %d projects, %d package facts (inventory %s, config %s)", len(swiftInventory.Projects), len(swiftInventory.Packages), swiftInventory.Status, swiftConfigAudit.Status)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "swift_scan")
 	postPhase()

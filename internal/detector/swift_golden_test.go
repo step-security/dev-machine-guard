@@ -63,7 +63,7 @@ func TestSwiftGoldenProducer(t *testing.T) {
 	scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 	scanner.protection = swiftTCC(home)
 	x.env["SWIFTPM_MIRROR_CONFIG"] = filepath.Join(home, "ci", "mirrors.json")
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, filepath.Join(home, "empty"), filepath.Join(home, "missing")}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, filepath.Join(home, "empty"), filepath.Join(home, "missing")}, nil, nil)
 	swiftAssertRefs(t, inv)
 	type sections struct {
 		Inventory *model.SwiftInventory   `json:"swift_inventory"`

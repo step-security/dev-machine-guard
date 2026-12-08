@@ -39,7 +39,7 @@ func TestComposerGoldenProducer(t *testing.T) {
 	x.env["COMPOSER_AUTH"] = "CANARY_PROCESS_AUTH"
 	x.env["HTTPS_PROXY"] = "https://user:CANARY_PASSWORD@proxy.example.invalid:8443/?CANARY_QUERY#CANARY_FRAGMENT"
 	x.env["NO_PROXY"] = "localhost,.example.invalid"
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	composerAssertRefs(t, inv, audit)
 	type sections struct {
 		Inventory *model.ComposerInventory   `json:"composer_inventory"`

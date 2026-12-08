@@ -27,7 +27,7 @@ func TestRubyGoldenProducer(t *testing.T) {
 	rubyWriteFixture(t, home, root)
 	scanner, x := rubyTestScanner(t, home)
 	rubyFixtureEnv(x)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	type sections struct {
 		Inventory *model.RubyInventory   `json:"ruby_inventory"`

@@ -33,7 +33,7 @@ var (
 type NuGetScanner struct {
 	exec       executor.Executor
 	log        *progress.Logger
-	protection func(string, *bool, []string) (func(string) string, func(string) bool)
+	protection func(string, *bool, *bool, []string) (func(string) string, func(string) bool)
 }
 
 func NewNuGetScanner(exec executor.Executor, log *progress.Logger) *NuGetScanner {
@@ -121,7 +121,7 @@ func emptyNuGetInventory() model.NuGetInventory {
 	return model.NuGetInventory{SchemaVersion: model.NuGetInventorySchemaVersion, Status: "complete", Reasons: []string{}, Sources: []model.NuGetSource{}, Projects: []model.NuGetProject{}, Packages: []model.NuGetPackage{}}
 }
 
-func (s *NuGetScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.NuGetInventory, *model.NuGetConfigAudit) {
+func (s *NuGetScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.NuGetInventory, *model.NuGetConfigAudit) {
 	start := time.Now()
 	inv := emptyNuGetInventory()
 	configDetector := configaudit.NewNuGetConfigDetector(s.exec)
@@ -130,7 +130,7 @@ func (s *NuGetScanner) Scan(ctx context.Context, target *user.User, searchDirs [
 		audit := configDetector.Detect(ctx, configaudit.NuGetConfigScope{}).Finish()
 		return &inv, &audit
 	}
-	guard, volume := s.protection(target.HomeDir, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(target.HomeDir, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	// Reserve the audit's separate 256 KiB allowance before collecting inventory.
 	c := &nugetScan{ctx: ctx, exec: s.exec, home: filepath.Clean(target.HomeDir), identity: target.Username, goos: s.exec.GOOS(), guard: guard, volume: volume, inv: inv,
 		byID: map[string]*model.NuGetSource{}, projects: map[string]*nugetProjectState{}, projectDirs: map[string]string{}, importPaths: map[string]string{}, imports: map[string]*nugetImportState{},

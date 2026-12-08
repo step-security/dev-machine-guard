@@ -29,7 +29,7 @@ func nugetTestScanner(t *testing.T, home string) (*NuGetScanner, *composerTrap) 
 	t.Helper()
 	x := &composerTrap{goTrap: &goTrap{Executor: executor.NewReal(), t: t, current: goTestTarget(home)}, env: map[string]string{}, denied: map[string]error{}, reads: map[string]int{}, readErrors: map[string]error{}}
 	s := NewNuGetScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
@@ -275,7 +275,7 @@ func TestNuGetScanFixtureEvidence(t *testing.T) {
 	nugetWriteFixture(t, home, root)
 	scanner, x := nugetTestScanner(t, home)
 	nugetFixtureEnv(x)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	app := filepath.Join(root, "app")
 	packages := filepath.Join(home, ".nuget", "packages")
@@ -562,7 +562,7 @@ func TestNuGetScanUnknownProcessAndDeveloper(t *testing.T) {
 	scanner, x := nugetTestScanner(t, home)
 	x.current.Uid = "1001"
 	x.env["NUGET_PACKAGES"] = filepath.Join(home, "elsewhere")
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	for _, f := range audit.Files {
 		if f.Scope == "process" && (f.Status != "unsupported" || !slices.Contains(f.Reasons, "process_context_unverified")) {
@@ -582,7 +582,7 @@ func TestNuGetScanUnknownProcessAndDeveloper(t *testing.T) {
 		target.Uid = "S-1-5-18"
 	}
 	x.current = target
-	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil, nil)
 	if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"user_unresolved"}) || len(inv.Sources) != 0 || audit.Status != "partial" {
 		t.Fatalf("service identity scanned: %+v", inv)
 	}
@@ -595,7 +595,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 	nugetWriteFixture(t, home, root)
 	scanner, x := nugetTestScanner(t, home)
 	nugetFixtureEnv(x)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	total := len(full.Sources) + len(full.Projects) + len(full.Packages)
 	old := maxNuGetRecords
 	t.Cleanup(func() { maxNuGetRecords = old })
@@ -626,7 +626,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 	for budget := 1; budget < total; budget++ {
 		maxNuGetRecords = budget
 		x.reads = map[string]int{}
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if inv.Status != "partial" || !slices.Contains(inv.Reasons, "record_limit") || len(inv.Sources)+len(inv.Projects)+len(inv.Packages) > budget {
 			t.Fatalf("budget %d: status %s reasons %v", budget, inv.Status, inv.Reasons)
 		}
@@ -640,7 +640,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	if inv.Status != "partial" || !slices.Contains(inv.Reasons, "deadline_exceeded") || len(inv.Packages) != 0 {
 		t.Fatalf("cancelled scan = %s %v %d packages", inv.Status, inv.Reasons, len(inv.Packages))
@@ -652,14 +652,14 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 			cancel()
 		}
 	}
-	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	x.afterRead = nil
 	nugetAssertRefs(t, inv, audit)
 	if !slices.Contains(inv.Reasons, "deadline_exceeded") || x.reads[script] != 0 || len(nugetPackages(inv, "declared_requirement", "humanizer")) != 0 {
 		t.Fatalf("cancelled scan read a script: reasons %v reads %d", inv.Reasons, x.reads[script])
 	}
 
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if strings.HasPrefix(p, filepath.Join(root, "legacy")) {
 				return "skipped_protected"
@@ -667,7 +667,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	if src := nugetSource(t, inv, "project_search_root", root); !slices.Contains(src.Reasons, "skipped_protected") {
 		t.Errorf("protected directory not reported: %+v", src)
@@ -682,7 +682,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 	scanner, x = nugetTestScanner(t, home)
 	nugetFixtureEnv(x)
 	x.denied[filepath.Join(home, ".templateengine", "packages", "Example.Templates.1.0.0.nupkg")] = os.ErrPermission
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	if p := nugetPackages(inv, "installed_template", ""); len(p) != 0 {
 		t.Errorf("unverified template emitted: %+v", p)
@@ -705,7 +705,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 				content += strings.Repeat(" ", int(maxNuGetMetadataBytes))
 			}
 			goWrite(t, script, content, 0o600)
-			inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			nugetAssertRefs(t, inv, audit)
 			if src := nugetSource(t, inv, "project_search_root", root); src.Status != "partial" || !slices.Contains(src.Reasons, reason) {
 				t.Errorf("unreadable script proves absence: %+v", src)
@@ -724,7 +724,7 @@ func TestNuGetScanLimitsDeadlineAndGuards(t *testing.T) {
 			t.Fatal("output budget never admitted the full inventory")
 		}
 		maxNuGetOutputBytes = limit
-		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if !slices.Contains(inv.Reasons, "output_size_limit") {
 			break
 		}
@@ -752,7 +752,7 @@ func TestNuGetScanOutputBudgetStopsCollection(t *testing.T) {
 		goWrite(t, filepath.Join(dir, "packages.lock.json"), string(lock), 0o600)
 	}
 	scanner, x := nugetTestScanner(t, home)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if len(nugetPackages(full, "locked_package", "")) != 20*120 {
 		t.Fatalf("unbounded scan = %d packages", len(full.Packages))
 	}
@@ -760,7 +760,7 @@ func TestNuGetScanOutputBudgetStopsCollection(t *testing.T) {
 	maxNuGetOutputBytes = 512 << 10
 	t.Cleanup(func() { maxNuGetOutputBytes = old })
 	x.reads = map[string]int{}
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	if len(inv.Packages) == 0 || !slices.Contains(inv.Reasons, "output_size_limit") || goJSONSize(inv)+goJSONSize(audit) > maxNuGetOutputBytes {
 		t.Fatalf("output budget discarded bounded facts or exceeded the limit: %d packages, reasons %v", len(inv.Packages), inv.Reasons)
@@ -787,7 +787,7 @@ func TestNuGetScanOutputBudgetStopsCollection(t *testing.T) {
 	goWrite(t, nuspec, nugetNuspec("Newtonsoft.Json", "13.0.1"), 0o600)
 	maxNuGetOutputBytes = old
 	x.reads = map[string]int{}
-	full, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{legacy}, nil)
+	full, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{legacy}, nil, nil)
 	if x.reads[nuspec] == 0 || len(nugetPackages(full, "restored_package", "newtonsoft.json")) != 1 {
 		t.Fatalf("unbounded legacy scan = %+v", full.Packages)
 	}
@@ -795,7 +795,7 @@ func TestNuGetScanOutputBudgetStopsCollection(t *testing.T) {
 	for limit := goJSONSize(&empty) + (256 << 10); ; limit += 16 {
 		maxNuGetOutputBytes = limit
 		x.reads = map[string]int{}
-		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{legacy}, nil)
+		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{legacy}, nil, nil)
 		nugetAssertRefs(t, inv, audit)
 		if !slices.Contains(inv.Reasons, "output_size_limit") {
 			break
@@ -835,7 +835,7 @@ func TestNuGetScanLastConsumerBudget(t *testing.T) {
 	goWrite(t, filepath.Join(root, "app", "App.csproj"), `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`, 0o600)
 	goWrite(t, filepath.Join(root, "app", "packages.lock.json"), `{"version":1,"dependencies":{"net8.0":{"Example.Locked":{"type":"Direct","requested":"[1.0.0, )","resolved":"1.0.0","contentHash":"`+nugetHashA+`"}}}}`, 0o600)
 	scanner, _ := nugetTestScanner(t, home)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if len(nugetPackages(full, "declared_requirement", "shared.analyzer")) != 1 {
 		t.Fatalf("unbounded scan = %+v", full.Packages)
 	}
@@ -844,7 +844,7 @@ func TestNuGetScanLastConsumerBudget(t *testing.T) {
 	t.Cleanup(func() { maxNuGetRecords = old })
 	for budget := 1; budget < len(full.Sources)+len(full.Projects)+len(full.Packages); budget++ {
 		maxNuGetRecords = budget
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		nugetAssertRefs(t, inv, audit)
 		nugetAssertComplete(t, budget, owned, inv)
 	}
@@ -865,8 +865,8 @@ func TestNuGetScanDeterministicAndRootDedupe(t *testing.T) {
 	root := filepath.Join(home, "code")
 	nugetWriteFixture(t, home, root)
 	scanner, _ := nugetTestScanner(t, home)
-	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "app")}, nil)
-	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "app")}, nil, nil)
+	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	a, _ := json.Marshal([]any{first, firstAudit})
 	b, _ := json.Marshal([]any{second, secondAudit})
 	if !bytes.Equal(a, b) {
@@ -924,7 +924,7 @@ func TestNuGetScanConfiguredAssets(t *testing.T) {
 			if name == "unreadable props" {
 				x.denied[filepath.Join(root, "Directory.Build.props")] = os.ErrPermission
 			}
-			inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			got := nugetPackages(inv, "restored_package", "example.widget")
 			if name == "missing" || name == "unresolved" || name == "denied" || name == "unreadable props" {
 				if len(got) != 0 {
@@ -971,7 +971,7 @@ func TestNuGetScanIncompleteEvidence(t *testing.T) {
 			manifest := filepath.Join(root, "app", "App.csproj")
 			goWrite(t, manifest, `<Project>`+extra+`<ItemGroup><PackageReference Include="Example.Lib"/></ItemGroup></Project>`, 0o600)
 			scanner, _ := nugetTestScanner(t, home)
-			inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			p := nugetPackages(inv, "declared_requirement", "example.lib")
 			if len(p) != 1 || p[0].RequestedVersion != "" || len(nugetPackages(inv, "declared_requirement", "example.analyzer")) != 0 {
 				t.Fatalf("central values applied: %+v", inv.Packages)
@@ -1007,7 +1007,7 @@ func TestNuGetScanIncompleteEvidence(t *testing.T) {
 			root := filepath.Join(home, "code")
 			goWrite(t, filepath.Join(root, "App.csproj"), `<Project/>`, 0o600)
 			scanner, _ := nugetTestScanner(t, home)
-			scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+			scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 				return func(path string) string {
 					if path == filepath.Join(home, filepath.FromSlash(blocked)) {
 						return "skipped_protected"
@@ -1015,7 +1015,7 @@ func TestNuGetScanIncompleteEvidence(t *testing.T) {
 					return ""
 				}, func(string) bool { return false }
 			}
-			_, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			_, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			if len(audit.Contexts) == 0 {
 				t.Fatal("no ambient context")
 			}
@@ -1040,7 +1040,7 @@ func TestNuGetScanIncompleteEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+		inv, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 		for _, p := range nugetPackages(inv, "installed_tool", "dotnet-format") {
 			if p.Scope == "user" {
 				t.Errorf("orphan tool installed: %+v", p)

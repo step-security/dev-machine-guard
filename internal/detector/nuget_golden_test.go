@@ -27,7 +27,7 @@ func TestNuGetGoldenProducer(t *testing.T) {
 	nugetWriteFixture(t, home, root)
 	scanner, x := nugetTestScanner(t, home)
 	nugetFixtureEnv(x)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	nugetAssertRefs(t, inv, audit)
 	type sections struct {
 		Inventory *model.NuGetInventory   `json:"nuget_inventory"`

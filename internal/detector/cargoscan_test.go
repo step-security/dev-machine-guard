@@ -22,7 +22,7 @@ import (
 func cargoTestScan(t *testing.T, home, code string) (*model.CargoInventory, *model.CargoConfigAudit) {
 	t.Helper()
 	exec := &goTrap{Executor: executor.NewReal(), t: t, current: &user.User{Username: "agent", Uid: "1001"}}
-	return NewCargoScanner(exec, progress.NewNoop()).Scan(context.Background(), goTestTarget(home), []string{code}, nil)
+	return NewCargoScanner(exec, progress.NewNoop()).Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
 }
 
 func cargoWritePackage(t *testing.T, dir, name string) {

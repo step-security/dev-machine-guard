@@ -47,7 +47,7 @@ type GoEnvScope struct {
 	Home     string   // from the OS user record
 	Roots    []string // approved filesystem scope: home plus configured search roots
 	// Protected returns a reason code for a path that must not be touched, "" to
-	// allow it. It must stay on regardless of other scanners' TCC opt-ins.
+	// allow it.
 	Protected func(path string) string
 	// Volume reports a skipped network volume, which even the exact default-file
 	// exception may not enter.
@@ -123,23 +123,53 @@ func GoSourceID(identity, kind, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// GoProtection builds the Go collector's guards. Protected directories stay
-// excluded whatever another scanner's include_tcc_protected says, and match
+// GoProtection builds the Go collector's guards. Protected directories match
 // case-insensitively because tcc compares bytes while APFS folds case by
-// default. volume matches only the skipped network volumes, which even the
-// exact default-file exception may not enter.
-func GoProtection(home string, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool) {
-	skipper := tcc.ForRun(home, nil, includeNetworkVolumes, searchDirs...)
+// default. includeTCCProtected opens Desktop, Documents, Downloads and Public;
+// app data and media stay excluded, since they hold no projects and would
+// spend the walk budget. A search directory inside a protected directory opts
+// that subtree in for the whole run, with its ancestors so readers can reach
+// it. Skipped network volumes are never opened: volume matches only those,
+// which even the exact default-file exception may not enter.
+func GoProtection(home string, includeTCCProtected, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool) {
+	skipper := tcc.New(home) // protected folders only; volumes covers mounts and OneDrive
 	include := true
 	volumes := tcc.ForRun(home, &include, includeNetworkVolumes, searchDirs...)
 	candidates := skipper.Candidates() // home-anchored; nil off darwin
+	within := func(p, dir string) bool {
+		return len(p) >= len(dir) && strings.EqualFold(p[:len(dir)], dir) && (len(p) == len(dir) || p[len(dir)] == filepath.Separator)
+	}
+	var optedIn []string
+	for _, d := range searchDirs {
+		if d = filepath.Clean(d); slices.ContainsFunc(candidates, func(c string) bool { return within(d, c) }) {
+			optedIn = append(optedIn, d)
+		}
+	}
+	open := !tcc.Enabled(includeTCCProtected)
+	if open {
+		candidates = slices.DeleteFunc(candidates, func(c string) bool {
+			switch filepath.Base(c) {
+			case "Library", ".Trash", "Pictures", "Movies", "Music":
+				return false
+			}
+			return true
+		})
+	}
 	protected = func(p string) string {
 		p = filepath.Clean(p)
-		if skipper.WithinProtected(p) {
+		if volumes.WithinProtected(p) {
+			return model.GoReasonSkippedProtected
+		}
+		for _, d := range optedIn {
+			if within(p, d) || within(d, p) {
+				return ""
+			}
+		}
+		if !open && skipper.WithinProtected(p) {
 			return model.GoReasonSkippedProtected
 		}
 		for _, c := range candidates {
-			if len(p) >= len(c) && strings.EqualFold(p[:len(c)], c) && (len(p) == len(c) || p[len(c)] == filepath.Separator) {
+			if within(p, c) {
 				return model.GoReasonSkippedProtected
 			}
 		}
