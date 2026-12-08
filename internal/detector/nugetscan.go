@@ -774,7 +774,7 @@ func (c *nugetScan) scanCache(root string) {
 		return
 	}
 	budget -= len(ids)
-	complete := !more
+	truncated := more
 	scope := c.cacheScope[c.key(root)]
 	for _, id := range ids {
 		if !id.IsDir() || strings.HasPrefix(id.Name(), ".") {
@@ -784,18 +784,16 @@ func (c *nugetScan) scanCache(root string) {
 			continue
 		}
 		if c.stopped(src) {
-			complete = false
 			break
 		}
 		idDir := filepath.Join(root, id.Name())
 		versions, more, err := files.ReadDirLimit(idDir, budget)
 		if err != nil {
 			c.degrade(src, c.reason(err, idDir))
-			complete = false
 			continue
 		}
 		budget -= len(versions)
-		complete = complete && !more
+		truncated = truncated || more
 		for _, version := range versions {
 			if !version.IsDir() || c.stopped(src) {
 				continue
@@ -803,10 +801,11 @@ func (c *nugetScan) scanCache(root string) {
 			c.cachedPackage(src, files, root, id.Name(), version.Name(), scope)
 		}
 	}
-	if !complete {
+	// A stop or a failed listing has already degraded src with its own reason.
+	if truncated {
 		c.degrade(src, "entry_limit")
 	}
-	c.cacheDone[c.key(root)] = complete && src.Status == "complete"
+	c.cacheDone[c.key(root)] = src.Status == "complete"
 }
 
 // nugetPackageDir is the identity one extracted package directory proves,

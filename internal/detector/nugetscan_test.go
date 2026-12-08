@@ -555,6 +555,35 @@ func TestNuGetScanFixtureEvidence(t *testing.T) {
 	}
 }
 
+func TestNuGetScanCacheEntryLimitOnlyWhenTruncated(t *testing.T) {
+	home := goTestHome(t)
+	packages := filepath.Join(home, ".nuget", "packages")
+	first := filepath.Join(packages, "first.pkg", "1.0.0", "first.pkg.nuspec")
+	goWrite(t, first, nugetNuspec("First.Pkg", "1.0.0"), 0o600)
+	goWrite(t, filepath.Join(packages, "second.pkg", "1.0.0", "second.pkg.nuspec"), nugetNuspec("Second.Pkg", "1.0.0"), 0o600)
+	code := filepath.Join(home, "code")
+
+	scanner, x := nugetTestScanner(t, home)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	x.afterRead = func(path string) {
+		if path == first {
+			cancel()
+		}
+	}
+	inv, _ := scanner.Scan(ctx, goTestTarget(home), []string{code}, nil, nil)
+	if cache := nugetSource(t, inv, "package_cache", packages); !slices.Contains(cache.Reasons, "deadline_exceeded") || slices.Contains(cache.Reasons, "entry_limit") {
+		t.Errorf("stopped cache reasons = %v, want deadline_exceeded without entry_limit", cache.Reasons)
+	}
+
+	scanner, _ = nugetTestScanner(t, home)
+	goLimit(t, &maxNuGetWalkEntries, 2)
+	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+	if cache := nugetSource(t, inv, "package_cache", packages); !slices.Contains(cache.Reasons, "entry_limit") {
+		t.Errorf("truncated cache reasons = %v, want entry_limit", cache.Reasons)
+	}
+}
+
 func TestNuGetScanUnknownProcessAndDeveloper(t *testing.T) {
 	home := goTestHome(t)
 	root := filepath.Join(home, "code")
