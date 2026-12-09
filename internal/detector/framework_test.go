@@ -84,26 +84,34 @@ func TestFrameworkDetector_NotRunning(t *testing.T) {
 }
 
 func TestFrameworkDetector_LMStudioApp(t *testing.T) {
-	mock := executor.NewMock()
-	mock.SetDir("/Applications/LM Studio.app")
-	mock.SetFile("/Applications/LM Studio.app/Contents/Info.plist", []byte{})
-	mock.SetCommand("0.3.1", "", 0, "/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", "/Applications/LM Studio.app/Contents/Info.plist")
-	mock.SetCommand("", "", 1, "pgrep", "-f", "LM Studio") // not running
-
-	det := NewFrameworkDetector(mock)
-	results := det.Detect(context.Background())
-
-	found := false
-	for _, r := range results {
-		if r.Name == "lm-studio" {
-			found = true
-			if r.Version != "0.3.1" {
-				t.Errorf("expected 0.3.1, got %s", r.Version)
+	const system = "/Applications/LM Studio.app"
+	const user = "/Users/testuser" + system
+	for _, tc := range []struct {
+		name, systemVersion, userVersion, wantPath, wantVersion string
+	}{
+		{"user only", "", "0.4.2", user, "0.4.2"},
+		{"both installed", "0.3.1", "0.4.2", system, "0.3.1"},
+		{"missing plist", "", "unknown", user, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := executor.NewMock()
+			for path, version := range map[string]string{system: tc.systemVersion, user: tc.userVersion} {
+				if version == "" {
+					continue
+				}
+				mock.SetDir(path)
+				if version != "unknown" {
+					plist := path + "/Contents/Info.plist"
+					mock.SetFile(plist, nil)
+					mock.SetCommand(version, "", 0, "/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist)
+				}
 			}
-		}
-	}
-	if !found {
-		t.Error("lm-studio not found")
+			mock.SetCommand("", "", 1, "pgrep", "-f", "LM Studio")
+			results := NewFrameworkDetector(mock).Detect(t.Context())
+			if len(results) != 1 || results[0].Name != "lm-studio" || results[0].IsRunning == nil || *results[0].IsRunning || results[0].BinaryPath != tc.wantPath || results[0].Version != tc.wantVersion {
+				t.Fatalf("got %+v, want %s version %s", results, tc.wantPath, tc.wantVersion)
+			}
+		})
 	}
 }
 

@@ -79,7 +79,7 @@ func (d *AgentDetector) Detect(ctx context.Context, searchDirs []string) []model
 	}
 
 	// Claude Cowork special case
-	if tool, ok := d.detectClaudeCowork(ctx); ok {
+	if tool, ok := d.detectClaudeCowork(ctx, homeDir); ok {
 		results = append(results, tool)
 	}
 
@@ -156,7 +156,7 @@ func (d *AgentDetector) getVersion(ctx context.Context, binaryPath string) strin
 }
 
 // detectClaudeCowork checks for Claude Cowork (a mode within Claude Desktop 0.7+).
-func (d *AgentDetector) detectClaudeCowork(ctx context.Context) (model.AITool, bool) {
+func (d *AgentDetector) detectClaudeCowork(ctx context.Context, homeDir string) (model.AITool, bool) {
 	var claudePath, version string
 
 	switch d.exec.GOOS() {
@@ -170,7 +170,10 @@ func (d *AgentDetector) detectClaudeCowork(ctx context.Context) (model.AITool, b
 	case model.PlatformDarwin:
 		claudePath = "/Applications/Claude.app"
 		if !d.exec.DirExists(claudePath) {
-			return model.AITool{}, false
+			claudePath = filepath.Join(homeDir, claudePath)
+			if !d.exec.DirExists(claudePath) {
+				return model.AITool{}, false
+			}
 		}
 		version = readPlistVersion(ctx, d.exec, filepath.Join(claudePath, "Contents", "Info.plist"))
 	default: // linux — Claude Desktop not yet available

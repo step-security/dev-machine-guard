@@ -84,13 +84,6 @@ var eclipseIniPatterns = []string{
 	"myeclipse.ini",
 }
 
-// ---------- macOS detection (unchanged) ----------
-
-var eclipseFeatureDirsDarwin = []string{
-	"/Applications/Eclipse.app/Contents/Eclipse/features",
-	"/Applications/Eclipse.app/Contents/Eclipse/dropins",
-}
-
 // ---------- Public API ----------
 
 // DetectEclipsePlugins scans Eclipse installations for plugins.
@@ -99,8 +92,13 @@ var eclipseFeatureDirsDarwin = []string{
 // and drive letter scanning, with validation before reporting.
 func (d *ExtensionDetector) DetectEclipsePlugins(ctx context.Context, ides []model.IDE) []model.Extension {
 	if d.exec.GOOS() != model.PlatformWindows {
+		app := "/Applications/Eclipse.app"
+		if d.exec.GOOS() == model.PlatformDarwin && !d.exec.DirExists(app) {
+			app = filepath.Join(getHomeDir(d.exec), app)
+		}
 		var results []model.Extension
-		for _, dir := range eclipseFeatureDirsDarwin {
+		for _, name := range []string{"features", "dropins"} {
+			dir := filepath.Join(app, "Contents", "Eclipse", name)
 			if d.exec.DirExists(dir) {
 				results = append(results, d.collectEclipseFeatures(dir)...)
 			}

@@ -30,7 +30,7 @@ type ideSpec struct {
 
 	// ResolveFunc, when set, owns discovery, identity and version for this
 	// IDE; the generic per-platform ladder never runs for it.
-	ResolveFunc func(ctx context.Context, exec executor.Executor, spec ideSpec) (model.IDE, bool)
+	ResolveFunc func(ctx context.Context, exec executor.Executor, spec ideSpec, home string) (model.IDE, bool)
 }
 
 // registrySearchName returns the name to use for registry searches.
@@ -239,10 +239,14 @@ func NewIDEDetector(exec executor.Executor) *IDEDetector {
 
 func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 	var results []model.IDE
+	var darwinHome string
+	if d.exec.GOOS() == model.PlatformDarwin {
+		darwinHome = getHomeDir(d.exec)
+	}
 
 	for _, spec := range ideDefinitions {
 		if spec.ResolveFunc != nil {
-			if ide, ok := spec.ResolveFunc(ctx, d.exec, spec); ok {
+			if ide, ok := spec.ResolveFunc(ctx, d.exec, spec, darwinHome); ok {
 				results = append(results, ide)
 			}
 			continue
@@ -253,7 +257,7 @@ func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 				results = append(results, ide)
 			}
 		case model.PlatformDarwin:
-			if ide, ok := d.detectDarwin(ctx, spec); ok {
+			if ide, ok := d.detectDarwin(ctx, spec, darwinHome); ok {
 				results = append(results, ide)
 			}
 		default: // linux and other unix
@@ -270,28 +274,30 @@ func (d *IDEDetector) Detect(ctx context.Context) []model.IDE {
 	return results
 }
 
-func (d *IDEDetector) detectDarwin(ctx context.Context, spec ideSpec) (model.IDE, bool) {
-	appPath, ok := d.resolveDarwinAppPath(spec)
-	if !ok {
+func (d *IDEDetector) detectDarwin(ctx context.Context, spec ideSpec, home string) (model.IDE, bool) {
+	appPath, system := d.resolveDarwinAppPath(spec, home)
+	if appPath == "" {
 		return model.IDE{}, false
 	}
 	return model.IDE{
-		IDEType: spec.IDEType, Version: d.resolveDarwinVersion(ctx, spec, appPath), InstallPath: appPath,
+		IDEType: spec.IDEType, Version: d.resolveDarwinVersion(ctx, spec, appPath, system), InstallPath: appPath,
 		Vendor: spec.Vendor, IsInstalled: true,
 	}, true
 }
 
-// resolveDarwinAppPath returns the first installed bundle among AppPath and
-// AppPathAlts. Vendors rename .app bundles across releases (Antigravity
-// shipped as "Antigravity.app", later "Antigravity IDE.app"), so a single
-// hardcoded path silently stops detecting the IDE after a rename.
-func (d *IDEDetector) resolveDarwinAppPath(spec ideSpec) (string, bool) {
-	if d.exec.DirExists(spec.AppPath) {
-		return spec.AppPath, true
+// resolveDarwinAppPath prefers all system bundle names, including older names,
+// before checking the user's Applications folder. The bool identifies a system bundle.
+func (d *IDEDetector) resolveDarwinAppPath(spec ideSpec, home string) (string, bool) {
+	paths := append([]string{spec.AppPath}, spec.AppPathAlts...)
+	for _, path := range paths {
+		if d.exec.DirExists(path) {
+			return path, true
+		}
 	}
-	for _, alt := range spec.AppPathAlts {
-		if d.exec.DirExists(alt) {
-			return alt, true
+	for _, path := range paths {
+		userPath := filepath.Join(home, path)
+		if linkFreeUnder(d.exec, filepath.Dir(userPath), filepath.Base(userPath)) && d.exec.DirExists(userPath) {
+			return userPath, false
 		}
 	}
 	return "", false
@@ -306,18 +312,30 @@ func (d *IDEDetector) resolveDarwinAppPath(spec ideSpec) (string, bool) {
 // always carry CFBundleShortVersionString in Info.plist, so the exec path
 // is a last-ditch fallback for bundles missing both package.json and the
 // plist key. Mirrors resolveWindowsVersionFromDir's package.json fast-path.
-func (d *IDEDetector) resolveDarwinVersion(ctx context.Context, spec ideSpec, appPath string) string {
+func (d *IDEDetector) resolveDarwinVersion(ctx context.Context, spec ideSpec, appPath string, system bool) string {
+	reader := d.exec
+	if !system {
+		reader = d.exec.GuardedFiles([]string{appPath}, nil, maxJSONConfigBytes)
+	}
 	// 1. package.json — covers Electron IDEs (VS Code, Cursor, Windsurf, Antigravity, and any future Electron-based IDE).
-	if v := readJSONVersion(d.exec, filepath.Join(appPath, "Contents", "Resources", "app", "package.json")); v != "unknown" {
+	if v := readJSONVersion(reader, filepath.Join(appPath, "Contents", "Resources", "app", "package.json")); v != "unknown" {
 		return v
 	}
 	// 2. product-info.json — JetBrains IDEs.
-	if v := readJSONVersion(d.exec, filepath.Join(appPath, "Contents", "Resources", "product-info.json")); v != "unknown" {
+	if v := readJSONVersion(reader, filepath.Join(appPath, "Contents", "Resources", "product-info.json")); v != "unknown" {
 		return v
 	}
 	// 3. Info.plist — every signed .app carries CFBundleShortVersionString
 	//    (Zed, Claude.app, Copilot.app, Xcode, Eclipse on macOS, …).
-	if v := readPlistVersion(ctx, d.exec, filepath.Join(appPath, "Contents", "Info.plist")); v != "unknown" {
+	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
+	if !system {
+		// A privileged scan must never run a user's bundle to learn its version.
+		if _, v, ok := readBundleInfo(reader, plistPath); ok && v != "" {
+			return v
+		}
+		return "unknown"
+	}
+	if v := readPlistVersion(ctx, d.exec, plistPath); v != "unknown" {
 		return v
 	}
 	// 4. Last-resort binary exec. Every IDE's BinaryPath is a CLI shim
@@ -693,7 +711,7 @@ func readPlistVersion(ctx context.Context, exec executor.Executor, plistPath str
 // readBundleInfo reads CFBundleIdentifier and CFBundleShortVersionString from
 // an .app's Info.plist in-process (XML or binary), so proving a bundle's
 // identity launches nothing. ok is false when the file is missing, over 1 MiB,
-// unparsable or has no identifier; shortVersion may be "" with ok true.
+// or unparsable. Either field may be absent.
 func readBundleInfo(exec executor.Executor, plistPath string) (bundleID, shortVersion string, ok bool) {
 	if !regularFileWithin(exec, plistPath, 1<<20) {
 		return "", "", false
@@ -706,7 +724,7 @@ func readBundleInfo(exec executor.Executor, plistPath string) (bundleID, shortVe
 		BundleID     string `plist:"CFBundleIdentifier"`
 		ShortVersion string `plist:"CFBundleShortVersionString"`
 	}
-	if _, err := plist.Unmarshal(data, &info); err != nil || info.BundleID == "" {
+	if _, err := plist.Unmarshal(data, &info); err != nil {
 		return "", "", false
 	}
 	return info.BundleID, info.ShortVersion, true
@@ -719,14 +737,26 @@ func readBundleInfo(exec executor.Executor, plistPath string) (bundleID, shortVe
 // Kiro. Every path touched is first proven link-free from the root down, so
 // nothing is ever followed into a location the fixed root does not own.
 // Nothing here is exec'd.
-func resolveKiroIDE(_ context.Context, exec executor.Executor, spec ideSpec) (model.IDE, bool) {
+func resolveKiroIDE(_ context.Context, exec executor.Executor, spec ideSpec, home string) (model.IDE, bool) {
 	root, binary, meta := spec.LinuxPaths[0], spec.LinuxBinary, "resources/app/package.json"
 	switch exec.GOOS() {
 	case model.PlatformDarwin:
-		root, binary, meta = spec.AppPath, spec.BinaryPath, "Contents/Info.plist"
+		binary, meta = spec.BinaryPath, "Contents/Info.plist"
+		if ide, ok := readKiroIDE(exec, spec, spec.AppPath, binary, meta); ok {
+			return ide, true
+		}
+		root = filepath.Join(home, spec.AppPath)
+		if _, err := exec.Readlink(filepath.Dir(root)); err == nil {
+			return model.IDE{}, false
+		}
+		exec = exec.GuardedFiles([]string{root}, nil, maxJSONConfigBytes)
 	case model.PlatformWindows:
 		root, binary = resolveEnvPath(exec, spec.WinPaths[0]), spec.WinBinary
 	}
+	return readKiroIDE(exec, spec, root, binary, meta)
+}
+
+func readKiroIDE(exec executor.Executor, spec ideSpec, root, binary, meta string) (model.IDE, bool) {
 	if !linkFreeUnder(exec, root, binary) || !linkFreeUnder(exec, root, meta) {
 		return model.IDE{}, false
 	}

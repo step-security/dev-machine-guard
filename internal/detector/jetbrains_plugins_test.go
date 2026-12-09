@@ -3,12 +3,61 @@ package detector
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
 func mockDir(name string) os.DirEntry { return executor.MockDirEntry(name, true) }
+
+func TestJetBrainsBundledPluginLocation(t *testing.T) {
+	const home = "/Users/widgets"
+	const systemApp = "/Applications/GoLand.app"
+	userApp := filepath.Join(home, systemApp)
+	for _, tc := range []struct {
+		name, goos               string
+		systemApp, systemPlugins bool
+		wantApp                  string
+	}{
+		{"user bundle", "darwin", false, false, userApp},
+		{"both bundles", "darwin", true, true, systemApp},
+		{"system without plugins", "darwin", true, false, ""},
+		{"linux user bundle", "linux", false, false, ""},
+		{"windows user bundle", "windows", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := executor.NewMock()
+			m.SetGOOS(tc.goos)
+			m.SetHomeDir(home)
+			m.SetDir(userApp)
+			addPlugin := func(app string) {
+				dir := filepath.Join(app, "Contents", "plugins")
+				m.SetDirEntries(dir, []os.DirEntry{mockDir("widgets")})
+				m.SetFile(filepath.Join(dir, "widgets", "META-INF", "plugin.xml"), []byte("<idea-plugin><id>widgets</id></idea-plugin>"))
+			}
+			addPlugin(userApp)
+			if tc.systemApp {
+				m.SetDir(systemApp)
+			}
+			if tc.systemPlugins {
+				addPlugin(systemApp)
+			}
+
+			got := NewExtensionDetector(m).DetectJetBrainsPlugins()
+			if tc.wantApp == "" {
+				if len(got) != 0 {
+					t.Fatalf("unexpected bundled plugins: %+v", got)
+				}
+				return
+			}
+			wantPath := filepath.Join(tc.wantApp, "Contents", "plugins", "widgets")
+			if len(got) != 1 || got[0].InstallPath != wantPath || got[0].Source != "bundled" || got[0].IDEType != "goland" {
+				t.Errorf("plugins = %+v, want bundled GoLand plugin at %s", got, wantPath)
+			}
+		})
+	}
+}
 
 func TestJetBrainsPluginDetection(t *testing.T) {
 	mock := executor.NewMock()
