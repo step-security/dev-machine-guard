@@ -51,29 +51,30 @@ func (d *BrewDetector) DetectBrew(ctx context.Context) *model.PkgManager {
 }
 
 // ListFormulae returns installed Homebrew formulae with versions.
-func (d *BrewDetector) ListFormulae(ctx context.Context) []model.BrewPackage {
-	brew, err := resolveBrewExecutable(d.exec)
-	if err != nil {
-		return nil
-	}
-	stdout, _, _, err := d.exec.RunWithTimeout(ctx, 30*time.Second, brew.command, "list", "--formula", "--versions")
-	if err != nil {
-		return nil
-	}
-	return parseBrewList(stdout)
+func (d *BrewDetector) ListFormulae(ctx context.Context) ([]model.BrewPackage, error) {
+	return d.listVersions(ctx, "--formula")
 }
 
 // ListCasks returns installed Homebrew casks with versions.
-func (d *BrewDetector) ListCasks(ctx context.Context) []model.BrewPackage {
+func (d *BrewDetector) ListCasks(ctx context.Context) ([]model.BrewPackage, error) {
+	return d.listVersions(ctx, "--cask")
+}
+
+// listVersions runs `brew list <kind> --versions`. A failed run is an error, so
+// callers can tell it apart from a Homebrew with nothing of that kind installed.
+func (d *BrewDetector) listVersions(ctx context.Context, kind string) ([]model.BrewPackage, error) {
 	brew, err := resolveBrewExecutable(d.exec)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	stdout, _, _, err := d.exec.RunWithTimeout(ctx, 30*time.Second, brew.command, "list", "--cask", "--versions")
+	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 30*time.Second, brew.command, "list", kind, "--versions")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return parseBrewList(stdout)
+	if exitCode != 0 {
+		return nil, fmt.Errorf("brew list %s exited with code %d", kind, exitCode)
+	}
+	return parseBrewList(stdout), nil
 }
 
 // parseBrewList parses "name version" lines from `brew list --versions` output.
@@ -112,58 +113,73 @@ func parseBrewList(stdout string) []model.BrewPackage {
 //
 // Falls back gracefully: if JSON command fails, reads receipts only.
 // If receipts fail, falls back to basic `brew list --versions`.
-func (d *BrewDetector) ListFormulaeRich(ctx context.Context) []model.BrewPackage {
+// Returns an error when both brew info and the fallback listing fail.
+func (d *BrewDetector) ListFormulaeRich(ctx context.Context) ([]model.BrewPackage, error) {
 	brew, err := resolveBrewExecutable(d.exec)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	// Try brew info --json=v2 first (gets everything in one shot)
 	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 60*time.Second,
 		brew.command, "info", "--json=v2", "--installed", "--formula")
+	infoListed := false
 	if err == nil && exitCode == 0 {
 		pkgs, parseErr := parseBrewInfoJSON(stdout, "formula")
 		if parseErr == nil && len(pkgs) > 0 {
 			d.populateBrewInstallPaths(pkgs, "formula")
-			return pkgs
+			return pkgs, nil
 		}
+		infoListed = parseErr == nil
 	}
 
 	// Fallback: basic list + receipt enrichment
-	pkgs := d.ListFormulae(ctx)
-	if len(pkgs) == 0 {
-		return nil
+	pkgs, err := d.ListFormulae(ctx)
+	if err != nil && infoListed {
+		// brew info already reported none installed; `brew list` fails when
+		// the Cellar or Caskroom directory does not exist.
+		return nil, nil
+	}
+	if err != nil || len(pkgs) == 0 {
+		return nil, err
 	}
 	d.enrichFromReceipts(pkgs, "formula")
 	d.populateBrewInstallPaths(pkgs, "formula")
-	return pkgs
+	return pkgs, nil
 }
 
 // ListCasksRich returns installed casks with metadata.
 // Same strategy as ListFormulaeRich.
-func (d *BrewDetector) ListCasksRich(ctx context.Context) []model.BrewPackage {
+func (d *BrewDetector) ListCasksRich(ctx context.Context) ([]model.BrewPackage, error) {
 	brew, err := resolveBrewExecutable(d.exec)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 60*time.Second,
 		brew.command, "info", "--json=v2", "--installed", "--cask")
+	infoListed := false
 	if err == nil && exitCode == 0 {
 		pkgs, parseErr := parseBrewInfoJSON(stdout, "cask")
 		if parseErr == nil && len(pkgs) > 0 {
 			d.populateBrewInstallPaths(pkgs, "cask")
-			return pkgs
+			return pkgs, nil
 		}
+		infoListed = parseErr == nil
 	}
 
-	pkgs := d.ListCasks(ctx)
-	if len(pkgs) == 0 {
-		return nil
+	pkgs, err := d.ListCasks(ctx)
+	if err != nil && infoListed {
+		// brew info already reported none installed; `brew list` fails when
+		// the Cellar or Caskroom directory does not exist.
+		return nil, nil
+	}
+	if err != nil || len(pkgs) == 0 {
+		return nil, err
 	}
 	d.enrichFromReceipts(pkgs, "cask")
 	d.populateBrewInstallPaths(pkgs, "cask")
-	return pkgs
+	return pkgs, nil
 }
 
 // populateBrewInstallPaths fills in InstallPath using brew's standard layout.

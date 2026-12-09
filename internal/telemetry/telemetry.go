@@ -1065,16 +1065,17 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			log.Progress("  Found: Homebrew v%s at %s", brewPkgMgr.Version, brewPkgMgr.Path)
 
 			// Collect rich metadata (pre-parsed packages with desc/license/homepage)
-			brewFormulae = brewDetector.ListFormulaeRich(phaseCtx)
-			brewCasks = brewDetector.ListCasksRich(phaseCtx)
+			var formulaeErr, casksErr error
+			brewFormulae, formulaeErr = brewDetector.ListFormulaeRich(phaseCtx)
+			brewCasks, casksErr = brewDetector.ListCasksRich(phaseCtx)
 			log.Progress("  Formulae: %d, Casks: %d (pre-parsed with metadata)", len(brewFormulae), len(brewCasks))
 
 			// Also emit raw-format scans for backward compatibility with older backends.
 			// Synthesized from the rich data above — avoids re-invoking `brew list`,
 			// which can crash inside Homebrew on hosts with malformed cask metadata.
 			brewScanner := detector.NewBrewScanner(userExec, log)
-			brewScans = append(brewScans, brewScanner.FormulaeResult(brewFormulae))
-			brewScans = append(brewScans, brewScanner.CasksResult(brewCasks))
+			brewScans = append(brewScans, brewScanner.FormulaeResult(brewFormulae, formulaeErr))
+			brewScans = append(brewScans, brewScanner.CasksResult(brewCasks, casksErr))
 			log.Progress("  Raw scans: %d (synthesized)", len(brewScans))
 		} else {
 			log.Progress("  Homebrew not found")

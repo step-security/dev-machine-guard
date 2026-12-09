@@ -185,7 +185,10 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 	mock.SetCommand(jsonData, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
 
 	det := NewBrewDetector(mock)
-	pkgs := det.ListFormulaeRich(context.Background())
+	pkgs, err := det.ListFormulaeRich(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(pkgs) != 1 {
 		t.Fatalf("expected 1 formula, got %d", len(pkgs))
@@ -227,7 +230,10 @@ func TestBrewDetector_ListFormulaeRich_FallbackToReceipts(t *testing.T) {
 	}`))
 
 	det := NewBrewDetector(mock)
-	pkgs := det.ListFormulaeRich(context.Background())
+	pkgs, err := det.ListFormulaeRich(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(pkgs) != 2 {
 		t.Fatalf("expected 2 formulae, got %d", len(pkgs))
@@ -250,6 +256,26 @@ func TestBrewDetector_ListFormulaeRich_FallbackToReceipts(t *testing.T) {
 	}
 	if pkgs[1].PouredFromBottle {
 		t.Error("expected git not poured from bottle")
+	}
+}
+
+func TestBrewDetector_ListFormulaeRich_FailedVersusEmpty(t *testing.T) {
+	mock := executor.NewMock()
+	mock.SetPath("brew", "/opt/homebrew/bin/brew")
+	mock.SetCommand("", "error", 1, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetCommand("", "error", 1, "/opt/homebrew/bin/brew", "list", "--formula", "--versions")
+	pkgs, err := NewBrewDetector(mock).ListFormulaeRich(context.Background())
+	if err == nil || pkgs != nil {
+		t.Fatalf("both commands failed: want an error, got %v, %v", pkgs, err)
+	}
+	if scan := NewBrewScanner(mock, newTestLogger()).FormulaeResult(pkgs, err); scan.Error == "" {
+		t.Fatal("both commands failed: want the error on the scan")
+	}
+
+	// With nothing installed, brew list exits 1 when the Cellar directory is missing.
+	mock.SetCommand(`{"formulae": [], "casks": []}`, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	if pkgs, err := NewBrewDetector(mock).ListFormulaeRich(context.Background()); err != nil || pkgs != nil {
+		t.Fatalf("no formulae installed: want no packages and no error, got %v, %v", pkgs, err)
 	}
 }
 
@@ -277,7 +303,10 @@ func TestBrewDetector_ListCasksRich_JSONPath(t *testing.T) {
 	mock.SetCommand(jsonData, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--cask")
 
 	det := NewBrewDetector(mock)
-	pkgs := det.ListCasksRich(context.Background())
+	pkgs, err := det.ListCasksRich(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(pkgs) != 1 {
 		t.Fatalf("expected 1 cask, got %d", len(pkgs))
@@ -313,7 +342,10 @@ func TestBrewDetector_ListCasksRich_FallbackToReceipts(t *testing.T) {
 	}`))
 
 	det := NewBrewDetector(mock)
-	pkgs := det.ListCasksRich(context.Background())
+	pkgs, err := det.ListCasksRich(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(pkgs) != 1 {
 		t.Fatalf("expected 1 cask, got %d", len(pkgs))

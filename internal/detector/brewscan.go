@@ -26,16 +26,18 @@ func NewBrewScanner(_ executor.Executor, log *progress.Logger) *BrewScanner {
 }
 
 // FormulaeResult builds a formulae scan result from rich package data.
-func (s *BrewScanner) FormulaeResult(pkgs []model.BrewPackage) model.BrewScanResult {
-	return s.synthesize("formulae", pkgs)
+// A non-nil listErr marks the scan failed, so the backend keeps the stored
+// packages instead of treating them as removed.
+func (s *BrewScanner) FormulaeResult(pkgs []model.BrewPackage, listErr error) model.BrewScanResult {
+	return s.synthesize("formulae", pkgs, listErr)
 }
 
 // CasksResult builds a casks scan result from rich package data.
-func (s *BrewScanner) CasksResult(pkgs []model.BrewPackage) model.BrewScanResult {
-	return s.synthesize("casks", pkgs)
+func (s *BrewScanner) CasksResult(pkgs []model.BrewPackage, listErr error) model.BrewScanResult {
+	return s.synthesize("casks", pkgs, listErr)
 }
 
-func (s *BrewScanner) synthesize(scanType string, pkgs []model.BrewPackage) model.BrewScanResult {
+func (s *BrewScanner) synthesize(scanType string, pkgs []model.BrewPackage, listErr error) model.BrewScanResult {
 	var b strings.Builder
 	for _, p := range pkgs {
 		b.WriteString(p.Name)
@@ -45,7 +47,7 @@ func (s *BrewScanner) synthesize(scanType string, pkgs []model.BrewPackage) mode
 	}
 	stdout := b.String()
 	s.log.Debug("brew %s scan synthesized from rich data: %d packages", scanType, len(pkgs))
-	return model.BrewScanResult{
+	result := model.BrewScanResult{
 		ScanType:        scanType,
 		RawStdoutBase64: base64.StdEncoding.EncodeToString([]byte(stdout)),
 		RawStderrBase64: "",
@@ -54,4 +56,9 @@ func (s *BrewScanner) synthesize(scanType string, pkgs []model.BrewPackage) mode
 		ScanDurationMs:  0,
 		LineCount:       len(pkgs),
 	}
+	if listErr != nil {
+		s.log.Warn("brew %s listing failed: %v", scanType, listErr)
+		result.Error = listErr.Error()
+	}
+	return result
 }

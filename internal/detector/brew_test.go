@@ -128,7 +128,10 @@ func TestBrewDetector_ListFormulae(t *testing.T) {
 	mock.SetCommand("ca-certificates 2024.2.2\ncurl 8.4.0\ngit 2.43.0\nopenssl@3 3.2.0\n", "", 0, "/opt/homebrew/bin/brew", "list", "--formula", "--versions")
 
 	det := NewBrewDetector(mock)
-	formulae := det.ListFormulae(context.Background())
+	formulae, err := det.ListFormulae(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(formulae) != 4 {
 		t.Fatalf("expected 4 formulae, got %d", len(formulae))
@@ -144,7 +147,10 @@ func TestBrewDetector_ListFormulaeAtStandardPathOutsidePATH(t *testing.T) {
 	mock.SetCommand("curl 8.4.0\ngit 2.43.0\n", "", 0, "/opt/homebrew/bin/brew", "list", "--formula", "--versions")
 
 	det := NewBrewDetector(mock)
-	formulae := det.ListFormulae(context.Background())
+	formulae, err := det.ListFormulae(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(formulae) != 2 {
 		t.Fatalf("expected 2 formulae, got %d", len(formulae))
@@ -160,7 +166,10 @@ func TestBrewDetector_ListCasks(t *testing.T) {
 	mock.SetCommand("firefox 120.0\ngoogle-chrome 120.0.6099.109\nvisual-studio-code 1.85.0\n", "", 0, "/opt/homebrew/bin/brew", "list", "--cask", "--versions")
 
 	det := NewBrewDetector(mock)
-	casks := det.ListCasks(context.Background())
+	casks, err := det.ListCasks(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(casks) != 3 {
 		t.Fatalf("expected 3 casks, got %d", len(casks))
@@ -176,7 +185,7 @@ func TestBrewScanner_FormulaeResult(t *testing.T) {
 		{Name: "curl", Version: "8.4.0"},
 		{Name: "git", Version: "2.43.0"},
 	}
-	result := scanner.FormulaeResult(pkgs)
+	result := scanner.FormulaeResult(pkgs, nil)
 
 	if result.ScanType != "formulae" {
 		t.Errorf("expected scan type formulae, got %s", result.ScanType)
@@ -203,7 +212,7 @@ func TestBrewScanner_CasksResult(t *testing.T) {
 		{Name: "firefox", Version: "120.0"},
 		{Name: "google-chrome", Version: "120.0.6099.109"},
 	}
-	result := scanner.CasksResult(pkgs)
+	result := scanner.CasksResult(pkgs, nil)
 
 	if result.ScanType != "casks" {
 		t.Errorf("expected scan type casks, got %s", result.ScanType)
@@ -218,7 +227,7 @@ func TestBrewScanner_CasksResult(t *testing.T) {
 
 func TestBrewScanner_EmptyInput(t *testing.T) {
 	scanner := NewBrewScanner(executor.NewMock(), newTestLogger())
-	result := scanner.FormulaeResult(nil)
+	result := scanner.FormulaeResult(nil, nil)
 
 	if result.LineCount != 0 {
 		t.Errorf("expected line count 0, got %d", result.LineCount)
