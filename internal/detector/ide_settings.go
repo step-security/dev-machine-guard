@@ -19,8 +19,8 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
-var ideValueNames = []string{"security.workspace.trust.enabled", "task.allowAutomaticTasks", "extensions.autoUpdate", "extensions.autoUpdateDelay", "extensions.installCooldownHours", "extensions.verifySignature"}
-var idePolicyNames = []string{"ExtensionsAutoUpdate", "ExtensionsAutoUpdateDelay", "WorkspaceTrustEnabled"}
+var ideValueNames = []string{"security.workspace.trust.enabled", "task.allowAutomaticTasks", "extensions.autoUpdate", "extensions.autoUpdateDelay", "extensions.installCooldownHours", "extensions.verifySignature", "update.mode"}
+var idePolicyNames = []string{"ExtensionsAutoUpdate", "ExtensionsAutoUpdateDelay", "UpdateMode", "WorkspaceTrustEnabled"}
 
 const (
 	maxIDEScalarBytes     = 64

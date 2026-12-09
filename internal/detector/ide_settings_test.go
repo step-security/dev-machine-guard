@@ -23,7 +23,7 @@ func TestIDESettingsSources(t *testing.T) {
 		values, policies map[string]string
 		unreadable       bool
 	}{
-		{"linux", "\ufeff" + `{/*comment*/"extensions.autoUpdateDelay":1.20e+2,"security.workspace.trust.enabled":false,"task.allowAutomaticTasks":"on","extensions.autoUpdate":[],"extensions.verifySignature":null,"extensions.installCooldownHours":"` + strings.Repeat("w", 65) + `","extensions":{"autoUpdate":true},"other":true,}`, map[string]string{name: "1.20e+2", "security.workspace.trust.enabled": "false", "task.allowAutomaticTasks": "on"}, map[string]string{"ExtensionsAutoUpdateDelay": "48"}, false},
+		{"linux", "\ufeff" + `{/*comment*/"extensions.autoUpdateDelay":1.20e+2,"security.workspace.trust.enabled":false,"task.allowAutomaticTasks":"on","extensions.autoUpdate":[],"extensions.verifySignature":null,"extensions.installCooldownHours":"` + strings.Repeat("w", 65) + `","extensions":{"autoUpdate":true},"update.mode":"none","other":true,}`, map[string]string{name: "1.20e+2", "security.workspace.trust.enabled": "false", "task.allowAutomaticTasks": "on", "update.mode": "none"}, map[string]string{"ExtensionsAutoUpdateDelay": "48", "UpdateMode": "manual"}, false},
 		{"darwin", "{", map[string]string{}, map[string]string{"WorkspaceTrustEnabled": "true", "ExtensionsAutoUpdateDelay": "48"}, true},
 		{"windows", `{}`, map[string]string{}, map[string]string{"WorkspaceTrustEnabled": "1", "ExtensionsAutoUpdateDelay": "48"}, false},
 	} {
@@ -41,7 +41,7 @@ func TestIDESettingsSources(t *testing.T) {
 			fs.addFile(filepath.Join(vscodeUserRoot(m, home, "Code"), "settings.json"), tc.body)
 			switch tc.os {
 			case "linux":
-				fs.addFile(spec.PolicyLinux, `{"ExtensionsAutoUpdateDelay":48,"other":true}`)
+				fs.addFile(spec.PolicyLinux, `{"ExtensionsAutoUpdateDelay":48,"UpdateMode":"manual","other":true}`)
 			case "darwin":
 				for dir, vals := range map[string]map[string]any{managedPrefsDir: {"WorkspaceTrustEnabled": true}, filepath.Join(managedPrefsDir, "widgets"): {"WorkspaceTrustEnabled": false, "ExtensionsAutoUpdateDelay": 48}} {
 					b, err := plist.Marshal(vals, plist.XMLFormat)
