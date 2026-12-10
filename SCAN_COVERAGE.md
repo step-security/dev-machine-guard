@@ -4,7 +4,7 @@ This document catalogs everything Dev Machine Guard detects. Contributions to ex
 
 ## IDEs & AI Desktop Apps
 
-Detection uses platform-specific paths: `/Applications/*.app` on macOS, `%LOCALAPPDATA%`/`%PROGRAMFILES%` on Windows, `/opt`/`/usr/share`/`/snap` and `.desktop` file discovery on Linux. Version is extracted from the CLI binary (`--version`), `Info.plist` (macOS), `product-info.json` (JetBrains), `.eclipseproduct` (Eclipse), or the Windows Registry.
+Detection uses platform-specific paths: `/Applications/*.app` then `~/Applications/*.app` on macOS, `%LOCALAPPDATA%`/`%PROGRAMFILES%` on Windows, `/opt`/`/usr/share`/`/snap` and `.desktop` file discovery on Linux. Version is extracted from the CLI binary (`--version`), `Info.plist` (macOS), `product-info.json` (JetBrains), `.eclipseproduct` (Eclipse), or the Windows Registry.
 
 | Application            | Vendor             | macOS Detection                          | Windows Detection                                                | Linux Detection                          |
 |------------------------|--------------------|------------------------------------------|------------------------------------------------------------------|------------------------------------------|
@@ -90,7 +90,7 @@ Binaries are found via `$PATH` lookup (cross-platform). LM Studio is additionall
 |-----------------------|------------|---------------------------------------------------------------------------------|
 | Ollama                | `ollama`   | Checks if process is running                                                    |
 | LocalAI               | `local-ai` | Checks if process is running                                                    |
-| LM Studio             | `lm-studio`| GUI: `/Applications/LM Studio.app` (macOS), `%LOCALAPPDATA%\Programs\LM Studio` (Windows), `~/.local/share/LM Studio` or `/opt/LM Studio` (Linux). Never executed for its version — see below |
+| LM Studio             | `lm-studio`| GUI: `/Applications/LM Studio.app` then `~/Applications/LM Studio.app` (macOS), `%LOCALAPPDATA%\Programs\LM Studio` (Windows), `~/.local/share/LM Studio` or `/opt/LM Studio` (Linux). Never executed for its version |
 | Text Generation WebUI | `textgen`  | Checks if process is running                                                    |
 
 ### Version probes never launch a desktop app

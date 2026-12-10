@@ -129,44 +129,39 @@ func TestAgentDetector_ResolvesNpmInstallPath(t *testing.T) {
 type agentResult struct{ model.AITool }
 
 func TestAgentDetector_ClaudeCowork(t *testing.T) {
-	mock := executor.NewMock()
-	mock.SetDir("/Applications/Claude.app")
-	mock.SetFile("/Applications/Claude.app/Contents/Info.plist", []byte{})
-	mock.SetCommand("0.7.5", "", 0, "/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", "/Applications/Claude.app/Contents/Info.plist")
-
-	det := NewAgentDetector(mock)
-	results := det.Detect(context.Background(), []string{"/Users/testuser"})
-
-	found := false
-	for _, r := range results {
-		if r.Name == "claude-cowork" {
-			found = true
-			if r.Vendor != "Anthropic" {
-				t.Errorf("expected Anthropic, got %s", r.Vendor)
+	const system = "/Applications/Claude.app"
+	const user = "/Users/testuser" + system
+	for _, tc := range []struct {
+		name, systemVersion, userVersion, wantPath, wantVersion string
+	}{
+		{"user only", "", "1.1.0", user, "1.1.0"},
+		{"both installed", "0.7.5", "1.1.0", system, "0.7.5"},
+		{"old system version", "0.6.9", "1.1.0", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := executor.NewMock()
+			for path, version := range map[string]string{system: tc.systemVersion, user: tc.userVersion} {
+				if version == "" {
+					continue
+				}
+				mock.SetDir(path)
+				if version != "unknown" {
+					plist := path + "/Contents/Info.plist"
+					mock.SetFile(plist, nil)
+					mock.SetCommand(version, "", 0, "/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist)
+				}
 			}
-			if r.Version != "0.7.5" {
-				t.Errorf("expected 0.7.5, got %s", r.Version)
+			results := NewAgentDetector(mock).Detect(t.Context(), nil)
+			if tc.wantPath == "" {
+				if len(results) != 0 {
+					t.Fatalf("unexpected agents: %+v", results)
+				}
+				return
 			}
-		}
-	}
-	if !found {
-		t.Error("claude-cowork not found")
-	}
-}
-
-func TestAgentDetector_ClaudeCowork_OldVersion(t *testing.T) {
-	mock := executor.NewMock()
-	mock.SetDir("/Applications/Claude.app")
-	mock.SetFile("/Applications/Claude.app/Contents/Info.plist", []byte{})
-	mock.SetCommand("0.6.9", "", 0, "/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", "/Applications/Claude.app/Contents/Info.plist")
-
-	det := NewAgentDetector(mock)
-	results := det.Detect(context.Background(), []string{"/Users/testuser"})
-
-	for _, r := range results {
-		if r.Name == "claude-cowork" {
-			t.Error("claude-cowork should not be detected for version 0.6.9")
-		}
+			if len(results) != 1 || results[0].Name != "claude-cowork" || results[0].Vendor != "Anthropic" || results[0].InstallPath != tc.wantPath || results[0].Version != tc.wantVersion {
+				t.Fatalf("got %+v, want %s version %s", results, tc.wantPath, tc.wantVersion)
+			}
+		})
 	}
 }
 

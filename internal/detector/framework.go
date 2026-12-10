@@ -134,7 +134,10 @@ func (d *FrameworkDetector) detectLMStudioApp(ctx context.Context) (model.AITool
 	case model.PlatformDarwin:
 		appPath = "/Applications/LM Studio.app"
 		if !d.exec.DirExists(appPath) {
-			return model.AITool{}, false
+			appPath = filepath.Join(getHomeDir(d.exec), appPath)
+			if !d.exec.DirExists(appPath) {
+				return model.AITool{}, false
+			}
 		}
 		version = readPlistVersion(ctx, d.exec, filepath.Join(appPath, "Contents", "Info.plist"))
 	default: // linux — check common install locations
