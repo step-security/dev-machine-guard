@@ -114,12 +114,12 @@ func TestClaudeRegistryProjectSettings(t *testing.T) {
 			a.layers = a.readSettingsLayers(map[string][]claudeRegistryRecord{"widgets@company": {{Scope: model.PluginScopeProject, ProjectPath: project}}})
 			p := newPlugin("widgets@company", "widgets", model.PluginInstallMarketplace, model.PluginScopeProject)
 			p.ProjectPath = project
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if !reflect.DeepEqual(p.EffectiveEnabled, tc.want) {
 				t.Fatalf("effective=%v, want %v", p.EffectiveEnabled, tc.want)
 			}
 			user := newPlugin("widgets@company", "widgets", model.PluginInstallMarketplace, model.PluginScopeUser)
-			a.enablement(user)
+			a.enablement(user, user.NativeID)
 			if user.EffectiveEnabled == nil || !*user.EffectiveEnabled {
 				t.Fatal("project override changed user installation")
 			}
@@ -803,14 +803,14 @@ func TestClaudeScopedEnablement(t *testing.T) {
 				{scope: model.PluginScopeProject, path: "/repo/.claude/settings.json", projectPath: "/repo", ok: true, enabled: map[string]bool{id: mask&2 != 0}},
 				{scope: model.PluginScopeLocal, path: "/repo/.claude/settings.local.json", projectPath: "/repo", ok: true, enabled: map[string]bool{id: mask&4 != 0}},
 			}}
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if p.ConfiguredEnabled == nil || *p.ConfiguredEnabled != (mask&4 != 0) || p.EffectiveEnabled == nil || *p.EffectiveEnabled != (mask&4 != 0) || len(p.Enablement) != 3 {
 				t.Fatalf("wrong precedence: %+v", p)
 			}
 			a.layers = a.layers[:2]
 			p = newPlugin(id, "test-plugin", model.PluginInstallMarketplace, model.PluginScopeLocal)
 			p.ProjectPath = "/repo"
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if p.ConfiguredEnabled != nil || p.EffectiveEnabled == nil || *p.EffectiveEnabled != (mask&2 != 0) {
 				t.Fatalf("wrong fallback: %+v", p)
 			}
@@ -852,16 +852,75 @@ func TestClaudeSyncedPayloadEvidence(t *testing.T) {
 	if result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil); result.Plugins.PluginCount() != 0 {
 		t.Fatal("account bucket became a plugin")
 	}
-	fs.addFile(filepath.Join(home, "plugins/synced/account-bucket/test-plugin@synced/.claude-plugin/plugin.json"), `{"name":"test-plugin"}`)
+	const folder = "00000000-0000-4000-8000-000000000001"
+	payload := filepath.Join(home, "plugins/synced/account-bucket", folder)
+	const manifest = `{"name":"design"}`
+	const disabled = `{"enabledPlugins":{"design@synced":false}}`
+	const enabled = `{"enabledPlugins":{"design@synced":true}}`
+	const folderDisabled = `{"enabledPlugins":{"` + folder + `@synced":false}}`
+	userPath := filepath.Join(home, "settings.json")
+	manifestPath := filepath.Join(payload, filepath.FromSlash(claudeManifestRel))
+	fs.addFile(filepath.Join(payload, "SKILL.md"), "# Worksheets")
+	fs.addFile(filepath.Join(payload, ".mcp.json"), `{"mcpServers":{"widgets":{"type":"http","url":"https://example.com/mcp"}}}`)
 	fs.addFile(filepath.Join(home, "plugins/synced/.trash/removed/.claude-plugin/plugin.json"), `{"name":"removed"}`)
-	fs.commit()
-	result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
-	if result.Plugins.PluginCount() != 1 {
-		t.Fatalf("plugins = %+v", result.Plugins)
-	}
-	p := result.Plugins.Contexts[0].Plugins[0]
-	if p.Name != "test-plugin" || p.EffectiveEnabled != nil || p.MarketplaceID != "" {
-		t.Fatalf("wrong synced state: %+v", p)
+
+	userFalse := model.EnablementObservation{Scope: model.PluginScopeUser, SourcePath: userPath, Enabled: false}
+	userTrue := model.EnablementObservation{Scope: model.PluginScopeUser, SourcePath: userPath, Enabled: true}
+	systemTrue := model.EnablementObservation{Scope: model.PluginScopeSystem, SourcePath: claudeManagedSettingsMac, Enabled: true}
+	for _, tc := range []struct {
+		name, manifest, user, system string
+		layers                       []model.EnablementObservation
+		configured, effective        *bool
+	}{
+		{"disabled", manifest, disabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+		{"enabled locally", manifest, enabled, "{}", []model.EnablementObservation{userTrue}, new(true), nil},
+		{"no preference", manifest, "{}", "{}", []model.EnablementObservation{}, nil, nil},
+		{"folder key ignored", manifest, folderDisabled, "{}", []model.EnablementObservation{}, nil, nil},
+		{"unnamed manifest", "{}", folderDisabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+		{"system override", manifest, disabled, enabled, []model.EnablementObservation{userFalse, systemTrue}, new(false), nil},
+		{"malformed system settings", manifest, disabled, "{", []model.EnablementObservation{userFalse}, new(false), nil},
+		{"malformed manifest", "{", folderDisabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs.addFile(manifestPath, tc.manifest)
+			fs.addFile(userPath, tc.user)
+			fs.addFile(claudeManagedSettingsMac, tc.system)
+			fs.commit()
+			result := NewSkillsDetector(m).DetectAll(t.Context(), nil, nil)
+			if result.Plugins.PluginCount() != 1 {
+				t.Fatalf("plugins = %+v", result.Plugins)
+			}
+			ctx := result.Plugins.Contexts[0]
+			p := ctx.Plugins[0]
+			if p.Name != folder || p.NativeID != folder+"@synced" || p.MarketplaceID != "" || p.InstanceID != "inst_e5397182a3478d1d8ea14e51c23fb8e766e5af5b86ede16430c72640e6a2cd54" {
+				t.Errorf("unexpected plugin identity: %+v", p)
+			}
+			if !reflect.DeepEqual(p.Enablement, tc.layers) || !reflect.DeepEqual(p.ConfiguredEnabled, tc.configured) || !reflect.DeepEqual(p.EffectiveEnabled, tc.effective) {
+				t.Errorf("unexpected enablement: %+v, configured=%v effective=%v", p.Enablement, p.ConfiguredEnabled, p.EffectiveEnabled)
+			}
+			if tc.manifest == "{" {
+				if p.ComponentStatus != model.AgentScanStatusError || len(ctx.Errors) != 0 || len(p.Errors) != 1 || p.Errors[0].Code != model.AgentScanErrParseFailed || p.Errors[0].SourcePath != manifestPath {
+					t.Errorf("malformed manifest: status=%s errors=%v/%v", p.ComponentStatus, ctx.Errors, p.Errors)
+				}
+				return
+			}
+			if tc.system != "{" && (ctx.InstallationStatus != model.AgentScanStatusComplete || len(ctx.Errors) != 0) {
+				t.Errorf("installation status=%s errors=%v", ctx.InstallationStatus, ctx.Errors)
+			}
+			if p.ComponentStatus != model.AgentScanStatusComplete || len(p.Errors) != 0 || len(p.Components) != 2 {
+				t.Fatalf("component status=%s components=%d errors=%v", p.ComponentStatus, len(p.Components), p.Errors)
+			}
+			skill, server := p.Components[0], p.Components[1]
+			if skill.ComponentID != "comp_492ad84b498c9f8456cad591ecd293e0a203593fb04ead2a78551f37bdc5bf2b" || skill.Name != folder || skill.RelativePath != "SKILL.md" {
+				t.Errorf("unexpected root skill: %+v", skill)
+			}
+			if tc.manifest == manifest && (p.ManifestName != "design" || !slices.Equal(skill.CallableNames, []string{"design"})) {
+				t.Errorf("manifest name=%q skill callables=%v", p.ManifestName, skill.CallableNames)
+			}
+			if server.ComponentID != "comp_7bd1e6c49c9418bd1e2b3d90644f12f14be2ba71e1d74e0a78f40902b3f4119b" || server.Name != "widgets" || server.RelativePath != ".mcp.json" || server.DeclarationPointer != "/mcpServers/widgets" {
+				t.Errorf("unexpected MCP component: %+v", server)
+			}
+		})
 	}
 }
 
