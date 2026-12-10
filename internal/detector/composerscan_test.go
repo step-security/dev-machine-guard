@@ -93,7 +93,7 @@ func composerTestScanner(t *testing.T, home string) (*ComposerScanner, *composer
 	t.Helper()
 	x := &composerTrap{goTrap: &goTrap{Executor: executor.NewReal(), t: t, current: goTestTarget(home)}, env: map[string]string{}, denied: map[string]error{}, reads: map[string]int{}, readErrors: map[string]error{}}
 	s := NewComposerScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
@@ -175,7 +175,7 @@ func TestComposerScanIndependentEvidenceAndDeterminism(t *testing.T) {
 	app := filepath.Join(root, ".hidden", "app")
 	composerWriteProject(t, app)
 	scanner, _ := composerTestScanner(t, home)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, app}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, app}, nil, nil)
 	if len(inv.Projects) != 1 || len(inv.Packages) != 7 {
 		t.Fatalf("projects=%d packages=%+v", len(inv.Projects), inv.Packages)
 	}
@@ -202,7 +202,7 @@ func TestComposerScanIndependentEvidenceAndDeterminism(t *testing.T) {
 		t.Fatal(counts)
 	}
 	composerAssertRefs(t, inv, audit)
-	again, aa := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, app}, nil)
+	again, aa := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, app}, nil, nil)
 	b, _ := json.Marshal([]any{inv, audit})
 	b2, _ := json.Marshal([]any{again, aa})
 	if !bytes.Equal(b, b2) {
@@ -217,7 +217,7 @@ func TestComposerScanReceiptPresenceAndRecovery(t *testing.T) {
 	receipt := filepath.Join(root, "vendor", "composer", "installed.json")
 	lib := filepath.Join(root, "vendor", "example", "lib")
 	scan := func() *model.ComposerInventory {
-		i, a := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		i, a := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		composerAssertRefs(t, i, a)
 		return i
 	}
@@ -286,7 +286,7 @@ func TestComposerScanCustomAlternateGlobalAndOrphan(t *testing.T) {
 	scanner, x := composerTestScanner(t, home)
 	x.env["COMPOSER"] = manifest
 	x.env["COMPOSER_HOME"] = customHome
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	composerAssertRefs(t, inv, audit)
 	if len(inv.Projects) != 2 {
 		t.Fatalf("projects %+v", inv.Projects)
@@ -325,13 +325,13 @@ func TestComposerScanUnknownProcessAndDeveloper(t *testing.T) {
 		x.current.Uid = "S-1-5-18"
 	}
 	x.env["COMPOSER_HOME"] = "/not-the-developer"
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if len(inv.Packages) != 7 || audit.Status != "partial" || inv.Projects[0].SelectionStatus != "partial" {
 		t.Fatal("unverified process handling")
 	}
 	x.reads = map[string]int{}
 	for _, target := range []*user.User{nil, {Username: x.current.Username, Uid: x.current.Uid, HomeDir: home}, {Username: "unknown", Uid: "9"}} {
-		inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil)
+		inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil, nil)
 		if inv.Status != "partial" || audit.Status != "partial" || len(inv.Sources) > 0 || len(x.reads) > 0 {
 			t.Fatal("unresolved developer accessed files")
 		}
@@ -343,7 +343,7 @@ func TestComposerScanLimitsAndMalformedNeighbor(t *testing.T) {
 	composerWriteProject(t, filepath.Join(root, "a"))
 	composerWriteProject(t, filepath.Join(root, "b"))
 	scanner, x := composerTestScanner(t, home)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	owned := func(inv *model.ComposerInventory) map[string]int {
 		m := map[string]int{}
 		for _, p := range inv.Packages {
@@ -363,7 +363,7 @@ func TestComposerScanLimitsAndMalformedNeighbor(t *testing.T) {
 	total := len(full.Sources) + len(full.Projects) + len(full.Packages)
 	for budget := 1; budget < total; budget++ {
 		maxComposerRecords = budget
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if inv.Status != "partial" || len(inv.Sources)+len(inv.Projects)+len(inv.Packages) > budget {
 			t.Fatalf("budget %d counts", budget)
 		}
@@ -378,7 +378,7 @@ func TestComposerScanLimitsAndMalformedNeighbor(t *testing.T) {
 	maxComposerRecords = old
 	broken := filepath.Join(root, "a", "composer.lock")
 	goWrite(t, broken, `{"packages":[`, 0o600)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if composerSource(t, inv, broken).Status != "partial" || len(inv.Packages) != 11 {
 		t.Fatal("malformed neighbor lost valid facts")
 	}
@@ -387,7 +387,7 @@ func TestComposerScanLimitsAndMalformedNeighbor(t *testing.T) {
 	maxComposerMetadataBytes = 16
 	t.Cleanup(func() { maxComposerMetadataBytes = previous })
 	x.reads = map[string]int{}
-	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	// The small malformed lock remains independently readable; every larger
 	// manifest and receipt must be refused before ReadFile.
 	if !slices.Contains(inv.Reasons, "size_limit") || len(x.reads) != 1 || x.reads[broken] != 1 {
@@ -407,7 +407,7 @@ func TestComposerScanWalkLimitsDeadlineAndGuards(t *testing.T) {
 		reason         string
 	}{{1, 128, "entry_limit"}, {100_000, 0, "depth_limit"}} {
 		maxComposerWalkEntries, maxComposerWalkDepth = tc.entries, tc.depth
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if !slices.Contains(inv.Reasons, tc.reason) {
 			t.Fatalf("%s %v", tc.reason, inv.Reasons)
 		}
@@ -416,12 +416,12 @@ func TestComposerScanWalkLimitsDeadlineAndGuards(t *testing.T) {
 	maxComposerWalkEntries, maxComposerWalkDepth = oldEntries, oldDepth
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	inv, _ := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, _ := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	if !slices.Contains(inv.Reasons, "deadline_exceeded") {
 		t.Fatal("canceled scan complete")
 	}
 	protected := filepath.Join(root, "z")
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == protected || strings.HasPrefix(p, protected+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -429,7 +429,7 @@ func TestComposerScanWalkLimitsDeadlineAndGuards(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, protected}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, protected}, nil, nil)
 	if len(inv.Packages) != 7 || !slices.Contains(inv.Reasons, "skipped_protected") {
 		t.Fatal("protected sibling isolation")
 	}
@@ -456,7 +456,7 @@ func TestComposerScanSafeSymlinkAndLocalOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanner, _ := composerTestScanner(t, home)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	for _, p := range inv.Packages {
 		if p.Evidence == "installed_package" && (p.Origin.Kind != "local" || p.Origin.Path != source || p.Installation.Presence != "present") {
 			t.Fatalf("local %+v", p)
@@ -465,7 +465,7 @@ func TestComposerScanSafeSymlinkAndLocalOrigin(t *testing.T) {
 			t.Fatal("followed local package manifest")
 		}
 	}
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == source || strings.HasPrefix(p, source+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -473,7 +473,7 @@ func TestComposerScanSafeSymlinkAndLocalOrigin(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	for _, p := range inv.Packages {
 		if p.Evidence == "installed_package" && (p.Installation.Presence != "unknown" || p.Origin.Kind != "unknown") {
 			t.Fatal("protected link target")
@@ -491,7 +491,7 @@ func TestComposerScanChangedDuringRead(t *testing.T) {
 	// Stat succeeds; the file disappears before ReadFile.
 	path := filepath.Join(root, "composer.lock")
 	x.readErrors[path] = os.ErrNotExist
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	src := composerSource(t, inv, path)
 	if src.Presence != "unknown" || !slices.Contains(src.Reasons, "changed_during_scan") {
 		t.Fatalf("changed source %+v", src)
@@ -506,7 +506,7 @@ func TestComposerScanOutputLimit(t *testing.T) {
 	old := maxComposerOutputBytes
 	maxComposerOutputBytes = 32
 	t.Cleanup(func() { maxComposerOutputBytes = old })
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if inv.Status != "partial" || !slices.Contains(inv.Reasons, "output_size_limit") || len(inv.Packages) > 0 {
 		t.Fatal("output fallback")
 	}
@@ -540,7 +540,7 @@ func TestComposerScanOutputBudgetStopsCollection(t *testing.T) {
 			old := maxComposerOutputBytes
 			maxComposerOutputBytes = 512 << 10
 			t.Cleanup(func() { maxComposerOutputBytes = old })
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			if len(inv.Packages) == 0 || !slices.Contains(inv.Reasons, "output_size_limit") || goJSONSize(inv)+goJSONSize(audit) > maxComposerOutputBytes {
 				t.Fatal("output budget discarded bounded facts or exceeded the limit")
 			}
@@ -575,7 +575,7 @@ func TestComposerScanPrunesConfiguredCacheBeforeAnyProject(t *testing.T) {
 	} else {
 		x.env["XDG_CACHE_HOME"] = cache
 	}
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	if len(inv.Packages) != 0 || len(inv.Projects) != 0 {
 		t.Fatal("cache metadata became project inventory")
 	}
@@ -589,7 +589,7 @@ func TestComposerScanDistinctInstallPathsAndLegacyInference(t *testing.T) {
 	goWrite(t, receipt, `[{"name":"example/lib","version":"1","install-path":"../copy-a"},{"name":"example/lib","version":"1","install-path":"../copy-b"},{"name":"example/legacy","version":"1","type":"library","target-dir":"Legacy"},{"name":"example/custom","version":"1","type":"custom-installer"}]`, 0o600)
 	goWrite(t, filepath.Join(app, "vendor", "example", "legacy", "Legacy", "marker"), "", 0o600)
 	scanner, _ := composerTestScanner(t, home)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil, nil)
 	if len(inv.Packages) != 4 {
 		t.Fatalf("distinct installations collapsed: %d", len(inv.Packages))
 	}
@@ -614,7 +614,7 @@ func TestComposerScanLateVendorAndCacheSelection(t *testing.T) {
 			body, _ := json.Marshal(map[string]any{"require": map[string]string{"example/root": "^1"}, "config": map[string]string{kind: copied}})
 			goWrite(t, filepath.Join(app, "composer.json"), string(body), 0o600)
 			scanner, x := composerTestScanner(t, home)
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{copied, app}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{copied, app}, nil, nil)
 			composerAssertRefs(t, inv, audit)
 			if len(inv.Projects) != 1 || len(inv.Packages) != 1 || inv.Packages[0].PackageName != "example/root" {
 				t.Fatalf("nested dependency became root evidence: %d projects, %d packages", len(inv.Projects), len(inv.Packages))
@@ -629,7 +629,7 @@ func TestComposerScanLateVendorAndCacheSelection(t *testing.T) {
 			for budget := 1; budget <= 32; budget++ {
 				maxComposerRecords = budget
 				clear(x.reads)
-				inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{copied, app}, nil)
+				inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{copied, app}, nil, nil)
 				composerAssertRefs(t, inv, audit)
 				if x.reads[filepath.Join(app, "composer.json")] == 0 {
 					continue
@@ -649,7 +649,7 @@ func TestComposerScanNetworkRefusal(t *testing.T) {
 	app := filepath.Join(home, "app")
 	composerWriteProject(t, app)
 	scanner, x := composerTestScanner(t, home)
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		blocked := func(p string) bool { return p == app || strings.HasPrefix(p, app+string(filepath.Separator)) }
 		return func(p string) string {
 			if blocked(p) {
@@ -658,7 +658,7 @@ func TestComposerScanNetworkRefusal(t *testing.T) {
 			return ""
 		}, blocked
 	}
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil, nil)
 	if !slices.Contains(inv.Reasons, "refused_network_volume") || len(inv.Packages) != 0 || len(x.reads) != 0 {
 		t.Fatal("refused network volume was read or reported absent")
 	}
@@ -686,11 +686,11 @@ func TestComposerScanWindowsJunction(t *testing.T) {
 		t.Fatalf("creating test junction: code=%d err=%v", code, err)
 	}
 	scanner, _ := composerTestScanner(t, home)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil, nil)
 	if len(inv.Packages) != 1 || inv.Packages[0].Installation.Presence != "present" {
 		t.Fatal("safe junction not resolved")
 	}
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == target || strings.HasPrefix(p, target+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -698,7 +698,7 @@ func TestComposerScanWindowsJunction(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil)
+	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil, nil)
 	if len(inv.Packages) != 1 || inv.Packages[0].Installation.Presence != "unknown" || !slices.Contains(inv.Packages[0].Reasons, "skipped_protected") {
 		t.Fatal("junction bypassed target protection")
 	}
@@ -717,7 +717,7 @@ func TestComposerScanCancelledAfterManifestRead(t *testing.T) {
 			cancel()
 		}
 	}
-	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{app}, nil)
+	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{app}, nil, nil)
 	composerAssertRefs(t, inv, audit)
 	if inv.Status != "partial" || !slices.Contains(inv.Reasons, "deadline_exceeded") {
 		t.Fatal("cancelled scan did not report partial coverage")
@@ -743,7 +743,7 @@ func TestComposerScanLockSurvivesManifestFailure(t *testing.T) {
 			} else {
 				x.denied[manifest] = os.ErrPermission
 			}
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{app}, nil, nil)
 			composerAssertRefs(t, inv, audit)
 			locked := 0
 			for _, p := range inv.Packages {

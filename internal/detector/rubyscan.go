@@ -36,7 +36,7 @@ const maxRubyEvalDepth = 4
 type RubyScanner struct {
 	exec       executor.Executor
 	log        *progress.Logger
-	protection func(string, *bool, []string) (func(string) string, func(string) bool)
+	protection func(string, *bool, *bool, []string) (func(string) string, func(string) bool)
 }
 
 func NewRubyScanner(exec executor.Executor, log *progress.Logger) *RubyScanner {
@@ -102,7 +102,7 @@ func emptyRubyInventory() model.RubyInventory {
 	return model.RubyInventory{SchemaVersion: model.RubyInventorySchemaVersion, Status: "complete", Reasons: []string{}, Sources: []model.RubySource{}, Projects: []model.RubyProject{}, Packages: []model.RubyPackage{}}
 }
 
-func (s *RubyScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.RubyInventory, *model.RubyConfigAudit) {
+func (s *RubyScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.RubyInventory, *model.RubyConfigAudit) {
 	start := time.Now()
 	inv := emptyRubyInventory()
 	configDetector := configaudit.NewRubyConfigDetector(s.exec)
@@ -111,7 +111,7 @@ func (s *RubyScanner) Scan(ctx context.Context, target *user.User, searchDirs []
 		audit := configDetector.Detect(ctx, configaudit.RubyConfigScope{}).Finish()
 		return &inv, &audit
 	}
-	guard, volume := s.protection(target.HomeDir, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(target.HomeDir, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	// Reserve the audit's separate 256 KiB allowance before collecting inventory.
 	c := &rubyScan{ctx: ctx, exec: s.exec, home: filepath.Clean(target.HomeDir), identity: target.Username, goos: s.exec.GOOS(), guard: guard, volume: volume, inv: inv,
 		byID: map[string]*model.RubySource{}, projects: map[string]*rubyProjectState{}, projectDirs: map[string]string{}, reads: map[string]*rubyFile{}, locks: map[string]bool{}, diskLocks: map[string]rubyDiskLock{},

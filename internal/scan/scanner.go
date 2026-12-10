@@ -184,8 +184,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		brewDetector := detector.NewBrewDetector(exec)
 		brewPkgManager = brewDetector.DetectBrew(ctx)
 		if brewPkgManager != nil {
-			brewFormulae = brewDetector.ListFormulaeRich(ctx)
-			brewCasks = brewDetector.ListCasksRich(ctx)
+			brewFormulae, _ = brewDetector.ListFormulaeRich(ctx)
+			brewCasks, _ = brewDetector.ListCasksRich(ctx)
 		}
 		log.StepDone(time.Since(start))
 	} else {

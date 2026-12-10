@@ -37,7 +37,7 @@ func condaTestScanner(t *testing.T, home string) (*CondaScanner, *condaTrap) {
 	_, inner := rubyTestScanner(t, home)
 	x := &condaTrap{inner}
 	s := NewCondaScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
@@ -400,7 +400,7 @@ func TestCondaScanFixtureEvidence(t *testing.T) {
 	condaWriteFixture(t, home, root)
 	scanner, x := condaTestScanner(t, home)
 	condaFixtureEnv(x, home)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	base := filepath.Join(home, "miniforge3")
 	app := filepath.Join(base, "envs", "app")
@@ -668,7 +668,7 @@ func TestCondaScanUnknownProcessAndDeveloper(t *testing.T) {
 	condaWriteFixture(t, home, root)
 	scanner, x := condaTestScanner(t, home)
 	x.current.Uid = "1001"
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	for _, f := range audit.Files {
 		if f.Scope == "process" && (f.Status != "unsupported" || !slices.Contains(f.Reasons, "user_unresolved")) {
@@ -696,7 +696,7 @@ func TestCondaScanUnknownProcessAndDeveloper(t *testing.T) {
 		target.Uid = "S-1-5-18"
 	}
 	x.current = target
-	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil, nil)
 	if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"user_unresolved"}) || len(inv.Sources) != 0 || audit.Status != "partial" {
 		t.Fatalf("service identity scanned: %+v", inv)
 	}
@@ -711,14 +711,14 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	condaWriteFixture(t, home, root)
 	scanner, x := condaTestScanner(t, home)
 	condaFixtureEnv(x, home)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	total := len(full.Sources) + len(full.Projects) + len(full.Packages)
 	owned := condaOwned(full)
 	old := maxCondaRecords
 	t.Cleanup(func() { maxCondaRecords = old })
 	for budget := 1; budget < total; budget++ {
 		maxCondaRecords = budget
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if inv.Status != "partial" || !slices.Contains(inv.Reasons, "record_limit") || len(inv.Sources)+len(inv.Projects)+len(inv.Packages) > budget {
 			t.Fatalf("budget %d: status %s reasons %v", budget, inv.Status, inv.Reasons)
 		}
@@ -730,7 +730,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	*x.calls = 0
-	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if inv.Status != "partial" || !slices.Contains(inv.Reasons, "deadline_exceeded") || len(inv.Packages) != 0 || *x.calls != 0 {
 		t.Fatalf("cancelled scan = %s %v %d packages after %d filesystem calls", inv.Status, inv.Reasons, len(inv.Packages), *x.calls)
@@ -745,7 +745,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 			after = *x.calls
 		}
 	}
-	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	x.afterRead = nil
 	condaAssertRefs(t, inv, audit)
 	if after < 0 || *x.calls != after || !slices.Contains(inv.Reasons, "deadline_exceeded") || x.reads[filepath.Join(proj, "environment.yml")] != 0 {
@@ -769,7 +769,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 				after = *x.calls
 			}
 		}
-		inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+		inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 		x.afterRead = nil
 		condaAssertRefs(t, inv, audit)
 		if after < 0 || *x.calls != after {
@@ -781,7 +781,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	platformLock := filepath.Join(proj, "conda-linux-64.lock")
 	goWrite(t, platformLock, "@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/noarch/tzdata-2024b-hc8b5060_0.conda\n", 0o600)
 	x.readErrors[platformLock] = os.ErrPermission
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "lockfile", platformLock); src.Presence != "unknown" || !slices.Contains(src.Reasons, "permission_denied") {
 		t.Errorf("unreadable platform lock = %+v", src)
@@ -797,7 +797,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	// Permission denied is never absence.
 	denied := filepath.Join(app, "conda-meta", "zlib-1.3.1-h4e2bd7c_1.json")
 	x.readErrors[denied] = os.ErrPermission
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "installed_metadata", denied); src.Presence != "unknown" || !slices.Contains(src.Reasons, "permission_denied") {
 		t.Errorf("unreadable receipt = %+v", src)
@@ -807,7 +807,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	}
 	delete(x.readErrors, denied)
 	x.readErrors[filepath.Join(home, ".conda", "environments.txt")] = os.ErrPermission
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if !slices.Contains(inv.Reasons, "permission_denied") {
 		t.Errorf("unreadable registry = %v", inv.Reasons)
@@ -815,7 +815,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 	condaSource(t, inv, "environment_root", base)
 	delete(x.readErrors, filepath.Join(home, ".conda", "environments.txt"))
 
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if strings.HasPrefix(p, filepath.Join(root, "legacy")) {
 				return "skipped_protected"
@@ -824,7 +824,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 		}, func(string) bool { return false }
 	}
 	x.reads = map[string]int{}
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "project_search_root", root); !slices.Contains(src.Reasons, "skipped_protected") || x.reads[filepath.Join(root, "legacy", "environment.yaml")] != 0 {
 		t.Errorf("protected directory not reported: %+v", src)
@@ -832,7 +832,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 
 	// A blocked installation root is reported, never assumed absent, and its
 	// configuration contexts stay partial so earlier history is kept.
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == base || strings.HasPrefix(p, base+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -840,7 +840,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "environment_root", base); src.Presence != "unknown" || !slices.Contains(src.Reasons, "skipped_protected") {
 		t.Errorf("blocked root = %+v", src)
@@ -865,7 +865,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 			goWrite(t, filepath.Join(envs, strconv.Itoa(i)), "", 0o600)
 		}
 		scanner, _ := condaTestScanner(t, home)
-		inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 		condaAssertRefs(t, inv, audit)
 		if src := condaSource(t, inv, "environment_root", filepath.Join(home, "miniconda3")); !slices.Contains(src.Reasons, "entry_limit") || !slices.Contains(inv.Reasons, "entry_limit") {
 			t.Fatalf("truncated listing: %+v %v", src, inv.Reasons)
@@ -883,7 +883,7 @@ func TestCondaScanLimitsDeadlineAndGuards(t *testing.T) {
 			t.Fatal("output budget never admitted the full inventory")
 		}
 		maxCondaOutputBytes = limit
-		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if !slices.Contains(inv.Reasons, "output_size_limit") {
 			break
 		}
@@ -910,8 +910,8 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	registry := filepath.Join(home, ".conda", "environments.txt")
 	registered, _ := os.ReadFile(registry)
 	goWrite(t, registry, string(registered)+reg+"\n", 0o600)
-	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "proj")}, nil)
-	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "proj")}, nil, nil)
+	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	a, _ := json.Marshal([]any{first, firstAudit})
 	b, _ := json.Marshal([]any{second, secondAudit})
 	if !bytes.Equal(a, b) {
@@ -924,7 +924,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	// reached as a lead, from the registry and under its root is one source.
 	x.env["CONDA_PKGS_DIRS"] = filepath.Join(base, "pkgs")
 	x.env["CONDA_PREFIX"] = base
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if n := len(condaPackages(inv, "cached_package", "packaging")); n != 1 {
 		t.Errorf("cache reached twice emitted %d facts", n)
@@ -943,7 +943,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	}
 	// A search root inside an installation root is still the prefix, never a
 	// project walk through its receipts and cache.
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root, base}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root, base}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src, prefix := condaSource(t, inv, "project_search_root", base), condaSource(t, inv, "environment_root", base); !slices.Equal(src.DiscoveredSources, []string{prefix.SourceID}) || !slices.Equal(src.Reasons, prefix.Reasons) {
 		t.Errorf("search root at a prefix = %+v", src)
@@ -954,7 +954,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	// A standard root and a lead cache under a search root are owned by it,
 	// so removing them leaves a surviving ancestor that proves the removal.
 	condaFixtureEnv(x, home)
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	owner := condaSource(t, inv, "project_search_root", home)
 	for _, src := range []model.CondaSource{condaSource(t, inv, "environment_root", base), condaSource(t, inv, "cache_root", filepath.Join(home, "extra-pkgs"))} {
@@ -965,7 +965,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	if err := os.RemoveAll(base); err != nil {
 		t.Fatal(err)
 	}
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "project_search_root", home); src.Presence != "present" {
 		t.Errorf("search root after removal = %+v", src)
@@ -988,7 +988,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	}
 	x.env["CONDA_PREFIX"] = link
 	delete(x.env, "CONDA_PKGS_DIRS")
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if n := len(condaPackages(inv, "installed_package", "packaging")); n != 1 {
 		t.Fatalf("aliased prefix duplicated facts: %d", n)
@@ -1002,7 +1002,7 @@ func TestCondaScanRootsAndLeads(t *testing.T) {
 	if err := os.Symlink(physical, base); err != nil {
 		t.Fatal(err)
 	}
-	inv, audit = scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	if src := condaSource(t, inv, "environment_root", base); src.Status != "partial" || src.Presence != "present" {
 		t.Errorf("aliased root = %+v", src)
@@ -1025,7 +1025,7 @@ func TestCondaScanDiscoveryCoverage(t *testing.T) {
 		maxCondaListEntries = 2
 		t.Cleanup(func() { maxCondaListEntries = old })
 		s, _ := condaTestScanner(t, home)
-		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil)
+		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil, nil)
 		if !slices.Contains(inv.Reasons, "entry_limit") {
 			t.Fatalf("truncated root reported %s, %v", inv.Status, inv.Reasons)
 		}
@@ -1041,7 +1041,7 @@ func TestCondaScanDiscoveryCoverage(t *testing.T) {
 		x.env["CONDA_ROOT"] = base
 		x.env["CONDA_ENVS_PATH"] = filepath.Join(base, "envs")
 		x.env["CONDA_PKGS_DIRS"] = cache
-		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil)
+		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil, nil)
 		owner := condaSource(t, inv, "environment_root", base)
 		for _, kindPath := range [][2]string{{"environment", env}, {"cache_root", cache}} {
 			child := condaSource(t, inv, kindPath[0], kindPath[1])
@@ -1062,7 +1062,7 @@ func TestCondaScanDiscoveryCoverage(t *testing.T) {
 		maxCondaRecords = 5
 		t.Cleanup(func() { maxCondaRecords = old })
 		s, _ := condaTestScanner(t, home)
-		inv, _ := s.Scan(t.Context(), goTestTarget(home), roots, nil)
+		inv, _ := s.Scan(t.Context(), goTestTarget(home), roots, nil, nil)
 		if src := condaSource(t, inv, "project_search_root", roots[2]); src.Status == "complete" {
 			t.Fatal("third root complete despite uncollected lock")
 		}
@@ -1080,7 +1080,7 @@ func TestCondaScanDiscoveryCoverage(t *testing.T) {
 		t.Cleanup(func() { maxCondaWalkEntries = old })
 		s, x := condaTestScanner(t, home)
 		x.env["CONDA_PKGS_DIRS"] = cache
-		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil)
+		inv, _ := s.Scan(t.Context(), goTestTarget(home), nil, nil, nil)
 		if src := condaSource(t, inv, "cache_root", cache); !slices.Contains(src.Reasons, "entry_limit") {
 			t.Fatalf("cache exceeded total entry budget: %s %v", src.Status, src.Reasons)
 		}

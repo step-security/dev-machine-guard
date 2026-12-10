@@ -26,7 +26,7 @@ func TestCondaGoldenProducer(t *testing.T) {
 	condaWriteFixture(t, home, root)
 	scanner, x := condaTestScanner(t, home)
 	condaFixtureEnv(x, home)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	condaAssertRefs(t, inv, audit)
 	type sections struct {
 		Inventory *model.CondaInventory   `json:"conda_inventory"`

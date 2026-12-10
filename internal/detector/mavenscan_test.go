@@ -38,7 +38,7 @@ func mavenTestScanner(t *testing.T, home string) (*MavenScanner, *mavenTrap) {
 	_, inner := rubyTestScanner(t, home)
 	x := &mavenTrap{inner}
 	s := NewMavenScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
@@ -280,7 +280,7 @@ func TestMavenScanFixture(t *testing.T) {
 	root := filepath.Join(home, "projects")
 	mavenWriteFixture(t, home, root)
 	scanner, _ := mavenTestScanner(t, home)
-	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	mavenAssertRefs(t, inv)
 	if out := mavenJSON(t, inv, maven, gradle); strings.Contains(out, "CANARY") || strings.Contains(out, "never-a-declaration") {
 		t.Fatalf("secret, content or cached POM dependency leaked: %s", out)
@@ -455,7 +455,7 @@ func TestMavenScanFixture(t *testing.T) {
 func TestMavenScanEmptyHome(t *testing.T) {
 	home := goTestHome(t)
 	scanner, _ := mavenTestScanner(t, home)
-	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "missing")}, nil)
+	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "missing")}, nil, nil)
 	mavenAssertRefs(t, inv)
 	if inv.Status != "complete" || len(inv.Packages) != 0 || maven.Status != "complete" || gradle.Status != "complete" {
 		t.Fatalf("inventory = %+v, maven = %s, gradle = %s", inv, maven.Status, gradle.Status)
@@ -486,7 +486,7 @@ func TestMavenScanDeclines(t *testing.T) {
 	}{{"nil", nil}, {"service", service}, {"relative home", &user.User{Username: "dev", Uid: "1000", HomeDir: "home"}}} {
 		t.Run(tc.name, func(t *testing.T) {
 			scanner, x := mavenTestScanner(t, home)
-			inv, maven, gradle := scanner.Scan(context.Background(), tc.target, []string{home}, nil)
+			inv, maven, gradle := scanner.Scan(context.Background(), tc.target, []string{home}, nil, nil)
 			if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"user_unresolved"}) || len(inv.Sources) != 0 || maven.Status != "partial" || gradle.Status != "partial" || *x.calls != 0 {
 				t.Fatalf("inventory = %+v maven = %+v calls = %d", inv, maven, *x.calls)
 			}
@@ -501,7 +501,7 @@ func TestMavenScanUnverifiedProcess(t *testing.T) {
 	scanner, x := mavenTestScanner(t, home)
 	x.current = &user.User{Username: "agent", Uid: "1001"}
 	x.env["MAVEN_ARGS"] = "-Daether.lrm.enhanced.split=true"
-	_, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+	_, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 	for _, a := range []*model.MavenConfigAudit{maven, gradle} {
 		for _, f := range a.Files {
 			if f.Scope == "process" && (f.Status != "unsupported" || !slices.Equal(f.Reasons, []string{"user_unresolved"})) {
@@ -520,7 +520,7 @@ func TestMavenScanCanceled(t *testing.T) {
 	scanner, x := mavenTestScanner(t, home)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	inv, maven, gradle := scanner.Scan(ctx, goTestTarget(home), []string{filepath.Join(home, "projects")}, nil)
+	inv, maven, gradle := scanner.Scan(ctx, goTestTarget(home), []string{filepath.Join(home, "projects")}, nil, nil)
 	if *x.calls != 0 || len(x.reads) != 0 || len(inv.Packages) != 0 || !slices.Contains(inv.Reasons, "deadline_exceeded") || maven.Status != "partial" || gradle.Status != "partial" {
 		t.Fatalf("filesystem calls = %d reads = %v inventory = %+v", *x.calls, x.reads, inv)
 	}
@@ -531,7 +531,7 @@ func TestMavenScanLimits(t *testing.T) {
 	root := filepath.Join(home, "projects")
 	mavenWriteFixture(t, home, root)
 	scanner, _ := mavenTestScanner(t, home)
-	full, _, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	for _, tc := range []struct {
 		name   string
 		set    func()
@@ -545,7 +545,7 @@ func TestMavenScanLimits(t *testing.T) {
 			defer func() { maxMavenRecords, maxMavenOutputBytes = records, output }()
 			tc.set()
 			scanner, _ := mavenTestScanner(t, home)
-			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			mavenAssertRefs(t, inv)
 			if !slices.Contains(inv.Reasons, tc.reason) || len(inv.Packages) == 0 || len(inv.Packages) >= len(full.Packages) {
 				t.Fatalf("packages = %d of %d, reasons = %v", len(inv.Packages), len(full.Packages), inv.Reasons)
@@ -581,7 +581,7 @@ func TestMavenScanRepositoryLayouts(t *testing.T) {
 			for k, v := range tc.env {
 				x.env[k] = v
 			}
-			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			names := []string{}
 			for _, p := range inv.Packages {
 				if !slices.Contains(names, p.PackageName) {
@@ -615,7 +615,7 @@ func TestMavenScanRepositoryPOMIdentity(t *testing.T) {
 			goWrite(t, filepath.Join(dir, "app-1.jar"), "JAR", 0o600)
 			goWrite(t, filepath.Join(dir, "app-1.pom"), tc.pom, 0o600)
 			scanner, _ := mavenTestScanner(t, home)
-			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, _, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			names := []string{}
 			for _, p := range inv.Packages {
 				if !slices.Contains(names, p.PackageName) {
@@ -640,7 +640,7 @@ func TestMavenScanUnlistedConfigFolder(t *testing.T) {
 	goWrite(t, filepath.Join(dir, "pom.xml"), mavenTestPOM("org.example", "app", "1"), 0o600)
 	goWrite(t, filepath.Join(wrapper, "maven-wrapper.properties"), "distributionUrl=https\\://repo.example.invalid/maven.zip\n", 0o600)
 	scanner, _ := mavenTestScanner(t, home)
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == wrapper || strings.HasPrefix(p, wrapper+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -648,7 +648,7 @@ func TestMavenScanUnlistedConfigFolder(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	_, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	_, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if maven.Status != "partial" || !slices.Contains(maven.Reasons, "skipped_protected") || slices.Contains(gradle.Reasons, "skipped_protected") {
 		t.Fatalf("maven = %s %v, gradle = %s %v", maven.Status, maven.Reasons, gradle.Status, gradle.Reasons)
 	}
@@ -681,7 +681,7 @@ func TestMavenScanRootOwnership(t *testing.T) {
 	}
 	scanner, x := mavenTestScanner(t, home)
 	x.env["GRADLE_USER_HOME"] = real
-	inv, _, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root, home}, nil)
+	inv, _, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root, home}, nil, nil)
 	mavenAssertRefs(t, inv)
 	walk := mavenSource(t, inv, "project_search_root", home)
 	if src := mavenSource(t, inv, "maven_repository", inside); src.ParentSourceID != walk.SourceID {
@@ -715,7 +715,7 @@ func TestMavenScanVerificationPolicyCoverage(t *testing.T) {
 			goWrite(t, filepath.Join(dir, "build.gradle"), "", 0o600)
 			goWrite(t, filepath.Join(dir, "gradle", "verification-metadata.xml"), `<verification-metadata><configuration><verify-metadata>`+tc.value+`</verify-metadata></configuration><components>`+tc.component+`</components></verification-metadata>`, 0o600)
 			scanner, _ := mavenTestScanner(t, home)
-			inv, _, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			inv, _, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			if inv.Status != "partial" || audit.Status != tc.status {
 				t.Fatalf("inventory=%s audit=%s reasons=%v", inv.Status, audit.Status, audit.Reasons)
 			}
@@ -736,7 +736,7 @@ func TestMavenScanKnownRootsAtLimit(t *testing.T) {
 	root := filepath.Join(home, "projects")
 	goWrite(t, filepath.Join(root, "app", "pom.xml"), mavenTestPOM("org.example", "app", "1"), 0o600)
 	scanner, _ := mavenTestScanner(t, home)
-	inv, _, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+	inv, _, _ := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 	for _, r := range []struct{ kind, path string }{
 		{"maven_repository", filepath.Join(home, ".m2", "repository")},
 		{"gradle_cache", filepath.Join(home, ".gradle", "caches", "modules-2", "files-2.1")},
@@ -759,7 +759,7 @@ func TestMavenScanKnownRootsAtLimit(t *testing.T) {
 				goWrite(t, filepath.Join(dir, "gradle", "verification-metadata.xml"), `<verification-metadata/>`, 0o600)
 			}
 			scanner, _ := mavenTestScanner(t, home)
-			_, maven, gradle := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			_, maven, gradle := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			audit, other := maven, gradle
 			if manager == "gradle" {
 				audit, other = gradle, maven
@@ -844,7 +844,7 @@ func TestMavenScanUnlistedProjectFolder(t *testing.T) {
 			goWrite(t, filepath.Join(dir, "gradle", "dependency-locks", "compileClasspath.lockfile"), "org.example:a:1.0\n", 0o600)
 			scanner, _ := mavenTestScanner(t, home)
 			blocked := filepath.Join(dir, tc.blocked)
-			scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+			scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 				return func(p string) string {
 					if tc.blocked != "" && (p == blocked || strings.HasPrefix(p, blocked+string(filepath.Separator))) {
 						return "skipped_protected"
@@ -852,7 +852,7 @@ func TestMavenScanUnlistedProjectFolder(t *testing.T) {
 					return ""
 				}, func(string) bool { return false }
 			}
-			inv, _, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, _, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			src := mavenSource(t, inv, "project", dir)
 			if tc.blocked == "" {
 				if src.Status != "complete" || gradle.Status != "complete" {
@@ -877,7 +877,7 @@ func TestMavenScanUnsupportedProfileRepositories(t *testing.T) {
 <profiles><profile><id>team ci</id><repositories><repository><id>team</id><url>http://team.example.invalid/maven</url>
 <releases><checksumPolicy>warn</checksumPolicy></releases></repository></repositories></profile></profiles></project>`, 0o600)
 	scanner, _ := mavenTestScanner(t, home)
-	_, maven, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	_, maven, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	keys := []string{}
 	for _, f := range maven.Findings {
 		keys = append(keys, f.Code+" "+f.Key)
@@ -929,7 +929,7 @@ func TestMavenScanSymlinkedToolHomes(t *testing.T) {
 	protection := scanner.protection
 	scanner = NewMavenScanner(trapped, progress.NewNoop())
 	scanner.protection = protection
-	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	mavenAssertRefs(t, inv)
 	for _, p := range listed {
 		if p == m2 || p == gradleHome || goPathWithin(p, filepath.Join(m2, "wrapper")) {

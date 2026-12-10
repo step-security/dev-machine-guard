@@ -42,7 +42,7 @@ func mustWriteGoFile(t *testing.T, path, content string) {
 }
 
 func goProtectedFor(home string) func(string) string {
-	protected, _ := GoProtection(home, nil, nil)
+	protected, _ := GoProtection(home, nil, nil, nil)
 	return protected
 }
 
@@ -410,20 +410,56 @@ func TestGoEnvDarwinExactDefault(t *testing.T) {
 }
 
 func TestGoProtection(t *testing.T) {
-	if runtime.GOOS != model.PlatformDarwin {
-		t.Skip("protected directories exist only on macOS")
-	}
-	home := "/Users/dev"
+	home := filepath.FromSlash("/Users/dev")
 	on := true
-	protected, _ := GoProtection(home, &on, nil) // a caller's TCC opt-in cannot widen Go access
-	for path, want := range map[string]bool{
-		"/Users/dev/Documents/x":      true,
-		"/Users/dev/documents/x":      true,
-		"/Users/dev/LIBRARY":          true,
-		"/Users/dev/Documents.backup": false,
-		"/Users/dev/code":             false,
+	unset, _ := GoProtection(home, nil, nil, nil)
+	included, _ := GoProtection(home, &on, nil, nil)
+	darwin := runtime.GOOS == model.PlatformDarwin // protected directories exist only on macOS
+	tests := []struct {
+		path         string
+		unset, onFDA bool // refused with include_tcc_protected unset, and set
+	}{
+		{"Documents/x", true, false},
+		{"documents/x", true, false},
+		{"Desktop", true, false},
+		{"Downloads/x", true, false},
+		{"Public", true, false},
+		{"LIBRARY", true, true},
+		{"Library/Caches/x", true, true},
+		{".Trash", true, true},
+		{"Pictures", true, true},
+		{"Movies", true, true},
+		{"music/x", true, true},
+		{"Documents.backup", false, false},
+		{"code", false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			p := filepath.Join(home, filepath.FromSlash(tc.path))
+			if got, want := unset(p) != "", tc.unset && darwin; got != want {
+				t.Errorf("unset: protected(%s) = %v, want %v", p, got, want)
+			}
+			if got, want := included(p) != "", tc.onFDA && darwin; got != want {
+				t.Errorf("included: protected(%s) = %v, want %v", p, got, want)
+			}
+		})
+	}
+}
+
+func TestGoProtection_SearchFolderOptIn(t *testing.T) {
+	home := filepath.FromSlash("/Users/dev")
+	code := filepath.Join(home, "Documents", "code")
+	protected, _ := GoProtection(home, nil, nil, []string{home, code})
+	darwin := runtime.GOOS == model.PlatformDarwin
+	for path, refused := range map[string]bool{
+		filepath.Join(code, "app", "go.mod"):      false,
+		filepath.Join(home, "Documents"):          false, // on the way to the search folder
+		filepath.Join(home, "Documents", "other"): true,
+		filepath.Join(home, "Documents", "codex"): true,
+		filepath.Join(home, "Desktop"):            true,
+		filepath.Join(home, "Documents.backup"):   false,
 	} {
-		if got := protected(path) != ""; got != want {
+		if got, want := protected(path) != "", refused && darwin; got != want {
 			t.Errorf("protected(%s) = %v, want %v", path, got, want)
 		}
 	}

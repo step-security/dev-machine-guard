@@ -333,7 +333,7 @@ func TestNixScanner_Scan(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(f)
 			}
-			inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil)
+			inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil, nil)
 			if got := sortedNixRecords(inv); got != sortLines(tc.want) || inv.present != tc.present || inv.incomplete != tc.incomplete {
 				t.Errorf("records:\n%s\npresent %v incomplete %v\nwant:\n%s\npresent %v incomplete %v",
 					got, inv.present, inv.incomplete, sortLines(tc.want), tc.present, tc.incomplete)
@@ -348,7 +348,7 @@ func TestNixScanner_DarwinReadsCanonicalSystemPaths(t *testing.T) {
 	f.links[nixSystem+"/sw"] = nixSW
 	f.env(nixSW, nixNixStore)
 	f.links["/run/current-system"] = nixGoneSystem // a Linux path; never probed on macOS
-	inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil)
+	inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil, nil)
 	if got := sortedNixRecords(inv); got != sortLines(nixHostRecords+"\nnix 2.28.5 "+nixNixStore) || inv.incomplete {
 		t.Errorf("records:\n%s\nincomplete %v", got, inv.incomplete)
 	}
@@ -397,7 +397,7 @@ func TestNixScanner_ScanResult(t *testing.T) {
 			if tc.noUser {
 				target = nil
 			}
-			scan, present := NewNixScanner(tc.host(), nil).Scan(context.Background(), target, nil, tc.existing, tc.reported)
+			scan, present := NewNixScanner(tc.host(), nil).Scan(context.Background(), target, nil, nil, tc.existing, tc.reported)
 			if present != tc.present {
 				t.Errorf("present = %v, want %v", present, tc.present)
 			}
@@ -433,7 +433,7 @@ func TestNixScanner_GuardRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := nixHost(model.PlatformLinux)
 			s := NewNixScanner(f, nil)
-			s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+			s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 				return func(p string) string {
 					if p == tc.refused || strings.HasPrefix(p, tc.refused+"/") {
 						return "refused_network_volume"
@@ -441,7 +441,7 @@ func TestNixScanner_GuardRefusal(t *testing.T) {
 					return ""
 				}, nil
 			}
-			inv := s.scan(context.Background(), tc.target, nil)
+			inv := s.scan(context.Background(), tc.target, nil, nil)
 			if got := sortedNixRecords(inv); got != tc.want || !inv.present || !inv.incomplete {
 				t.Errorf("records %q present %v incomplete %v", got, inv.present, inv.incomplete)
 			}
@@ -467,20 +467,20 @@ func TestSelectNixPackages_FirstByVersionThenPath(t *testing.T) {
 
 func TestNixScanner_Bounds(t *testing.T) {
 	t.Run("service identity reads machine sources only", func(t *testing.T) {
-		inv := NewNixScanner(nixHost(model.PlatformLinux), nil).scan(context.Background(), &user.User{Uid: "0", Username: "root", HomeDir: "/root"}, nil)
+		inv := NewNixScanner(nixHost(model.PlatformLinux), nil).scan(context.Background(), &user.User{Uid: "0", Username: "root", HomeDir: "/root"}, nil, nil)
 		if got := sortedNixRecords(inv); got != "hello 2.12.1 "+nixHello || inv.incomplete {
 			t.Errorf("records %q incomplete %v", got, inv.incomplete)
 		}
 	})
 	t.Run("windows reads nothing", func(t *testing.T) {
-		if inv := NewNixScanner(nixHost(model.PlatformWindows), nil).scan(context.Background(), nixAlice, nil); inv.present || len(inv.packages) != 0 {
+		if inv := NewNixScanner(nixHost(model.PlatformWindows), nil).scan(context.Background(), nixAlice, nil, nil); inv.present || len(inv.packages) != 0 {
 			t.Errorf("inventory %+v", inv)
 		}
 	})
 	t.Run("cancelled scan is incomplete", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		inv := NewNixScanner(nixHost(model.PlatformLinux), nil).scan(ctx, nixAlice, nil)
+		inv := NewNixScanner(nixHost(model.PlatformLinux), nil).scan(ctx, nixAlice, nil, nil)
 		if len(inv.packages) != 0 || !inv.incomplete {
 			t.Errorf("inventory %+v", inv)
 		}
@@ -491,7 +491,7 @@ func TestNixScanner_Bounds(t *testing.T) {
 		for i := range maxNixSources + 1 {
 			f.dirs[nixXDG] = append(f.dirs[nixXDG], fmt.Sprintf("p%04d", i))
 		}
-		if inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil); !inv.incomplete || !inv.present {
+		if inv := NewNixScanner(f, nil).scan(context.Background(), nixAlice, nil, nil); !inv.incomplete || !inv.present {
 			t.Errorf("present %v incomplete %v", inv.present, inv.incomplete)
 		}
 	})

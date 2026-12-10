@@ -71,7 +71,7 @@ func rubyTestScanner(t *testing.T, home string) (*RubyScanner, *rubyTrap) {
 	x := &rubyTrap{composerTrap: &composerTrap{goTrap: &goTrap{Executor: executor.NewReal(), t: t, current: goTestTarget(home)}, env: map[string]string{}, denied: map[string]error{}, reads: map[string]int{}, readErrors: map[string]error{}},
 		sandbox: filepath.Dir(home), calls: new(int)}
 	s := NewRubyScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
@@ -114,7 +114,7 @@ func TestRubyScanCredentialReferences(t *testing.T) {
 			} else {
 				goWrite(t, manifest, "eval_gemfile \""+filepath.ToSlash(reference)+"\"\n", 0o600)
 			}
-			inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 			if x.reads[reference] != 0 || x.reads[credential] != 0 {
 				t.Fatal("credential contents were read")
 			}
@@ -375,7 +375,7 @@ func TestRubyScanFixtureEvidence(t *testing.T) {
 	rubyWriteFixture(t, home, root)
 	scanner, x := rubyTestScanner(t, home)
 	rubyFixtureEnv(x)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"checksum_invalid", "unsupported_format"}) {
 		t.Fatalf("inventory %s %v", inv.Status, inv.Reasons)
@@ -506,7 +506,7 @@ func TestRubyScanUnknownProcessAndDeveloper(t *testing.T) {
 	rubyWriteFixture(t, home, root)
 	scanner, x := rubyTestScanner(t, home)
 	x.current.Uid = "1001"
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	for _, f := range audit.Files {
 		if f.Scope == "process" && (f.Status != "unsupported" || !slices.Contains(f.Reasons, "user_unresolved")) {
@@ -528,7 +528,7 @@ func TestRubyScanUnknownProcessAndDeveloper(t *testing.T) {
 		target.Uid = "S-1-5-18"
 	}
 	x.current = target
-	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), target, []string{root}, nil, nil)
 	if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"user_unresolved"}) || len(inv.Sources) != 0 || audit.Status != "partial" {
 		t.Fatalf("service identity scanned: %+v", inv)
 	}
@@ -542,14 +542,14 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 	rubyWriteFixture(t, home, root)
 	scanner, x := rubyTestScanner(t, home)
 	rubyFixtureEnv(x)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	total := len(full.Sources) + len(full.Projects) + len(full.Packages)
 	owned := rubyOwned(full)
 	old := maxRubyRecords
 	t.Cleanup(func() { maxRubyRecords = old })
 	for budget := 1; budget < total; budget++ {
 		maxRubyRecords = budget
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if inv.Status != "partial" || !slices.Contains(inv.Reasons, "record_limit") || len(inv.Sources)+len(inv.Projects)+len(inv.Packages) > budget {
 			t.Fatalf("budget %d: status %s reasons %v", budget, inv.Status, inv.Reasons)
 		}
@@ -561,7 +561,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	*x.calls = 0
-	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if inv.Status != "partial" || !slices.Contains(inv.Reasons, "deadline_exceeded") || len(inv.Packages) != 0 || *x.calls != 0 {
 		t.Fatalf("cancelled scan = %s %v %d packages after %d filesystem calls", inv.Status, inv.Reasons, len(inv.Packages), *x.calls)
@@ -574,7 +574,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 			cancel()
 		}
 	}
-	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	x.afterRead = nil
 	rubyAssertRefs(t, inv, audit)
 	if !slices.Contains(inv.Reasons, "deadline_exceeded") || x.reads[legacyLock] != 0 {
@@ -594,7 +594,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 			after = *x.calls
 		}
 	}
-	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	x.afterRead = nil
 	rubyAssertRefs(t, inv, audit)
 	if after < 0 || *x.calls != after {
@@ -603,7 +603,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 
 	// Permission denied is never absence.
 	x.readErrors[filepath.Join(app, "gems.locked")] = os.ErrPermission
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if src := rubySource(t, inv, "lockfile", filepath.Join(app, "gems.locked")); src.Presence != "unknown" || !slices.Contains(src.Reasons, "permission_denied") {
 		t.Errorf("unreadable lock = %+v", src)
@@ -613,7 +613,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 	}
 	delete(x.readErrors, filepath.Join(app, "gems.locked"))
 
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if strings.HasPrefix(p, filepath.Join(root, "legacy")) {
 				return "skipped_protected"
@@ -622,7 +622,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 		}, func(string) bool { return false }
 	}
 	x.reads = map[string]int{}
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if src := rubySource(t, inv, "project_search_root", root); !slices.Contains(src.Reasons, "skipped_protected") || x.reads[legacyLock] != 0 {
 		t.Errorf("protected directory not reported: %+v", src)
@@ -631,7 +631,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 	// A blocked interpreter may hide its etc/gemrc: the audit is partial so
 	// earlier history is kept, and files that were read keep their settings.
 	prefix := filepath.Join(home, ".rbenv", "versions", "3.3.0")
-	scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if p == prefix || strings.HasPrefix(p, prefix+string(filepath.Separator)) {
 				return "skipped_protected"
@@ -639,7 +639,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 			return ""
 		}, func(string) bool { return false }
 	}
-	_, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	_, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if audit.Status != "partial" || !slices.Contains(audit.Reasons, "skipped_protected") {
 		t.Errorf("blocked interpreter left audit %s %v", audit.Status, audit.Reasons)
 	}
@@ -664,7 +664,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 			goWrite(t, filepath.Join(versions, strconv.Itoa(i)), "", 0o600)
 		}
 		scanner, _ := rubyTestScanner(t, home)
-		inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 		if !slices.Contains(inv.Reasons, "entry_limit") || !slices.Contains(audit.Reasons, "entry_limit") {
 			t.Fatalf("truncated listing: inventory %v, audit %v", inv.Reasons, audit.Reasons)
 		}
@@ -681,7 +681,7 @@ func TestRubyScanLimitsDeadlineAndGuards(t *testing.T) {
 			t.Fatal("output budget never admitted the full inventory")
 		}
 		maxRubyOutputBytes = limit
-		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if !slices.Contains(inv.Reasons, "output_size_limit") {
 			break
 		}
@@ -698,8 +698,8 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 	root := filepath.Join(home, "code")
 	rubyWriteFixture(t, home, root)
 	scanner, x := rubyTestScanner(t, home)
-	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "app")}, nil)
-	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	first, firstAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, root, filepath.Join(root, "app")}, nil, nil)
+	second, secondAudit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	a, _ := json.Marshal([]any{first, firstAudit})
 	b, _ := json.Marshal([]any{second, secondAudit})
 	if !bytes.Equal(a, b) {
@@ -712,7 +712,7 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 	goWrite(t, filepath.Join(elsewhere, "Gemfile"), "source \"https://rubygems.org\"\ngem \"sinatra\"\n", 0o600)
 	goWrite(t, filepath.Join(elsewhere, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    sinatra (4.0.0)\n\nDEPENDENCIES\n  sinatra\n", 0o600)
 	x.env["BUNDLE_GEMFILE"] = filepath.Join(elsewhere, "Gemfile")
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if p := rubyProject(t, inv, filepath.Join(elsewhere, "Gemfile")); p.SelectionStatus != "observed" || len(p.LockfilePaths) != 1 {
 		t.Errorf("targeted project %+v", p)
@@ -721,7 +721,7 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 		t.Error("targeted project evidence missing")
 	}
 	x.env["BUNDLE_GEMFILE"] = filepath.Join(home, "missing", "Gemfile")
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if src := rubySource(t, inv, "manifest", filepath.Join(home, "missing", "Gemfile")); src.Presence != "absent" || src.Status != "complete" {
 		t.Errorf("missing targeted manifest %+v", src)
@@ -732,7 +732,7 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 	pair := filepath.Join(root, "pair")
 	goWrite(t, filepath.Join(pair, "Gemfile.ci"), "source \"https://rubygems.org\"\ngem \"ci-only\"\n", 0o600)
 	x.env["BUNDLE_GEMFILE"] = filepath.Join(pair, "Gemfile.ci")
-	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	rubyAssertRefs(t, inv, audit)
 	if p := rubyProject(t, inv, filepath.Join(pair, "Gemfile.ci")); p.SelectionStatus != "partial" || len(p.LockfilePaths) != 0 {
 		t.Errorf("selected alternate Gemfile %+v", p)
@@ -753,7 +753,7 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 	}
 	delete(x.env, "BUNDLE_GEMFILE")
 	x.env["GEM_PATH"] = link
-	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ = scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if n := len(rubyPackages(inv, "installed_package", "json")); n != 1 {
 		t.Fatalf("aliased gem home duplicated facts: %d", n)
 	}
@@ -767,7 +767,7 @@ func TestRubyScanRootsAndTargetedGemfile(t *testing.T) {
 	if err := os.Symlink(physical, prefix); err != nil {
 		t.Fatal(err)
 	}
-	inv, audit = scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil)
+	inv, audit = scanner.Scan(t.Context(), goTestTarget(home), []string{root}, nil, nil)
 	gemHome := filepath.Join(physical, "lib", "ruby", "gems", "3.3.0")
 	if src := rubySource(t, inv, "gem_home", gemHome); src.Status != "complete" {
 		t.Errorf("aliased runtime gem home = %+v", src)
@@ -805,7 +805,7 @@ func TestRubyScanSharedManifestCoverage(t *testing.T) {
 				x.readErrors[filepath.Join(consumer, "Gemfile")] = os.ErrPermission
 			}
 			if tc.protect {
-				scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+				scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 					return func(p string) string {
 						if p == consumer || strings.HasPrefix(p, consumer+string(filepath.Separator)) {
 							return "skipped_protected"
@@ -814,7 +814,7 @@ func TestRubyScanSharedManifestCoverage(t *testing.T) {
 					}, func(string) bool { return false }
 				}
 			}
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			rubyAssertRefs(t, inv, audit)
 			if n := len(rubyPackages(inv, "declared_requirement", "rack")); n != tc.uses {
 				t.Errorf("shared declarations = %d, want %d", n, tc.uses)
