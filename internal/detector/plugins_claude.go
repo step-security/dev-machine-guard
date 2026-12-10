@@ -770,7 +770,7 @@ func (a *claudeAdapter) registryPlugin(nativeID string, rec claudeRegistryRecord
 			p.ManifestFormat = model.PluginManifestUnknown
 		}
 	}
-	a.enablement(p)
+	a.enablement(p, p.NativeID)
 	if !a.s.addPlugin(a.c, p) {
 		return
 	}
@@ -807,7 +807,7 @@ func (a *claudeAdapter) skillsDirPlugins() {
 			p.ProjectPath = r.project
 			p.InstallPath = dir
 			p.Source = &model.SourceLocator{Kind: model.PluginSourceLocal, NativeKind: "directory", Location: dir}
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if r.scope == model.PluginScopeProject {
 				// The primary working directory and session trust are not observable here.
 				p.Installed, p.EffectiveEnabled = nil, nil
@@ -996,7 +996,7 @@ func (a *claudeAdapter) directoryPlugin(gd *SkillsDetector, dir string, installe
 	p.Installed, p.FilesPresent = installed, boolPtr(true)
 	p.InstallPath, p.SourcePath = dir, dir
 	p.Source = &model.SourceLocator{Kind: model.PluginSourceLocal, NativeKind: "directory", Location: dir}
-	a.enablement(p)
+	a.enablement(p, p.NativeID)
 	if a.s.addPlugin(a.c, p) {
 		a.components(&a.c.Plugins[len(a.c.Plugins)-1], nil, nil)
 	}
@@ -1045,7 +1045,12 @@ func (a *claudeAdapter) syncedPlugins() {
 		p.FilesPresent = boolPtr(true)
 		p.InstallPath = payload
 		p.Source = &model.SourceLocator{Kind: model.PluginSourceAccount, NativeKind: claudeSyncedMarket}
-		a.enablement(p)
+		settingsID := p.NativeID
+		obj, _, _ := a.s.readJSONObject(a.gd.componentReader(payload), filepath.Join(payload, filepath.FromSlash(claudeManifestRel)))
+		if manifestName := jsonString(obj["name"]); manifestName != "" {
+			settingsID = manifestName + "@" + claudeSyncedMarket
+		}
+		a.enablement(p, settingsID)
 		if a.s.addPlugin(a.c, p) {
 			a.components(&a.c.Plugins[len(a.c.Plugins)-1], nil, nil)
 		}
@@ -1056,7 +1061,7 @@ func (a *claudeAdapter) syncedPlugins() {
 // enablement records every settings layer that names the plugin and resolves
 // the configured and effective states for the installation's own scope. The
 // effective value is claimed only when each relevant layer was readable.
-func (a *claudeAdapter) enablement(p *model.PluginObservation) {
+func (a *claudeAdapter) enablement(p *model.PluginObservation, settingsID string) {
 	// Precedence, lowest first; a higher layer replaces the whole entry.
 	order := []string{model.PluginScopeUser, model.PluginScopeProject, model.PluginScopeLocal, model.PluginScopeSystem}
 	projectScoped := p.Scope == model.PluginScopeProject || p.Scope == model.PluginScopeLocal
@@ -1077,7 +1082,7 @@ func (a *claudeAdapter) enablement(p *model.PluginObservation) {
 			if !layer.ok {
 				allReadable = false
 			}
-			v, ok := layer.enabled[p.NativeID]
+			v, ok := layer.enabled[settingsID]
 			if !ok {
 				continue
 			}
@@ -1088,7 +1093,7 @@ func (a *claudeAdapter) enablement(p *model.PluginObservation) {
 			}
 		}
 	}
-	if allReadable && projectRead && p.InstallationKind != model.PluginInstallSynced {
+	if allReadable && projectRead && (p.InstallationKind != model.PluginInstallSynced || effective != nil && !*effective) {
 		p.EffectiveEnabled = effective
 	}
 }
