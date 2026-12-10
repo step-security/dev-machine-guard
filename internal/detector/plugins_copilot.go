@@ -123,7 +123,7 @@ func (s *pluginScan) copilotEditorContexts() []*model.AgentPluginContext {
 		if state, _, _ := s.stat(s.guarded(dotRoot), dotRoot); state != fileDir {
 			continue
 		}
-		userRoot := s.vscodeUserRoot(variant)
+		userRoot := vscodeUserRoot(s.d.exec, s.home, variant)
 		if userRoot == "" {
 			continue
 		}
@@ -160,19 +160,19 @@ func (s *pluginScan) copilotEditorContexts() []*model.AgentPluginContext {
 
 // vscodeUserRoot is the VS Code (or Insiders) User folder for this OS, or ""
 // when Windows has no usable APPDATA.
-func (s *pluginScan) vscodeUserRoot(variant string) string {
-	switch s.goos {
+func vscodeUserRoot(exec executor.Executor, home, variant string) string {
+	switch exec.GOOS() {
 	case model.PlatformDarwin:
-		return filepath.Join(s.home, "Library", "Application Support", variant, "User")
+		return filepath.Join(home, "Library", "Application Support", variant, "User")
 	case model.PlatformWindows:
-		if appData := s.d.exec.Getenv("APPDATA"); filepath.IsAbs(appData) {
+		if appData := exec.Getenv("APPDATA"); filepath.IsAbs(appData) {
 			return filepath.Join(appData, variant, "User")
 		}
 		return ""
 	}
-	config := s.d.exec.Getenv("XDG_CONFIG_HOME")
+	config := exec.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(config) {
-		config = filepath.Join(s.home, ".config")
+		config = filepath.Join(home, ".config")
 	}
 	return filepath.Join(config, variant, "User")
 }

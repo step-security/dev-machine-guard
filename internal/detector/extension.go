@@ -13,14 +13,15 @@ import (
 type ideExtensionSpec struct {
 	IDEName string
 	IDEType string
-	ExtDir  string // relative to home (~/.vscode/extensions)
+	ExtDirs []string // relative to home (~/.vscode/extensions)
 }
 
 var extensionDirs = []ideExtensionSpec{
-	{"VS Code", "vscode", "~/.vscode/extensions"},
-	{"Cursor", "cursor", "~/.cursor/extensions"},
-	{"Windsurf", "windsurf", "~/.windsurf/extensions"},
-	{"Antigravity", "antigravity", "~/.antigravity/extensions"},
+	{"VS Code", "vscode", []string{"~/.vscode/extensions"}},
+	{"Cursor", "cursor", []string{"~/.cursor/extensions"}},
+	{"Windsurf", "windsurf", []string{"~/.devin/extensions", "~/.windsurf/extensions"}},
+	{"Antigravity", "antigravity", []string{"~/.antigravity-ide/extensions", "~/.antigravity/extensions"}},
+	{"Kiro", "kiro", []string{"~/.kiro/extensions"}},
 }
 
 // ExtensionDetector collects IDE extensions.
@@ -38,9 +39,13 @@ func (d *ExtensionDetector) Detect(ctx context.Context, searchDirs []string, ide
 
 	// VS Code-style extensions (publisher.name-version directory format)
 	for _, spec := range extensionDirs {
-		extDir := expandTilde(spec.ExtDir, homeDir)
-		exts := d.collectFromDir(extDir, spec.IDEType)
-		results = append(results, exts...)
+		for _, path := range spec.ExtDirs {
+			extDir := expandTilde(path, homeDir)
+			if d.exec.DirExists(extDir) {
+				results = append(results, d.collectFromDir(extDir, spec.IDEType)...)
+				break
+			}
+		}
 	}
 
 	// JetBrains and Android Studio plugins (META-INF/plugin.xml format)
@@ -59,10 +64,6 @@ func (d *ExtensionDetector) Detect(ctx context.Context, searchDirs []string, ide
 }
 
 func (d *ExtensionDetector) collectFromDir(extDir, ideType string) []model.Extension {
-	if !d.exec.DirExists(extDir) {
-		return nil
-	}
-
 	// Load obsolete extensions
 	obsolete := d.loadObsolete(extDir)
 

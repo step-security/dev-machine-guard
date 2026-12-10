@@ -87,7 +87,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	// Detect IDE installations
 	log.StepStart("Detecting IDE installations")
 	start = time.Now()
-	ideDetector := detector.NewIDEDetector(exec)
+	ideDetector := detector.NewIDEDetector(exec).WithSkipper(tccSkipper).WithLogger(log)
 	ides := ideDetector.Detect(ctx)
 	log.StepDone(time.Since(start))
 

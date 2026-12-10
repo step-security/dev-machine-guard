@@ -98,7 +98,7 @@ func TestAgentConfigGolden_CoversTheVocabulary(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"agent:claude-code", "agent:codex", "agent:cursor", "agent:gemini-cli", "agent:github-copilot",
+		"agent:claude-code", "agent:codex", "agent:cursor", "agent:gemini-cli", "agent:github-copilot", "agent:windsurf",
 		"scope:" + AgentConfigScopeManaged, "scope:" + AgentConfigScopeUser, "scope:" + AgentConfigScopeProject,
 		"channel:" + AgentConfigChannelFile, "channel:" + AgentConfigChannelMacOSProfile, "channel:" + AgentConfigChannelWindowsRegistry,
 		"state:" + AgentConfigStateRead, "state:" + AgentConfigStateUnreadable,
@@ -214,5 +214,30 @@ func TestAgentConfigGolden_Invariants(t *testing.T) {
 		if hooks > 100 {
 			t.Errorf("%s: %d hooks", a.Agent, hooks)
 		}
+	}
+}
+
+func TestIDESettingsGolden(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ide_settings_v1_golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		IDEs []IDE `json:"ide_installations"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	var encoded bytes.Buffer
+	enc := json.NewEncoder(&encoded)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded.Bytes(), raw) {
+		t.Fatalf("IDE golden differs from encoded JSON:\n%s", encoded.Bytes())
 	}
 }

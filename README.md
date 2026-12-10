@@ -371,13 +371,14 @@ See [SCAN_COVERAGE.md](SCAN_COVERAGE.md) for the full catalog of supported detec
 | Category             | Examples                                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------- |
 | IDEs & Desktop Apps  | VS Code, Cursor, Windsurf, Antigravity, Kiro, Zed, Claude, Copilot, JetBrains suite (13 IDEs), Eclipse, Android Studio |
+| IDE Security Settings | Workspace trust, automatic tasks, extension updates and signature checks for VS Code, Cursor (including Grok Build), Windsurf (including Devin), Antigravity and Kiro. Includes managed policy values and local trusted folders. |
 | AI CLI Tools         | Claude Code, Codex, Gemini CLI, Kiro CLI, GitHub Copilot CLI, Aider, OpenCode, Cursor Agent, Pi, Factory Droid, Amp, Grok Build, Kimi Code, Muse Code, Hermes Agent, Oh My Pi |
 | AI Agents            | Claude Cowork, OpenClaw, ClawdBot, GPT-Engineer                                          |
 | AI Frameworks        | Ollama, LM Studio, LocalAI, Text Generation WebUI                                        |
-| MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
+| MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Devin, Kiro, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
 | Agent Plugins & Skills | Claude Code, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module and code file hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
-| AI Agent Configuration | Claude Code, Codex, GitHub Copilot, Cursor and Gemini CLI settings sources (managed, user, project): approval, permission, sandbox, command and traffic settings, rules files, and declared hooks with script hashes |
-| IDE Extensions       | VS Code, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio        |
+| AI Agent Configuration | Claude Code, Codex, GitHub Copilot, Cursor and Gemini CLI settings sources (managed, user, project): approval, permission, sandbox, command and traffic settings, rules files, and declared hooks with script hashes. Also includes Windsurf and Devin hooks. |
+| IDE Extensions       | VS Code, Cursor, Windsurf and Devin, Antigravity, Kiro, JetBrains, Eclipse, Xcode, Android Studio        |
 | Browser Extensions   | Google Chrome, Microsoft Edge, Mozilla Firefox                                           |
 | Node.js Packages     | npm, yarn, pnpm, bun (opt-in)                                                            |
 | Homebrew Packages    | Formulae and casks with rich metadata (opt-in)                                            |

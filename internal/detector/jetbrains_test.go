@@ -3,6 +3,7 @@ package detector
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -428,3 +429,21 @@ func (fi *testFileInfo) IsDir() bool        { return fi.dir }
 func (fi *testFileInfo) ModTime() time.Time { return time.Time{} }
 func (fi *testFileInfo) Mode() os.FileMode  { return 0o644 }
 func (fi *testFileInfo) Sys() any           { return nil }
+
+func TestJetBrainsLinuxPluginsDir(t *testing.T) {
+	home := t.TempDir()
+	for _, base := range []string{"", filepath.Join(home, "xdg")} {
+		m, _ := newPluginMock()
+		m.SetGOOS("linux")
+		m.SetHomeDir(home)
+		m.SetEnv("XDG_DATA_HOME", base)
+		m.SetFile(filepath.Join(home, "ide", "product-info.json"), []byte(`{"dataDirectoryName":"widgets","productVendor":"test-org"}`))
+		got := NewJetBrainsPluginDetector(m).resolvePluginsDir(model.IDE{InstallPath: filepath.Join(home, "ide")})
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(home, ".local", "share")
+		}
+		if want := filepath.Join(base, "test-org", "widgets"); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}

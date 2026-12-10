@@ -978,6 +978,7 @@ var projectMarkerDirs = map[string][]string{
 	".omp":       {"skills"},
 	".kiro":      {"skills"},
 	".windsurf":  {"skills"},
+	".devin":     nil,
 	".codex":     {"skills"},
 }
 
@@ -987,11 +988,13 @@ var projectMarkerDirs = map[string][]string{
 // Every key is already a projectMarkerDirs key, so the probe reuses the listing
 // it already made.
 var projectConfigMarkers = map[string]struct{ files, dirs []string }{
-	".claude": {files: []string{"settings.json", "settings.local.json"}},
-	".codex":  {files: []string{"hooks.json", "config.toml"}, dirs: []string{"rules"}},
-	".cursor": {files: []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"}},
-	".gemini": {files: []string{"settings.json"}},
-	".github": {dirs: []string{"hooks", "copilot"}},
+	".claude":   {files: []string{"settings.json", "settings.local.json"}},
+	".codex":    {files: []string{"hooks.json", "config.toml"}, dirs: []string{"rules"}},
+	".cursor":   {files: []string{"hooks.json", "cli.json", "permissions.json", "sandbox.json"}},
+	".gemini":   {files: []string{"settings.json"}},
+	".github":   {dirs: []string{"hooks", "copilot"}},
+	".devin":    {files: []string{"hooks.v1.json", "hooks.json", "config.json", "config.local.json"}},
+	".windsurf": {files: []string{"hooks.json"}},
 }
 
 // walkForProjectRoots sweeps each search dir for projectMarkerDirs and returns

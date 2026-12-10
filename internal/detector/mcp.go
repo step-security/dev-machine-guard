@@ -30,6 +30,7 @@ var mcpConfigDefinitions = []mcpConfigSpec{
 	{"claude_code", "~/.claude/settings.json", "", "", "Anthropic"},
 	{"claude_code", "~/.claude.json", "", "", "Anthropic"},
 	{"cursor", "~/.cursor/mcp.json", "", "", "Cursor"},
+	{"kiro", "~/.kiro/settings/mcp.json", "", "", "Amazon"},
 	{"windsurf", "~/.codeium/windsurf/mcp_config.json", "", "", "Codeium"},
 	{"antigravity", "~/.gemini/config/mcp_config.json", "", "", "Google"},
 	{"antigravity", "~/.gemini/antigravity/mcp_config.json", "", "", "Google"},
@@ -47,6 +48,7 @@ var mcpConfigDefinitions = []mcpConfigSpec{
 	{"vscode_insiders", "~/Library/Application Support/Code - Insiders/User/mcp.json", "%APPDATA%/Code - Insiders/User/mcp.json", "~/.config/Code - Insiders/User/mcp.json", "Microsoft"},
 	{"cursor_user", "~/Library/Application Support/Cursor/User/mcp.json", "%APPDATA%/Cursor/User/mcp.json", "~/.config/Cursor/User/mcp.json", "Cursor"},
 	{"windsurf_user", "~/Library/Application Support/Windsurf/User/mcp.json", "%APPDATA%/Windsurf/User/mcp.json", "~/.config/Windsurf/User/mcp.json", "Codeium"},
+	{"windsurf_user", "~/Library/Application Support/Devin/User/mcp.json", "%APPDATA%/Devin/User/mcp.json", "~/.config/Devin/User/mcp.json", "Codeium"},
 	{"vscodium", "~/Library/Application Support/VSCodium/User/mcp.json", "%APPDATA%/VSCodium/User/mcp.json", "~/.config/VSCodium/User/mcp.json", "VSCodium"},
 	// OpenCode uses the same ~/.config/opencode layout on every platform, so the
 	// Windows and Linux fields stay empty and resolveConfigPath expands
@@ -328,7 +330,7 @@ func (d *MCPDetector) filterMCPContent(sourceName, configPath string, content []
 	// removes the comments but leaves the commas, which json.Unmarshal then
 	// rejects — dropping the content and losing the servers. hujson handles
 	// both, and is already this repo's front door for real-world JSONC.
-	if isOpenCodeConfigPath(configPath) || isCopilotProjectMCP(configPath) {
+	if sourceName == "kiro" || isOpenCodeConfigPath(configPath) || isCopilotProjectMCP(configPath) {
 		standard, err := hujson.Standardize(jsonInput)
 		if err != nil {
 			return nil, false

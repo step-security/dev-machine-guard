@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -78,5 +79,29 @@ func TestParseExtensionDir_ID(t *testing.T) {
 	}
 	if ext.IDEType != "vscode" {
 		t.Errorf("expected vscode, got %s", ext.IDEType)
+	}
+}
+
+func TestExtensionDirectoryPriority(t *testing.T) {
+	home := t.TempDir()
+	m, fs := newPluginMock()
+	m.SetHomeDir(home)
+	m.SetGOOS("linux")
+	for _, dir := range []string{".vscode", ".cursor", ".devin", ".windsurf", ".antigravity", ".kiro"} {
+		fs.mkdir(filepath.Join(home, dir, "extensions", "test-org.widgets-1.2.3"))
+	}
+	fs.mkdir(filepath.Join(home, ".antigravity-ide", "extensions"))
+	fs.commit()
+	got := NewExtensionDetector(m).Detect(t.Context(), nil, nil)
+	want := map[string]string{"vscode": ".vscode", "cursor": ".cursor", "windsurf": ".devin", "kiro": ".kiro"}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	for _, ext := range got {
+		dir, ok := want[ext.IDEType]
+		if !ok || ext.ID != "test-org.widgets" || ext.Version != "1.2.3" || ext.InstallPath != filepath.Join(home, dir, "extensions", "test-org.widgets-1.2.3") {
+			t.Fatal(ext)
+		}
+		delete(want, ext.IDEType)
 	}
 }
