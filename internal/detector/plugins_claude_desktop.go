@@ -75,8 +75,14 @@ func (s *pluginScan) detectClaudeDesktop() *model.AgentPluginContext {
 	// it is refused.
 	if s.d.exec.GOOS() == model.PlatformDarwin {
 		skipper := s.d.skipper
-		if resolved, err := s.d.exec.EvalSymlinks(root); err == nil && resolved != root && skipper.WithinProtected(resolved) {
-			return s.unresolvedContext(model.AgentClaudeDesktop, root, sessions)
+		// Read the link itself; resolving it would already enter the target.
+		if target, err := s.d.exec.Readlink(root); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(root), target)
+			}
+			if skipper.WithinProtected(target) {
+				return s.unresolvedContext(model.AgentClaudeDesktop, root, sessions)
+			}
 		}
 		s.d.skipper = nil
 		defer func() { s.d.skipper = skipper }()
