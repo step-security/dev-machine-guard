@@ -4394,6 +4394,31 @@ func TestClaudeDesktopAccountPlugins(t *testing.T) {
 	}
 }
 
+func TestClaudeDesktopPrefixedLayout(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	current := filepath.Join(root, "rpm/user-123/org-4567")
+	// A copy the older layout left behind is listed by the same folder name.
+	old := filepath.Join(root, "local-agent-mode-sessions/user-1234-full/org-4567-full/rpm")
+	manifest := `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`
+	for _, dir := range []string{current, old} {
+		fs.addFile(filepath.Join(dir, "manifest.json"), manifest)
+		fs.addFile(filepath.Join(dir, "plugin_a", claudeManifestRel), `{"name":"design"}`)
+	}
+	fs.addFile(filepath.Join(root, "plugin-list/user-1234-full/org-4567-full/plugins.json"),
+		fmt.Sprintf(`{"plugins":[{"enabled":false,"installPath":%q}]}`, filepath.Join(current, "plugin_a")))
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil))
+	if c == nil || c.InstallationStatus != model.AgentScanStatusComplete || len(c.Plugins) != 1 {
+		t.Fatalf("context: %+v", c)
+	}
+	p := c.Plugins[0]
+	if p.NativeID != "uuid-a@anthropic-plugin-directory" || p.InstallPath != filepath.Join(current, "plugin_a") ||
+		deref(p.Installed) != true || deref(p.EffectiveEnabled) != false {
+		t.Fatalf("plugin: %+v installed=%v enabled=%v", p, deref(p.Installed), deref(p.EffectiveEnabled))
+	}
+}
+
 func TestClaudeDesktopRootLinkedIntoProtectedFolder(t *testing.T) {
 	m, fs := newPluginMock()
 	root := filepath.Join(testHome, "Library/Application Support/Claude")

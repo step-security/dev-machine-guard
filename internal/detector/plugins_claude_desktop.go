@@ -96,26 +96,28 @@ func (s *pluginScan) detectClaudeDesktop() *model.AgentPluginContext {
 	}
 	a := &claudeAdapter{s: s, gd: gd, configRoot: root, pluginRoot: sessions, desktop: true}
 	a.c = s.newContext(model.AgentClaudeDesktop, root, sessions)
-	users, code := s.listDir(gd, sessions)
-	if code != "" {
-		a.desktopFail(code, sessions)
-		return a.c
-	}
-	var found []claudeDesktopPlugin
-	for _, user := range sortedEntryNames(users) {
-		if strings.HasPrefix(user, ".") || !dirEntryByName(users, user).IsDir() {
-			continue
-		}
-		orgs, code := s.listDir(gd, filepath.Join(sessions, user))
-		if code != "" {
-			a.desktopFail(code, filepath.Join(sessions, user))
-			continue
-		}
-		for _, org := range sortedEntryNames(orgs) {
-			if !strings.HasPrefix(org, ".") && dirEntryByName(orgs, org).IsDir() {
-				found = append(found, a.desktopPlugins(user, org)...)
+	// Plugin folders sit per account and organization in one of two layouts:
+	// rpm/<account prefix>/<organization prefix> in newer releases, and
+	// local-agent-mode-sessions/<account>/<organization>/rpm in older ones.
+	// The plugin list keeps full ids in both. The newer layout goes first, so
+	// a copy left behind in the older one never wins a tie.
+	listRoot := filepath.Join(root, "plugin-list")
+	lists := a.desktopDirs(listRoot)
+	listFor := func(user, org string) string {
+		for _, l := range lists {
+			if strings.HasPrefix(l[0], user) && strings.HasPrefix(l[1], org) {
+				user, org = l[0], l[1]
+				break
 			}
 		}
+		return filepath.Join(listRoot, user, org, "plugins.json")
+	}
+	var found []claudeDesktopPlugin
+	for _, d := range a.desktopDirs(filepath.Join(root, claudeDesktopRPM)) {
+		found = append(found, a.desktopPlugins(filepath.Join(root, claudeDesktopRPM, d[0], d[1]), listFor(d[0], d[1]))...)
+	}
+	for _, d := range a.desktopDirs(sessions) {
+		found = append(found, a.desktopPlugins(filepath.Join(sessions, d[0], d[1], claudeDesktopRPM), listFor(d[0], d[1]))...)
 	}
 	// The same plugin can sit in several organization folders, and a folder
 	// the app is not using keeps removed copies: an installed copy wins, then
@@ -163,9 +165,34 @@ func (a *claudeAdapter) desktopFail(code, file string) {
 	scanError(&a.c.Errors, model.AgentScanError{Code: code, SourcePath: file})
 }
 
+// desktopDirs lists the <account>/<organization> folder pairs under base.
+func (a *claudeAdapter) desktopDirs(base string) [][2]string {
+	var out [][2]string
+	users, code := a.s.listDir(a.gd, base)
+	if code != "" {
+		a.desktopFail(code, base)
+		return nil
+	}
+	for _, user := range sortedEntryNames(users) {
+		if strings.HasPrefix(user, ".") || !dirEntryByName(users, user).IsDir() {
+			continue
+		}
+		orgs, code := a.s.listDir(a.gd, filepath.Join(base, user))
+		if code != "" {
+			a.desktopFail(code, filepath.Join(base, user))
+			continue
+		}
+		for _, org := range sortedEntryNames(orgs) {
+			if !strings.HasPrefix(org, ".") && dirEntryByName(orgs, org).IsDir() {
+				out = append(out, [2]string{user, org})
+			}
+		}
+	}
+	return out
+}
+
 // desktopPlugins reads the plugin folders of one account and organization.
-func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
-	rpm := filepath.Join(a.pluginRoot, user, org, claudeDesktopRPM)
+func (a *claudeAdapter) desktopPlugins(rpm, listPath string) []claudeDesktopPlugin {
 	entries, code := a.s.listDir(a.gd, rpm)
 	if code != "" {
 		a.desktopFail(code, rpm)
@@ -207,7 +234,6 @@ func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
 	// What the app loads, keyed by folder name: the list is already per account
 	// and organization, and the app may spell the folder path differently.
 	// Unreadable leaves installed and enabled unknown.
-	listPath := filepath.Join(a.configRoot, "plugin-list", user, org, "plugins.json")
 	var list claudeDesktopPluginList
 	listed := map[string]*bool{}
 	data, absent, code = a.s.readMetadata(a.gd, listPath)
