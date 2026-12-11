@@ -4286,3 +4286,124 @@ func newClaudeDirAdapter(t *testing.T, home, settings string) *claudeAdapter {
 	a.layers = []claudeSettingsLayer{a.readSettings(filepath.Join(cfg, "settings.json"), model.PluginScopeUser, "")}
 	return a
 }
+
+func claudeDesktopContext(result SkillsResult) *model.AgentPluginContext {
+	if result.Plugins != nil {
+		for i, c := range result.Plugins.Contexts {
+			if c.Agent == model.AgentClaudeDesktop {
+				return &result.Plugins.Contexts[i]
+			}
+		}
+	}
+	return nil
+}
+
+func TestClaudeDesktopAccountPlugins(t *testing.T) {
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	rpm := filepath.Join(root, "local-agent-mode-sessions/user-1/org-1/rpm")
+	// A stale copy of plugin_a in an organization the app no longer uses sorts
+	// first and must not hide the copy the app loads.
+	stale := filepath.Join(root, "local-agent-mode-sessions/user-1/org-0/rpm")
+	listPath := filepath.Join(root, "plugin-list/user-1/org-1/plugins.json")
+	manifest := `{"plugins":[` +
+		`{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"},` +
+		`{"id":"plugin_b","name":"uuid-b","marketplaceName":"anthropic-plugin-directory"},` +
+		`{"id":"plugin_c","name":"uuid-c","marketplaceName":"anthropic-plugin-directory"}]}`
+	// The app may spell the folder path differently; the folder name matches.
+	list := fmt.Sprintf(`{"plugins":[{"id":"uuid-a@anthropic-plugin-directory","enabled":true,"installPath":%q},{"id":"uuid-b@anthropic-plugin-directory","enabled":false,"installPath":%q}]}`,
+		"/private/var/other-spelling/rpm/plugin_a", filepath.Join(rpm, "plugin_b"))
+	for _, tc := range []struct {
+		name, manifest, list string
+		installed            []*bool // per plugin_a, plugin_b, plugin_c
+		enabled              []*bool
+		complete             bool
+	}{
+		{"listed and removed", manifest, list, []*bool{boolPtr(true), boolPtr(true), boolPtr(false)}, []*bool{boolPtr(true), boolPtr(false), nil}, true},
+		{"unreadable list", manifest, `{`, []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"no manifest", "", list, []*bool{boolPtr(false)}, []*bool{nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs := newPluginMock()
+			for _, dir := range []string{filepath.Join(stale, "plugin_a"), filepath.Join(rpm, "plugin_a"), filepath.Join(rpm, "plugin_b"), filepath.Join(rpm, "plugin_c")} {
+				id := strings.TrimPrefix(filepath.Base(dir), "plugin_")
+				fs.addFile(filepath.Join(dir, claudeManifestRel), `{"name":"design-`+id+`"}`)
+				fs.addFile(filepath.Join(dir, "skills/critique/SKILL.md"), validFrontmatter("critique", "Critique a design"))
+				fs.addFile(filepath.Join(dir, ".mcp.json"), `{"mcpServers":{"figma":{"type":"http","url":"https://mcp.example/figma"}}}`)
+			}
+			if tc.manifest != "" {
+				fs.addFile(filepath.Join(rpm, "manifest.json"), tc.manifest)
+			}
+			fs.addFile(listPath, tc.list)
+			fs.addFile(filepath.Join(stale, "manifest.json"), `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`)
+			fs.addFile(filepath.Join(root, "plugin-list/user-1/org-0/plugins.json"), `{"plugins":[]}`)
+			// Anthropic's built-in skills bundle sits beside the account folders and is not an account install.
+			fs.addFile(filepath.Join(root, "local-agent-mode-sessions/skills-plugin/org-1/user-1", claudeManifestRel), `{"name":"anthropic-skills"}`)
+			fs.commit()
+			// The scan-wide guard refuses ~/Library; the app's own folder is still read.
+			skipper := tcc.New(testHome)
+			d := NewSkillsDetector(m).WithMCPAuth(NewMCPAuthResolver(m, m, testHome)).WithSkipper(skipper)
+			result := d.DetectAll(context.Background(), nil, nil)
+			if d.skipper != skipper {
+				t.Fatal("guard not restored after the Claude Desktop context")
+			}
+			c := claudeDesktopContext(result)
+			if c == nil || c.ConfigRoot != root {
+				t.Fatalf("context: %+v", c)
+			}
+			if (c.InstallationStatus == model.AgentScanStatusComplete) != tc.complete || len(c.Plugins) != len(tc.installed) {
+				t.Fatalf("status %s, %d plugins", c.InstallationStatus, len(c.Plugins))
+			}
+			want := rpm
+			if tc.manifest == "" {
+				want = stale // org-1 has no catalog identity, so only the stale copy is reported
+			}
+			for i, p := range c.Plugins {
+				id := string(rune('a' + i))
+				if p.NativeID != "uuid-"+id+"@anthropic-plugin-directory" || p.RemotePluginID != p.NativeID || p.Name != "design-"+id ||
+					p.InstallationKind != model.PluginInstallAccount || p.InstallPath != filepath.Join(want, "plugin_"+id) {
+					t.Fatalf("identity: %+v", p)
+				}
+				if fmt.Sprint(deref(p.Installed)) != fmt.Sprint(deref(tc.installed[i])) || fmt.Sprint(deref(p.EffectiveEnabled)) != fmt.Sprint(deref(tc.enabled[i])) {
+					t.Fatalf("%s installed=%v enabled=%v", p.Name, deref(p.Installed), deref(p.EffectiveEnabled))
+				}
+				for _, component := range p.Components {
+					if component.Skill != nil && (component.Skill.Agent != model.AgentClaudeDesktop || component.Skill.Source != claudeDesktopPluginSource) {
+						t.Fatalf("skill attribution: %+v", component.Skill)
+					}
+					if component.MCPConfig != nil && (component.MCPConfig.ConfigSource != claudeDesktopPluginSource || len(component.MCPConfig.ServerAuth) != 1 ||
+						component.MCPConfig.ServerAuth[0].Status != model.MCPAuthUnknown || component.MCPConfig.ServerAuth[0].Evidence != mcpAuthClientUnsupported) {
+						t.Fatalf("MCP attribution: %+v", component.MCPConfig)
+					}
+				}
+				if len(p.Components) != 2 {
+					t.Fatalf("components: %+v", p.Components)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopAbsent(t *testing.T) {
+	for _, goos := range []string{model.PlatformDarwin, model.PlatformLinux} {
+		t.Run(goos, func(t *testing.T) {
+			m, fs := newPluginMock()
+			m.SetGOOS(goos)
+			fs.addFile(filepath.Join(testHome, ".claude/settings.json"), `{}`)
+			if goos == model.PlatformLinux {
+				// Claude Desktop has no Linux release; a folder there is not read.
+				fs.addFile(filepath.Join(testHome, ".config/Claude/local-agent-mode-sessions/user-1/org-1/rpm/plugin_a", claudeManifestRel), `{"name":"design"}`)
+			}
+			fs.commit()
+			if c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)); c != nil {
+				t.Fatalf("context without Claude Desktop: %+v", c)
+			}
+		})
+	}
+}
+
+func deref(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return *b
+}

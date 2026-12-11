@@ -200,7 +200,7 @@ func (d *SkillsDetector) DetectPlugins(ctx context.Context, result *SkillsResult
 	var contexts []*model.AgentPluginContext
 	candidates := []*model.AgentPluginContext{s.detectClaude(), s.detectCodex(), s.detectCopilot()}
 	candidates = append(candidates, s.detectCopilotEditors()...)
-	candidates = append(candidates, s.detectPi())
+	candidates = append(candidates, s.detectPi(), s.detectClaudeDesktop())
 	for _, c := range candidates {
 		if c != nil {
 			// Missing projects can hide project settings and catalogs.

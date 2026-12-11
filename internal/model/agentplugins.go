@@ -23,6 +23,8 @@ const (
 	AgentCodex      = "codex"
 	AgentCopilot    = "copilot"
 	AgentPi         = "pi"
+	// Claude Desktop's own plugin copies, separate from Claude Code's.
+	AgentClaudeDesktop = "claude-desktop"
 )
 
 // Coverage statuses. Each one answers whether an enumeration is the whole set for
