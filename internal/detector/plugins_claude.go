@@ -154,6 +154,7 @@ type claudeAdapter struct {
 	markets                  map[string]*claudeMarket
 	seeds                    []string
 	marketplaceRegistryError string
+	desktop                  bool // Claude Desktop's own plugin copies, not Claude Code's
 }
 
 // detectClaude inventories the Claude Code context, or returns nil when the
@@ -1232,6 +1233,9 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 	r := &pluginRootScan{s: a.s, gd: a.gd, p: p, root: root, attr: nestedAttr{
 		agent: model.AgentClaudeCode, source: "claude_plugin", vendor: "Anthropic", scope: nestedScope(p.Scope), projectPath: p.ProjectPath,
 	}}
+	if a.desktop {
+		r.attr.agent, r.attr.source = model.AgentClaudeDesktop, claudeDesktopPluginSource
+	}
 
 	skillDeclarations := origins(mf.Skills, ed.Skills, "skills")
 	selectedSkills := false
