@@ -68,12 +68,14 @@ func (s *pluginScan) detectClaudeDesktop() *model.AgentPluginContext {
 	}
 	// The app's own data folder is a targeted read, like its MCP config. The
 	// scan-wide guard refuses all of ~/Library on macOS, so it is set aside for
-	// this context only; the plugin scan runs on one goroutine.
+	// this context only; the plugin scan runs on one goroutine. Every read goes
+	// through a reader confined to the data folder, so a link that leads out of
+	// it is refused.
 	skipper := s.d.skipper
 	s.d.skipper = nil
 	defer func() { s.d.skipper = skipper }()
 	sessions := filepath.Join(root, claudeDesktopSessions)
-	gd := s.guarded(root)
+	gd := s.d.componentReader(root)
 	if state, _, _ := s.stat(gd, root); state != fileDir {
 		if state != fileAbsent {
 			return s.unresolvedContext(model.AgentClaudeDesktop, root, sessions)
@@ -159,7 +161,7 @@ func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
 	}
 	var folders []string
 	for _, name := range sortedEntryNames(entries) {
-		if !strings.HasPrefix(name, ".") && dirEntryByName(entries, name).IsDir() && a.hasManifest(a.gd, filepath.Join(rpm, name)) {
+		if !strings.HasPrefix(name, ".") && dirEntryByName(entries, name).IsDir() {
 			folders = append(folders, name)
 		}
 	}
@@ -172,11 +174,12 @@ func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
 	manifestPath := filepath.Join(rpm, "manifest.json")
 	var manifest claudeDesktopManifest
 	data, absent, code := a.s.readMetadata(a.gd, manifestPath)
-	if code == "" && !absent && json.Unmarshal(data, &manifest) != nil {
-		code = model.AgentScanErrParseFailed
-	}
-	if absent {
+	switch {
+	case code != "":
+	case absent:
 		code = model.AgentScanErrReadFailed
+	case json.Unmarshal(data, &manifest) != nil:
+		code = model.AgentScanErrParseFailed
 	}
 	if code != "" {
 		a.desktopFail(code, manifestPath)
@@ -196,7 +199,11 @@ func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
 	var list claudeDesktopPluginList
 	listed := map[string]*bool{}
 	data, absent, code = a.s.readMetadata(a.gd, listPath)
-	if code == "" && !absent && json.Unmarshal(data, &list) != nil {
+	switch {
+	case code != "":
+	case absent:
+		code = model.AgentScanErrReadFailed
+	case json.Unmarshal(data, &list) != nil || list.Plugins == nil: // {} or null names no plugins, unlike []
 		code = model.AgentScanErrParseFailed
 	}
 	listKnown := code == ""
@@ -212,9 +219,13 @@ func (a *claudeAdapter) desktopPlugins(user, org string) []claudeDesktopPlugin {
 
 	var out []claudeDesktopPlugin
 	for _, folder := range folders {
+		// The catalog names the app's plugins; its plugin.json may still be
+		// missing, which the component parser reports.
 		nativeID := ids[folder]
 		if nativeID == "" {
-			a.desktopFail(model.AgentScanErrParseFailed, manifestPath)
+			if a.hasManifest(a.gd, filepath.Join(rpm, folder)) {
+				a.desktopFail(model.AgentScanErrParseFailed, manifestPath)
+			}
 			continue
 		}
 		f := claudeDesktopPlugin{dir: filepath.Join(rpm, folder), nativeID: nativeID, listPath: listPath}

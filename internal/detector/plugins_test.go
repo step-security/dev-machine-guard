@@ -4320,20 +4320,27 @@ func TestClaudeDesktopAccountPlugins(t *testing.T) {
 	}{
 		{"listed and removed", manifest, list, []*bool{boolPtr(true), boolPtr(true), boolPtr(false)}, []*bool{boolPtr(true), boolPtr(false), nil}, true},
 		{"unreadable list", manifest, `{`, []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"absent list", manifest, "", []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"list without plugins", manifest, `{}`, []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
 		{"no manifest", "", list, []*bool{boolPtr(false)}, []*bool{nil}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, fs := newPluginMock()
 			for _, dir := range []string{filepath.Join(stale, "plugin_a"), filepath.Join(rpm, "plugin_a"), filepath.Join(rpm, "plugin_b"), filepath.Join(rpm, "plugin_c")} {
 				id := strings.TrimPrefix(filepath.Base(dir), "plugin_")
-				fs.addFile(filepath.Join(dir, claudeManifestRel), `{"name":"design-`+id+`"}`)
+				// plugin_c has no plugin.json; the catalog still names it.
+				if id != "c" {
+					fs.addFile(filepath.Join(dir, claudeManifestRel), `{"name":"design-`+id+`"}`)
+				}
 				fs.addFile(filepath.Join(dir, "skills/critique/SKILL.md"), validFrontmatter("critique", "Critique a design"))
 				fs.addFile(filepath.Join(dir, ".mcp.json"), `{"mcpServers":{"figma":{"type":"http","url":"https://mcp.example/figma"}}}`)
 			}
 			if tc.manifest != "" {
 				fs.addFile(filepath.Join(rpm, "manifest.json"), tc.manifest)
 			}
-			fs.addFile(listPath, tc.list)
+			if tc.list != "" {
+				fs.addFile(listPath, tc.list)
+			}
 			fs.addFile(filepath.Join(stale, "manifest.json"), `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`)
 			fs.addFile(filepath.Join(root, "plugin-list/user-1/org-0/plugins.json"), `{"plugins":[]}`)
 			// Anthropic's built-in skills bundle sits beside the account folders and is not an account install.
@@ -4359,7 +4366,11 @@ func TestClaudeDesktopAccountPlugins(t *testing.T) {
 			}
 			for i, p := range c.Plugins {
 				id := string(rune('a' + i))
-				if p.NativeID != "uuid-"+id+"@anthropic-plugin-directory" || p.RemotePluginID != p.NativeID || p.Name != "design-"+id ||
+				name := "design-" + id
+				if id == "c" {
+					name = "plugin_c" // no plugin.json: named by its folder
+				}
+				if p.NativeID != "uuid-"+id+"@anthropic-plugin-directory" || p.RemotePluginID != p.NativeID || p.Name != name ||
 					p.InstallationKind != model.PluginInstallAccount || p.InstallPath != filepath.Join(want, "plugin_"+id) {
 					t.Fatalf("identity: %+v", p)
 				}
