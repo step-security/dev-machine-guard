@@ -11,10 +11,12 @@ import (
 )
 
 // Claude Desktop downloads plugins added on the account into its own data
-// folder, apart from Claude Code:
+// folder, apart from Claude Code. Newer releases keep them under id prefixes,
+// older ones under the session folder:
 //
-//	<root>/local-agent-mode-sessions/<user>/<org>/rpm/<plugin>   plugin files, same format as Claude Code
-//	<root>/local-agent-mode-sessions/<user>/<org>/rpm/manifest.json   catalog identity per plugin folder
+//	<root>/rpm/<user prefix>/<org prefix>/<plugin>   plugin files, same format as Claude Code
+//	<root>/local-agent-mode-sessions/<user>/<org>/rpm/<plugin>   the same, older layout
+//	manifest.json beside the plugin folders   catalog identity per plugin folder
 //	<root>/plugin-list/<user>/<org>/plugins.json   the plugins the app loads, with their enabled state
 //
 // A plugin removed from the account leaves plugins.json at once; its rpm folder
