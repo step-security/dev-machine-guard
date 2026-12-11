@@ -66,15 +66,21 @@ func (s *pluginScan) detectClaudeDesktop() *model.AgentPluginContext {
 	if root == "" {
 		return nil
 	}
+	sessions := filepath.Join(root, claudeDesktopSessions)
 	// The app's own data folder is a targeted read, like its MCP config. The
-	// scan-wide guard refuses all of ~/Library on macOS, so it is set aside for
-	// this context only; the plugin scan runs on one goroutine. Every read goes
+	// scan-wide guard refuses all of ~/Library on macOS, so there it is set
+	// aside for this context only, unless the folder is a link into another
+	// protected place; the plugin scan runs on one goroutine. Every read goes
 	// through a reader confined to the data folder, so a link that leads out of
 	// it is refused.
-	skipper := s.d.skipper
-	s.d.skipper = nil
-	defer func() { s.d.skipper = skipper }()
-	sessions := filepath.Join(root, claudeDesktopSessions)
+	if s.d.exec.GOOS() == model.PlatformDarwin {
+		skipper := s.d.skipper
+		if resolved, err := s.d.exec.EvalSymlinks(root); err == nil && resolved != root && skipper.WithinProtected(resolved) {
+			return s.unresolvedContext(model.AgentClaudeDesktop, root, sessions)
+		}
+		s.d.skipper = nil
+		defer func() { s.d.skipper = skipper }()
+	}
 	gd := s.d.componentReader(root)
 	if state, _, _ := s.stat(gd, root); state != fileDir {
 		if state != fileAbsent {

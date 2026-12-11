@@ -4394,6 +4394,19 @@ func TestClaudeDesktopAccountPlugins(t *testing.T) {
 	}
 }
 
+func TestClaudeDesktopRootLinkedIntoProtectedFolder(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	target := filepath.Join(testHome, "Documents/Claude")
+	fs.addFile(filepath.Join(target, "local-agent-mode-sessions/user-1/org-1/rpm/manifest.json"), `{"plugins":[]}`)
+	fs.addSymlink(root, target)
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).WithSkipper(tcc.New(testHome)).DetectAll(context.Background(), nil, nil))
+	if c == nil || len(c.Errors) != 1 || c.Errors[0].Code != model.AgentScanErrRootUnresolved || len(c.Plugins) != 0 {
+		t.Fatalf("a data folder linked into Documents must not be read: %+v", c)
+	}
+}
+
 func TestClaudeDesktopAbsent(t *testing.T) {
 	for _, goos := range []string{model.PlatformDarwin, model.PlatformLinux} {
 		t.Run(goos, func(t *testing.T) {
