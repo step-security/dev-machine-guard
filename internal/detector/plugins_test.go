@@ -4432,16 +4432,33 @@ func TestClaudeDesktopRootLinkedIntoProtectedFolder(t *testing.T) {
 	}
 }
 
+func TestClaudeDesktopLinux(t *testing.T) {
+	m, fs := newPluginMock()
+	m.SetGOOS(model.PlatformLinux)
+	root := filepath.Join(testHome, ".config/Claude")
+	rpm := filepath.Join(root, "local-agent-mode-sessions/user-1/org-1/rpm")
+	fs.addFile(filepath.Join(rpm, "manifest.json"), `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`)
+	fs.addFile(filepath.Join(rpm, "plugin_a", claudeManifestRel), `{"name":"design"}`)
+	fs.addFile(filepath.Join(root, "plugin-list/user-1/org-1/plugins.json"),
+		fmt.Sprintf(`{"plugins":[{"enabled":true,"installPath":%q}]}`, filepath.Join(rpm, "plugin_a")))
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil))
+	if c == nil || c.ConfigRoot != root || c.InstallationStatus != model.AgentScanStatusComplete || len(c.Plugins) != 1 {
+		t.Fatalf("context: %+v", c)
+	}
+	p := c.Plugins[0]
+	if p.NativeID != "uuid-a@anthropic-plugin-directory" || p.InstallPath != filepath.Join(rpm, "plugin_a") ||
+		deref(p.Installed) != true || deref(p.EffectiveEnabled) != true {
+		t.Fatalf("plugin: %+v installed=%v enabled=%v", p, deref(p.Installed), deref(p.EffectiveEnabled))
+	}
+}
+
 func TestClaudeDesktopAbsent(t *testing.T) {
 	for _, goos := range []string{model.PlatformDarwin, model.PlatformLinux} {
 		t.Run(goos, func(t *testing.T) {
 			m, fs := newPluginMock()
 			m.SetGOOS(goos)
 			fs.addFile(filepath.Join(testHome, ".claude/settings.json"), `{}`)
-			if goos == model.PlatformLinux {
-				// Claude Desktop has no Linux release; a folder there is not read.
-				fs.addFile(filepath.Join(testHome, ".config/Claude/local-agent-mode-sessions/user-1/org-1/rpm/plugin_a", claudeManifestRel), `{"name":"design"}`)
-			}
 			fs.commit()
 			if c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)); c != nil {
 				t.Fatalf("context without Claude Desktop: %+v", c)

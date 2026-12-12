@@ -43,7 +43,6 @@ type claudeDesktopPluginList struct {
 }
 
 // claudeDesktopRoot is the folder that also holds claude_desktop_config.json.
-// The Claude Desktop beta for Linux is not scanned.
 func (s *pluginScan) claudeDesktopRoot() string {
 	switch s.goos {
 	case model.PlatformDarwin:
@@ -51,7 +50,7 @@ func (s *pluginScan) claudeDesktopRoot() string {
 	case model.PlatformWindows:
 		return resolveEnvPath(s.d.exec, "%APPDATA%/Claude")
 	}
-	return ""
+	return filepath.Join(s.home, ".config", "Claude")
 }
 
 // claudeDesktopPlugin is one downloaded plugin folder and what the app's list

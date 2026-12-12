@@ -165,6 +165,43 @@ func TestAgentDetector_ClaudeCowork(t *testing.T) {
 	}
 }
 
+func TestAgentDetector_Linux_ClaudeCowork(t *testing.T) {
+	const claudePath = "/usr/lib/claude-desktop"
+	for _, tc := range []struct {
+		name    string
+		dpkg    bool
+		wantVer string
+	}{
+		{"installed from the .deb", true, "19.9903.1"},
+		{"folder without a dpkg record", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := executor.NewMock()
+			mock.SetGOOS("linux")
+			mock.SetDir(claudePath)
+			if tc.dpkg {
+				mock.SetFile("/var/lib/dpkg/info/claude-desktop.list", []byte("/usr/lib/claude-desktop\n/usr/bin/claude-desktop\n"))
+				mock.SetFile("/var/lib/dpkg/status", []byte("Package: claude-desktop\nStatus: install ok installed\nVersion: 19.9903.1\n"))
+			}
+			var got []model.AITool
+			for _, r := range NewAgentDetector(mock).Detect(t.Context(), nil) {
+				if r.Name == "claude-cowork" {
+					got = append(got, r)
+				}
+			}
+			if tc.wantVer == "" {
+				if len(got) != 0 {
+					t.Fatalf("unexpected agents: %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Version != tc.wantVer || got[0].InstallPath != claudePath {
+				t.Fatalf("got %+v, want %s at %s", got, tc.wantVer, claudePath)
+			}
+		})
+	}
+}
+
 func TestIsCoworkVersion(t *testing.T) {
 	tests := []struct {
 		version string
