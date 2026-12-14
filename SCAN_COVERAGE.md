@@ -323,7 +323,7 @@ Homebrew scanning detects installed formulae and casks with rich metadata. Enabl
 
 | Data           | Source                                          |
 |----------------|-------------------------------------------------|
-| Formulae       | Installed kegs in the Cellar of the `brew` executable's prefix, so formulae whose recipe no longer loads (an untrusted or removed tap) are kept; `brew list --formula --versions` when the Cellar cannot settle the list. Metadata from `brew info --json=v2 --installed`, and from the keg's `INSTALL_RECEIPT.json` when that lacks it |
+| Formulae       | Check the Cellar reported by `brew --cellar` for installed kegs, including formulae whose recipes no longer load. If the command fails, use the launcher prefix. Use `brew list --formula --versions` when the directory listing is incomplete. Read metadata from `brew info --json=v2 --installed` and the selected keg's `INSTALL_RECEIPT.json` as needed. |
 | Casks          | `brew info --json=v2 --installed` (preferred), fallback to `INSTALL_RECEIPT.json` in Caskroom |
 
 **Metadata per package:** name, version, tap (source), description, license, homepage, install time, installed-as-dependency and installed-on-request flags (formulae), deprecated flag, poured-from-bottle flag, auto-updates (casks).

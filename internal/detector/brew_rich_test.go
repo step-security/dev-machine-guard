@@ -192,7 +192,7 @@ func TestParseBrewInfoJSON_InvalidJSON(t *testing.T) {
 
 func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 	mock := executor.NewMock()
-	mock.SetPath("brew", "/opt/homebrew/bin/brew")
+	mock.SetPath("brew", "/usr/local/bin/brew")
 
 	jsonData := `{
 		"formulae": [
@@ -209,12 +209,13 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 				"name": "glib",
 				"tap": "homebrew/core",
 				"linked_keg": null,
-				"installed": [{"version": "2.88.3", "installed_on_request": false}, {"version": "2.90.2", "installed_on_request": false}]
+				"installed": [{"version": "2.88.3", "installed_on_request": false}, {"version": "2.90.2", "installed_on_request": true}]
 			}
 		],
 		"casks": []
 	}`
-	mock.SetCommand(jsonData, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetCommand(jsonData, "", 0, "/usr/local/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetCommand("/opt/homebrew/Cellar\n", "", 0, "/usr/local/bin/brew", "--cellar")
 	// terraform is installed but missing from brew info, as when its tap is untrusted.
 	mock.SetDirEntries("/opt/homebrew/Cellar", []os.DirEntry{
 		executor.MockDirEntry("curl", true), executor.MockDirEntry("glib", true), executor.MockDirEntry("terraform", true),
@@ -243,8 +244,8 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 	if pkgs[0].License != "curl" {
 		t.Errorf("expected license curl, got %s", pkgs[0].License)
 	}
-	if pkgs[1].Version != "2.88.3" {
-		t.Errorf("expected glib at the keg its opt link names, got %s", pkgs[1].Version)
+	if glib := pkgs[1]; glib.Name != "glib" || glib.Version != "2.88.3" || !glib.InstalledAsDependency {
+		t.Errorf("expected glib at its opt-linked dependency keg, got %+v", glib)
 	}
 	if tf := pkgs[2]; tf.Name != "terraform" || tf.Version != "1.12.2" || tf.Tap != "hashicorp/tap" || tf.InstalledOnRequest == nil || !*tf.InstalledOnRequest {
 		t.Errorf("expected terraform recovered from the Cellar with its receipt, got %+v", tf)
