@@ -1,11 +1,16 @@
 package detector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,18 +68,45 @@ func (d *BrewDetector) ListCasks(ctx context.Context) ([]model.BrewPackage, erro
 // listVersions runs `brew list <kind> --versions`. A failed run is an error, so
 // callers can tell it apart from a Homebrew with nothing of that kind installed.
 func (d *BrewDetector) listVersions(ctx context.Context, kind string) ([]model.BrewPackage, error) {
-	brew, err := resolveBrewExecutable(d.exec)
+	stdout, err := d.brewList(ctx, kind)
 	if err != nil {
 		return nil, err
+	}
+	return parseBrewList(stdout), nil
+}
+
+// brewList returns the output of `brew list <kind> --versions`.
+func (d *BrewDetector) brewList(ctx context.Context, kind string) (string, error) {
+	brew, err := resolveBrewExecutable(d.exec)
+	if err != nil {
+		return "", err
 	}
 	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 30*time.Second, brew.command, "list", kind, "--versions")
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if exitCode != 0 {
-		return nil, fmt.Errorf("brew list %s exited with code %d", kind, exitCode)
+		return "", fmt.Errorf("brew list %s exited with code %d", kind, exitCode)
 	}
-	return parseBrewList(stdout), nil
+	return stdout, nil
+}
+
+// addBrewListVersions adds every version on each `brew list --versions` line.
+// The versions on a line come in no reliable order.
+func addBrewListVersions(kegs map[string][]string, stdout string) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		versions := kegs[fields[0]]
+		for _, v := range fields[1:] {
+			if !slices.Contains(versions, v) {
+				versions = append(versions, v)
+			}
+		}
+		kegs[fields[0]] = versions
+	}
 }
 
 // parseBrewList parses "name version" lines from `brew list --versions` output.
@@ -106,50 +138,235 @@ func parseBrewList(stdout string) []model.BrewPackage {
 	return packages
 }
 
-// ListFormulaeRich returns installed formulae with metadata.
-// Uses two sources:
-//  1. brew info --json=v2 for desc/license/homepage (subprocess, but comprehensive)
-//  2. INSTALL_RECEIPT.json from Cellar for tap/install_time/dependency (file read, fast)
+// ListFormulaeRich returns every installed formula once, at one installed
+// version, with metadata.
 //
-// Falls back gracefully: if JSON command fails, reads receipts only.
-// If receipts fail, falls back to basic `brew list --versions`.
-// Returns an error when both brew info and the fallback listing fail.
+// brew info --json=v2 supplies recipe metadata, but it silently drops kegs whose
+// recipe no longer loads (an untrusted or removed tap). The installed kegs come
+// from the Cellar, and `brew list` is the fallback when the Cellar cannot settle
+// the list. When neither settles it, the usable rows come back with an error.
 func (d *BrewDetector) ListFormulaeRich(ctx context.Context) ([]model.BrewPackage, error) {
 	brew, err := resolveBrewExecutable(d.exec)
 	if err != nil {
 		return nil, err
 	}
 
-	// Try brew info --json=v2 first (gets everything in one shot)
 	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 60*time.Second,
 		brew.command, "info", "--json=v2", "--installed", "--formula")
-	infoListed := false
-	if err == nil && exitCode == 0 {
-		pkgs, parseErr := parseBrewInfoJSON(stdout, "formula")
-		if parseErr == nil && len(pkgs) > 0 {
-			d.populateBrewInstallPaths(pkgs, "formula")
-			return pkgs, nil
+	var info brewInfoV2
+	infoOK := err == nil && exitCode == 0 && json.Unmarshal([]byte(stdout), &info) == nil
+	recipes := map[string]brewFormula{}
+	reported := map[string][]string{} // installed versions, oldest first as Homebrew lists them
+	if infoOK {
+		for _, f := range info.Formulae {
+			for _, keg := range f.Installed {
+				reported[f.Name] = append(reported[f.Name], keg.Version)
+			}
+			if reported[f.Name] != nil {
+				recipes[f.Name] = f
+			}
 		}
-		infoListed = parseErr == nil
+	}
+	// Only an empty formulae array shows nothing is installed; {} or null does not.
+	noneReported := infoOK && info.Formulae != nil && len(info.Formulae) == 0
+
+	cellar := launcherCellar(brew.path)
+	disk, settled, err := d.readCellar(cellar, reported)
+	if disk == nil {
+		// A wrapper may run another installation; ask the launcher for its Cellar.
+		if c := d.commandCellar(ctx, brew.command); c != "" && c != cellar {
+			cellar = c
+			disk, settled, err = d.readCellar(cellar, reported)
+		}
+	}
+	complete := settled || (errors.Is(err, fs.ErrNotExist) && noneReported)
+
+	kegs := maps.Clone(reported)
+	maps.Copy(kegs, disk)
+	var listErr error
+	if !complete {
+		var out string
+		if out, listErr = d.brewList(ctx, "--formula"); listErr == nil {
+			addBrewListVersions(kegs, out)
+		}
 	}
 
-	// Fallback: basic list + receipt enrichment
-	pkgs, err := d.ListFormulae(ctx)
-	if err != nil && infoListed {
-		// brew info already reported none installed; `brew list` fails when
-		// the Cellar or Caskroom directory does not exist.
-		return nil, nil
+	var pkgs []model.BrewPackage
+	for _, name := range slices.Sorted(maps.Keys(kegs)) {
+		pkgs = append(pkgs, d.formulaPackage(cellar, name, recipes[name], kegs[name], disk[name]))
 	}
-	if err != nil || len(pkgs) == 0 {
-		return nil, err
+	if listErr != nil {
+		return pkgs, fmt.Errorf("formula listing incomplete: %w", listErr)
 	}
-	d.enrichFromReceipts(pkgs, "formula")
-	d.populateBrewInstallPaths(pkgs, "formula")
 	return pkgs, nil
 }
 
-// ListCasksRich returns installed casks with metadata.
-// Same strategy as ListFormulaeRich.
+// launcherCellar returns <prefix>/Cellar for a launcher at <prefix>/bin/brew.
+// Homebrew derives its prefix the same way, before resolving symlinks: the
+// Linuxbrew launcher links into the repository, not the prefix. Any other
+// location returns "".
+func launcherCellar(brewPath string) string {
+	bin := filepath.Dir(brewPath)
+	if filepath.Base(bin) != "bin" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(bin), "Cellar")
+}
+
+// commandCellar returns the Cellar that `brew --cellar` reports, or "" unless
+// it is a single clean absolute path to a Cellar directory.
+func (d *BrewDetector) commandCellar(ctx context.Context, command string) string {
+	stdout, _, exitCode, err := d.exec.RunWithTimeout(ctx, 10*time.Second, command, "--cellar")
+	cellar := strings.TrimSpace(stdout)
+	if err != nil || exitCode != 0 || strings.ContainsAny(cellar, "\r\n") ||
+		!filepath.IsAbs(cellar) || filepath.Clean(cellar) != cellar || filepath.Base(cellar) != "Cellar" {
+		return ""
+	}
+	return cellar
+}
+
+// readCellar lists the installed kegs of every rack in cellar. It returns nil
+// when cellar is unknown or cannot be listed, and when a readable rack lacks a
+// keg that brew info reported: that Cellar belongs to another installation.
+// settled reports that every rack was read.
+func (d *BrewDetector) readCellar(cellar string, reported map[string][]string) (map[string][]string, bool, error) {
+	if cellar == "" {
+		return nil, false, nil
+	}
+	racks, err := d.exec.ReadDir(cellar)
+	if err != nil {
+		return nil, false, err
+	}
+	disk, unread := map[string][]string{}, map[string]bool{}
+	for _, rack := range racks {
+		name := rack.Name()
+		if !rack.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		kegs, err := d.exec.ReadDir(filepath.Join(cellar, name))
+		if err != nil {
+			unread[name] = true
+			continue
+		}
+		for _, keg := range kegs {
+			if keg.IsDir() && !strings.HasPrefix(keg.Name(), ".") {
+				disk[name] = append(disk[name], keg.Name())
+			}
+		}
+	}
+	for name, versions := range reported {
+		for _, v := range versions {
+			if !unread[name] && !slices.Contains(disk[name], v) {
+				return nil, false, nil
+			}
+		}
+	}
+	return disk, len(unread) == 0, nil
+}
+
+// formulaVersion picks one installed version: the linked keg, then the opt
+// link, then Homebrew's newest listed keg, then a choice that does not depend
+// on listing order. Links are read only for a rack the Cellar listed (onDisk).
+// brew info names the linked keg after the link's target without checking its
+// rack, so a link that can be read replaces that name; the name counts only
+// when the link cannot be read.
+func (d *BrewDetector) formulaVersion(cellar, name string, f brewFormula, kegs, onDisk []string) string {
+	if len(kegs) == 0 {
+		return "unknown"
+	}
+	linked, opt := f.LinkedKeg, ""
+	if len(onDisk) > 0 {
+		prefix, rack := filepath.Dir(cellar), filepath.Join(cellar, name)
+		if v, ok := d.rackLink(filepath.Join(prefix, "var", "homebrew", "linked", name), rack); ok {
+			linked = v
+		}
+		opt, _ = d.rackLink(filepath.Join(prefix, "opt", name), rack)
+	}
+	candidates := []string{linked, opt}
+	for _, keg := range slices.Backward(f.Installed) {
+		candidates = append(candidates, keg.Version)
+	}
+	for _, v := range candidates {
+		if v != "" && slices.Contains(kegs, v) {
+			return v
+		}
+	}
+	return slices.Max(kegs)
+}
+
+// rackLink reads a Homebrew link. ok reports that the link could be read; the
+// version is "" unless the link points directly into rack. The caller still
+// requires an installed keg, so a dangling, stale or other-rack target never
+// counts.
+func (d *BrewDetector) rackLink(link, rack string) (version string, ok bool) {
+	target, ok := linkTarget(d.exec, link)
+	if !ok {
+		return "", false
+	}
+	if filepath.Dir(filepath.Clean(target)) != rack {
+		return "", true
+	}
+	return filepath.Base(target), true
+}
+
+// formulaPackage reports one keg of a formula, with install fields from that
+// keg only. Disk paths are built only from racks and kegs the Cellar listed
+// (onDisk), never from command output.
+func (d *BrewDetector) formulaPackage(cellar, name string, f brewFormula, kegs, onDisk []string) model.BrewPackage {
+	p := model.BrewPackage{
+		Name:        name,
+		Version:     d.formulaVersion(cellar, name, f, kegs, onDisk),
+		Tap:         f.Tap,
+		Description: f.Desc,
+		License:     f.License,
+		Homepage:    f.Homepage,
+		Deprecated:  f.Deprecated,
+	}
+	var r brewReceipt
+	for _, keg := range f.Installed {
+		if keg.Version == p.Version {
+			r = keg
+		}
+	}
+	if slices.Contains(onDisk, p.Version) {
+		p.InstallPath = filepath.Join(cellar, name, p.Version)
+		if r.InstalledOnRequest == nil && r.InstalledAsDependency == nil {
+			if receipt, ok := d.kegReceipt(p.InstallPath); ok {
+				if r.Version == "" { // brew info did not list this keg
+					r = receipt
+				}
+				r.InstalledOnRequest, r.InstalledAsDependency = receipt.InstalledOnRequest, receipt.InstalledAsDependency
+				p.Tap = cmp.Or(p.Tap, receipt.Source.Tap)
+			}
+		}
+	}
+	p.InstallTimeUnix, p.PouredFromBottle = r.Time, r.PouredFromBottle
+	switch {
+	case r.InstalledOnRequest != nil:
+		p.InstalledOnRequest = r.InstalledOnRequest
+	case r.InstalledAsDependency != nil: // older receipts carry only this bit
+		p.InstalledOnRequest = new(!*r.InstalledAsDependency)
+	}
+	p.InstalledAsDependency = p.InstalledOnRequest != nil && !*p.InstalledOnRequest
+	return p
+}
+
+// kegReceipt reads a keg's own INSTALL_RECEIPT.json. A linked receipt could
+// describe another keg, so it is skipped. A missing or invalid receipt leaves
+// the keg without these fields.
+func (d *BrewDetector) kegReceipt(keg string) (brewReceipt, bool) {
+	path := filepath.Join(keg, "INSTALL_RECEIPT.json")
+	var r brewReceipt
+	if _, err := d.exec.Readlink(path); err == nil {
+		return r, false
+	}
+	data, err := d.exec.ReadFile(path)
+	ok := err == nil && json.Unmarshal(data, &r) == nil
+	return r, ok
+}
+
+// ListCasksRich returns installed casks with metadata: brew info --json=v2,
+// with `brew list` and the Caskroom receipts as the fallback.
 func (d *BrewDetector) ListCasksRich(ctx context.Context) ([]model.BrewPackage, error) {
 	brew, err := resolveBrewExecutable(d.exec)
 	if err != nil {
@@ -160,9 +377,9 @@ func (d *BrewDetector) ListCasksRich(ctx context.Context) ([]model.BrewPackage, 
 		brew.command, "info", "--json=v2", "--installed", "--cask")
 	infoListed := false
 	if err == nil && exitCode == 0 {
-		pkgs, parseErr := parseBrewInfoJSON(stdout, "cask")
+		pkgs, parseErr := parseBrewInfoJSON(stdout)
 		if parseErr == nil && len(pkgs) > 0 {
-			d.populateBrewInstallPaths(pkgs, "cask")
+			d.populateBrewInstallPaths(pkgs)
 			return pkgs, nil
 		}
 		infoListed = parseErr == nil
@@ -177,15 +394,13 @@ func (d *BrewDetector) ListCasksRich(ctx context.Context) ([]model.BrewPackage, 
 	if err != nil || len(pkgs) == 0 {
 		return nil, err
 	}
-	d.enrichFromReceipts(pkgs, "cask")
-	d.populateBrewInstallPaths(pkgs, "cask")
+	d.enrichFromReceipts(pkgs)
+	d.populateBrewInstallPaths(pkgs)
 	return pkgs, nil
 }
 
-// populateBrewInstallPaths fills in InstallPath using brew's standard layout.
-// Formula: <prefix>/Cellar/<name>/<version>
-// Cask:    <prefix>/Caskroom/<token>
-func (d *BrewDetector) populateBrewInstallPaths(pkgs []model.BrewPackage, kind string) {
+// populateBrewInstallPaths fills in cask InstallPath as <prefix>/Caskroom/<token>.
+func (d *BrewDetector) populateBrewInstallPaths(pkgs []model.BrewPackage) {
 	prefix := d.brewPrefix()
 	if prefix == "" {
 		return
@@ -194,33 +409,21 @@ func (d *BrewDetector) populateBrewInstallPaths(pkgs []model.BrewPackage, kind s
 		if pkgs[i].InstallPath != "" {
 			continue
 		}
-		if kind == "formula" {
-			pkgs[i].InstallPath = prefix + "/Cellar/" + pkgs[i].Name + "/" + pkgs[i].Version
-		} else {
-			pkgs[i].InstallPath = prefix + "/Caskroom/" + pkgs[i].Name
-		}
+		pkgs[i].InstallPath = prefix + "/Caskroom/" + pkgs[i].Name
 	}
 }
 
-// enrichFromReceipts reads INSTALL_RECEIPT.json from disk and populates
+// enrichFromReceipts reads each cask's INSTALL_RECEIPT.json and populates
 // tap, install time, and dependency status. No subprocess needed.
-func (d *BrewDetector) enrichFromReceipts(pkgs []model.BrewPackage, kind string) {
+func (d *BrewDetector) enrichFromReceipts(pkgs []model.BrewPackage) {
 	prefix := d.brewPrefix()
 	if prefix == "" {
 		return
 	}
 
 	for i := range pkgs {
-		var receiptPath string
-		if kind == "formula" {
-			// /opt/homebrew/Cellar/{name}/{version}/INSTALL_RECEIPT.json
-			receiptPath = prefix + "/Cellar/" + pkgs[i].Name + "/" + pkgs[i].Version + "/INSTALL_RECEIPT.json"
-		} else {
-			// /opt/homebrew/Caskroom/{name}/.metadata/INSTALL_RECEIPT.json
-			receiptPath = prefix + "/Caskroom/" + pkgs[i].Name + "/.metadata/INSTALL_RECEIPT.json"
-		}
-
-		data, err := d.exec.ReadFile(receiptPath)
+		// /opt/homebrew/Caskroom/{name}/.metadata/INSTALL_RECEIPT.json
+		data, err := d.exec.ReadFile(prefix + "/Caskroom/" + pkgs[i].Name + "/.metadata/INSTALL_RECEIPT.json")
 		if err != nil {
 			continue
 		}
@@ -232,7 +435,7 @@ func (d *BrewDetector) enrichFromReceipts(pkgs []model.BrewPackage, kind string)
 
 		pkgs[i].Tap = receipt.Source.Tap
 		pkgs[i].InstallTimeUnix = receipt.Time
-		pkgs[i].InstalledAsDependency = receipt.InstalledAsDependency
+		pkgs[i].InstalledAsDependency = receipt.InstalledAsDependency != nil && *receipt.InstalledAsDependency
 		pkgs[i].PouredFromBottle = receipt.PouredFromBottle
 	}
 }
@@ -413,11 +616,14 @@ func readPackedRef(exec executor.Executor, gitDir, ref string) string {
 	return ""
 }
 
-// brewReceipt represents the INSTALL_RECEIPT.json structure.
+// brewReceipt holds what Homebrew records for one installed keg, in its
+// INSTALL_RECEIPT.json and in each brew info installed[] entry.
 type brewReceipt struct {
-	Time                  int64 `json:"time"`
-	InstalledAsDependency bool  `json:"installed_as_dependency"`
-	PouredFromBottle      bool  `json:"poured_from_bottle"`
+	Version               string `json:"version"` // brew info entries only
+	Time                  int64  `json:"time"`
+	InstalledOnRequest    *bool  `json:"installed_on_request"`
+	InstalledAsDependency *bool  `json:"installed_as_dependency"` // dropped from new receipts in Homebrew 5.1.9
+	PouredFromBottle      bool   `json:"poured_from_bottle"`
 	Source                struct {
 		Tap string `json:"tap"`
 	} `json:"source"`
@@ -436,12 +642,9 @@ type brewFormula struct {
 	License    string `json:"license"`
 	Homepage   string `json:"homepage"`
 	Deprecated bool   `json:"deprecated"`
-	Installed  []struct {
-		Version               string `json:"version"`
-		Time                  int64  `json:"time"`
-		InstalledAsDependency bool   `json:"installed_as_dependency"`
-		PouredFromBottle      bool   `json:"poured_from_bottle"`
-	} `json:"installed"`
+	LinkedKeg  string `json:"linked_keg"`
+	// Installed lists every installed keg, oldest first.
+	Installed []brewReceipt `json:"installed"`
 }
 
 type brewCask struct {
@@ -457,57 +660,34 @@ type brewCask struct {
 	AutoUpdates   bool     `json:"auto_updates"`
 }
 
-// parseBrewInfoJSON parses brew info --json=v2 output into BrewPackages.
-func parseBrewInfoJSON(stdout string, kind string) ([]model.BrewPackage, error) {
+// parseBrewInfoJSON parses the casks in brew info --json=v2 output.
+func parseBrewInfoJSON(stdout string) ([]model.BrewPackage, error) {
 	var info brewInfoV2
 	if err := json.Unmarshal([]byte(stdout), &info); err != nil {
 		return nil, err
 	}
 
 	var packages []model.BrewPackage
-
-	if kind == "formula" {
-		for _, f := range info.Formulae {
-			if len(f.Installed) == 0 {
-				continue
-			}
-			inst := f.Installed[0] // use the first (most recent) installation
-			packages = append(packages, model.BrewPackage{
-				Name:                  f.Name,
-				Version:               inst.Version,
-				Tap:                   f.Tap,
-				Description:           f.Desc,
-				License:               f.License,
-				Homepage:              f.Homepage,
-				InstallTimeUnix:       inst.Time,
-				InstalledAsDependency: inst.InstalledAsDependency,
-				Deprecated:            f.Deprecated,
-				PouredFromBottle:      inst.PouredFromBottle,
-			})
+	for _, c := range info.Casks {
+		version := c.Installed
+		if version == "" {
+			version = c.Version
 		}
-	} else {
-		for _, c := range info.Casks {
-			version := c.Installed
-			if version == "" {
-				version = c.Version
-			}
-			desc := c.Desc
-			if desc == "" && len(c.Name) > 0 {
-				desc = c.Name[0]
-			}
-			packages = append(packages, model.BrewPackage{
-				Name:            c.Token,
-				Version:         version,
-				Tap:             c.Tap,
-				Description:     desc,
-				Homepage:        c.Homepage,
-				InstallTimeUnix: c.InstalledTime,
-				Deprecated:      c.Deprecated,
-				AutoUpdates:     c.AutoUpdates,
-			})
+		desc := c.Desc
+		if desc == "" && len(c.Name) > 0 {
+			desc = c.Name[0]
 		}
+		packages = append(packages, model.BrewPackage{
+			Name:            c.Token,
+			Version:         version,
+			Tap:             c.Tap,
+			Description:     desc,
+			Homepage:        c.Homepage,
+			InstallTimeUnix: c.InstalledTime,
+			Deprecated:      c.Deprecated,
+			AutoUpdates:     c.AutoUpdates,
+		})
 	}
-
 	return packages, nil
 }
 

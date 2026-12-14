@@ -26,8 +26,7 @@ func NewBrewScanner(_ executor.Executor, log *progress.Logger) *BrewScanner {
 }
 
 // FormulaeResult builds a formulae scan result from rich package data.
-// A non-nil listErr marks the scan failed, so the backend keeps the stored
-// packages instead of treating them as removed.
+// A non-nil listErr is logged and recorded on the scan.
 func (s *BrewScanner) FormulaeResult(pkgs []model.BrewPackage, listErr error) model.BrewScanResult {
 	return s.synthesize("formulae", pkgs, listErr)
 }
