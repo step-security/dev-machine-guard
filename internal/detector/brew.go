@@ -170,15 +170,12 @@ func (d *BrewDetector) ListFormulaeRich(ctx context.Context) ([]model.BrewPackag
 	// Only an empty formulae array shows nothing is installed; {} or null does not.
 	noneReported := infoOK && info.Formulae != nil && len(info.Formulae) == 0
 
-	cellar := launcherCellar(brew.path)
-	disk, settled, err := d.readCellar(cellar, reported)
-	if disk == nil {
-		// A wrapper may run another installation; ask the launcher for its Cellar.
-		if c := d.commandCellar(ctx, brew.command); c != "" && c != cellar {
-			cellar = c
-			disk, settled, err = d.readCellar(cellar, reported)
-		}
+	// A wrapper can run a different installation even when it has a Cellar of its own.
+	cellar := d.commandCellar(ctx, brew.command)
+	if cellar == "" {
+		cellar = launcherCellar(brew.path)
 	}
+	disk, settled, err := d.readCellar(cellar, reported)
 	complete := settled || (errors.Is(err, fs.ErrNotExist) && noneReported)
 
 	kegs := maps.Clone(reported)
