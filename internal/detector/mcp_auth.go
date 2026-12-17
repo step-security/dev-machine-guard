@@ -226,7 +226,7 @@ func mcpDeclarations(source, configPath string, content []byte) []mcpDecl {
 		data = stripJSONCComments(data)
 	}
 	bare := source == "copilot_project" || isCopilotProjectMCP(configPath)
-	if bare || source == model.AgentCopilot || isOpenCodeConfigPath(configPath) {
+	if bare || source == "kiro" || source == model.AgentCopilot || isOpenCodeConfigPath(configPath) {
 		standard, err := hujson.Standardize(data)
 		if err != nil {
 			return nil

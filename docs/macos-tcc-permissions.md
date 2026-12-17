@@ -27,6 +27,14 @@ Disk Access via an MDM-pushed PPPC profile (recommended) or via System
 Settings on each machine, then flip the `include_tcc_protected` config
 to `true`.
 
+The package scanners for Go, Cargo, Composer, NuGet, Ruby, Conda,
+Maven and Gradle, Swift and Nix follow the same setting with one
+difference. With `include_tcc_protected: true` they walk `~/Desktop`,
+`~/Documents`, `~/Downloads` and `~/Public`, but they keep skipping
+`~/Library`, `~/.Trash`, `~/Pictures`, `~/Movies` and `~/Music`. Those
+folders do not hold projects, and walking them would use up the
+scan's limits.
+
 ### What gets skipped
 
 The skip list is hard-coded against the well-known TCC categories on
@@ -60,6 +68,14 @@ keep working unchanged.
 If a search dir is explicitly named (`--search-dirs ~/Documents`) the
 walk root itself is honored — the skip only applies to TCC paths
 encountered as descendants of the walked root.
+
+The package scanners for Go, Cargo, Composer, NuGet, Ruby, Conda,
+Maven and Gradle, and Swift also honor a search directory inside a
+protected folder. When it is given as an absolute path (for example
+`/Users/alice/Documents/code`), it is scanned for the whole run, even
+without `include_tcc_protected`. The folders above it are opened only
+to reach it, and its siblings (`/Users/alice/Documents/other`) stay
+skipped. A search directory on a skipped network volume stays skipped.
 
 ### What is NOT skipped by default — network volumes
 
@@ -449,7 +465,9 @@ A fleet rollout that scans TCC paths typically looks like:
      mechanism).
 
 After the next periodic fire, the agent runs with full coverage and no
-popups.
+popups. The package scanners for Go, Cargo, Composer, NuGet, Ruby,
+Conda, Maven and Gradle, Swift and Nix still skip `~/Library`,
+`~/.Trash`, `~/Pictures`, `~/Movies` and `~/Music`.
 
 A fleet that **can't** move off the per-user install path runs the same
 sequence without steps 1–2 and adds `"include_network_volumes": false`

@@ -32,6 +32,7 @@ var phaseBudgets = map[string]time.Duration{
 	"ai_tools_scan":      5 * time.Minute,
 	"mcp_config_scan":    1 * time.Minute,
 	"agent_skills_scan":  2 * time.Minute, // detector self-caps at 60s; headroom for lock parsing
+	"agent_config_scan":  time.Minute,     // detector self-caps at 30s
 	"agent_plugins_scan": 2 * time.Minute,
 	"credentials_scan":   1 * time.Minute, // fixed-path reads plus one bounded child process
 	// Detector self-caps at 60s; headroom for profiles whose preference files
@@ -108,6 +109,12 @@ func startPhase(parent context.Context, tracker *PhaseTracker, name string) (con
 //	postPhase()
 func endPhase(phaseCtx context.Context, cancel context.CancelFunc,
 	tracker *PhaseTracker, log *progress.Logger, name string) {
+	// Read the outcome before cancel() below sets an error on every phase:
+	// a phase stopped by its budget, the scan deadline or a signal may hold
+	// partial results, so a checkpoint must not list it as complete.
+	if phaseCtx.Err() != nil {
+		tracker.markInterrupted(name)
+	}
 	if phaseCtx.Err() == context.DeadlineExceeded {
 		// Only reachable when the phase had a deadline, so hasDeadline is true
 		// and budget is the real value used to set the timeout.
@@ -120,5 +127,8 @@ func endPhase(phaseCtx context.Context, cancel context.CancelFunc,
 	if pc, finished := tracker.Finish(); finished && pc.SleptMs > 0 {
 		log.Progress("system slept about %s during phase %s; reported durations exclude sleep",
 			(time.Duration(pc.SleptMs) * time.Millisecond).Round(time.Second), name)
+	}
+	if afterPhaseHook != nil {
+		afterPhaseHook(name)
 	}
 }

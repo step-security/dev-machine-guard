@@ -431,7 +431,7 @@ func TestGoScanner_Fixture(t *testing.T) {
 	home := goTestHome(t)
 	goTestFixture(t, home)
 	s := goTestScanner(t, nil)
-	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	goCheckIntegrity(t, inv)
 
 	app := filepath.Join(home, "code", "app")
@@ -649,6 +649,9 @@ func TestGoScanner_Fixture(t *testing.T) {
 			model.GoReasonBuildInfoUnusable, model.GoReasonExtractionIncomplete, model.GoReasonOutsideApprovedRoots,
 			model.GoReasonParseError, model.GoReasonUnsupportedEntry,
 		}
+		if runtime.GOOS == model.PlatformDarwin { // the walk skips the protected Documents folder
+			want = slices.Insert(want, 4, model.GoReasonSkippedProtected)
+		}
 		if !slices.Equal(inv.Reasons, want) {
 			t.Errorf("inventory reasons = %v, want %v", inv.Reasons, want)
 		}
@@ -658,7 +661,7 @@ func TestGoScanner_Fixture(t *testing.T) {
 	})
 
 	t.Run("deterministic", func(t *testing.T) {
-		inv2, audit2 := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+		inv2, audit2 := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 		if a, b := goScanJSON(t, inv, audit), goScanJSON(t, inv2, audit2); !bytes.Equal(a, b) {
 			t.Errorf("second scan differs:\n%s\n%s", a, b)
 		}
@@ -668,7 +671,7 @@ func TestGoScanner_Fixture(t *testing.T) {
 func TestGoScanner_CompleteJSON(t *testing.T) {
 	home := goTestHome(t)
 	goWrite(t, filepath.Join(home, "app", "go.mod"), "module example.com/app\n", 0o644)
-	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	goStatusOf(t, inv.Status, model.GoStatusComplete, "inventory status")
 	raw, err := json.Marshal(inv.Reasons)
 	if err != nil {
@@ -693,7 +696,7 @@ func TestGoScanner_Declines(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// A bare Mock fails every file read, so any access would surface as a reason.
-			inv, audit := NewGoScanner(executor.NewMock(), progress.NewNoop()).Scan(context.Background(), tc.target, []string{home}, nil)
+			inv, audit := NewGoScanner(executor.NewMock(), progress.NewNoop()).Scan(context.Background(), tc.target, []string{home}, nil, nil)
 			if inv.Status != model.GoStatusPartial || !slices.Equal(inv.Reasons, []string{model.GoReasonUserUnresolved}) || len(inv.Sources) != 0 {
 				t.Errorf("inventory = %+v, want user_unresolved envelope", inv)
 			}
@@ -710,7 +713,7 @@ func TestGoScanner_Roots(t *testing.T) {
 	goWrite(t, filepath.Join(code, "p", "go.mod"), "module example.com/p\n", 0o644)
 	private := filepath.Join(home, "private")
 	s := goTestScanner(t, nil)
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 				if p == private || goPathWithin(p, private) {
 					return model.GoReasonSkippedProtected
@@ -721,7 +724,7 @@ func TestGoScanner_Roots(t *testing.T) {
 			}
 	}
 	inv, _ := s.Scan(context.Background(), goTestTarget(home),
-		[]string{"", home, code, code + string(filepath.Separator), filepath.Join(home, "missing"), private}, nil)
+		[]string{"", home, code, code + string(filepath.Separator), filepath.Join(home, "missing"), private}, nil, nil)
 	goCheckIntegrity(t, inv)
 
 	if !slices.Contains(inv.Reasons, model.GoReasonPathUnresolved) {
@@ -750,7 +753,7 @@ func TestGoScanner_Roots(t *testing.T) {
 	// An explicitly configured relative root is normalized before any
 	// containment check, the way --search-dirs code would be.
 	t.Chdir(home)
-	inv, _ = s.Scan(context.Background(), goTestTarget(home), []string{"code"}, nil)
+	inv, _ = s.Scan(context.Background(), goTestTarget(home), []string{"code"}, nil, nil)
 	root := goMustSource(t, inv, model.GoSourceProjectSearchRoot, code)
 	goStatusOf(t, root.Status, model.GoStatusComplete, "relative root status")
 	m = goMustSource(t, inv, model.GoSourceProjectManifest, filepath.Join(code, "p", "go.mod"))
@@ -771,7 +774,7 @@ func TestGoScanner_Limits(t *testing.T) {
 			goMkdir(t, filepath.Join(home, "code", d))
 		}
 		goLimit(t, &maxGoWalkEntries, 2)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil, nil)
 		src := goMustSource(t, inv, model.GoSourceProjectSearchRoot, filepath.Join(home, "code"))
 		goStatusOf(t, src.Status, model.GoStatusPartial, "entry-capped root")
 		if !slices.Contains(src.Reasons, model.GoReasonEntryLimit) {
@@ -783,7 +786,7 @@ func TestGoScanner_Limits(t *testing.T) {
 		deep := filepath.Join(home, "code", "a", "b", "go.mod")
 		goWrite(t, deep, "module example.com/b\n", 0o644)
 		goLimit(t, &maxGoWalkDepth, 1)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil, nil)
 		src := goMustSource(t, inv, model.GoSourceProjectSearchRoot, filepath.Join(home, "code"))
 		if !slices.Contains(src.Reasons, model.GoReasonDepthLimit) || goFindProject(inv, deep) != nil {
 			t.Errorf("depth-capped root = %+v, projects = %d", src, len(inv.Projects))
@@ -794,7 +797,7 @@ func TestGoScanner_Limits(t *testing.T) {
 		big := filepath.Join(home, "code", "big", "go.mod")
 		goWrite(t, big, "module example.com/big\n\nrequire (\n\texample.com/a v1.0.0\n\texample.com/b v1.0.0\n)\n", 0o644)
 		goLimit(t, &maxGoRecords, 2)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil, nil)
 		src := goMustSource(t, inv, model.GoSourceProjectManifest, big)
 		if len(inv.Projects) != 0 || !slices.Contains(src.Reasons, model.GoReasonRecordLimit) || inv.Status != model.GoStatusPartial {
 			t.Errorf("record-capped: projects=%d source=%+v status=%s", len(inv.Projects), src, inv.Status)
@@ -808,7 +811,7 @@ func TestGoScanner_Limits(t *testing.T) {
 			goWrite(t, filepath.Join(code, d, "go.sum"), "", 0o644)
 		}
 		goLimit(t, &maxGoRecords, 2)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{code}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
 		// Sources are records too: the budget stops collection, not just output.
 		if len(inv.Sources) > 2 {
 			t.Errorf("sources = %d, want at most 2", len(inv.Sources))
@@ -821,7 +824,7 @@ func TestGoScanner_Limits(t *testing.T) {
 	t.Run("output", func(t *testing.T) {
 		home := goTestHome(t)
 		goLimit(t, &maxGoOutputBytes, 10)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 		if inv.Status != model.GoStatusPartial || !slices.Equal(inv.Reasons, []string{model.GoReasonOutputSizeLimit}) || len(inv.Sources) != 0 {
 			t.Errorf("oversize inventory = %+v, want output_size_limit envelope", inv)
 		}
@@ -830,7 +833,7 @@ func TestGoScanner_Limits(t *testing.T) {
 		home := goTestHome(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		inv, _ := goTestScanner(t, nil).Scan(ctx, goTestTarget(home), []string{home}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(ctx, goTestTarget(home), []string{home}, nil, nil)
 		if inv.Status != model.GoStatusPartial || !slices.Contains(inv.Reasons, model.GoReasonDeadlineExceeded) {
 			t.Errorf("cancelled scan = %s %v, want partial deadline_exceeded", inv.Status, inv.Reasons)
 		}
@@ -860,10 +863,25 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 	}
 	mount := filepath.Join(code, "mnt")
 	goWrite(t, filepath.Join(mount, "go.mod"), "module example.com/mnt\n", 0o644)
+	share := filepath.Join(home, "share") // a configured root on a skipped mount
+	// The toolchain go.env links onto the mount; the config audit keeps its own reason.
+	userEnv := filepath.Join(home, ".config", "go", "env")
+	if runtime.GOOS == model.PlatformDarwin {
+		userEnv = filepath.Join(home, "Library", "Application Support", "go", "env")
+	}
+	goroot := filepath.Join(home, "sdk")
+	goWrite(t, userEnv, "GOROOT="+goroot+"\n", 0o644)
+	goWrite(t, filepath.Join(mount, "go.env"), "GOTOOLCHAIN=local\n", 0o644)
+	goMkdir(t, goroot)
+	if err := os.Symlink(filepath.Join(mount, "go.env"), filepath.Join(goroot, "go.env")); err != nil {
+		t.Fatal(err)
+	}
 
 	s := goTestScanner(t, nil)
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
-		volume := func(p string) bool { return p == mount || goPathWithin(p, mount) }
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
+		volume := func(p string) bool {
+			return p == mount || goPathWithin(p, mount) || p == share || goPathWithin(p, share)
+		}
 		return func(p string) string {
 			if volume(p) {
 				return model.GoReasonSkippedProtected
@@ -871,7 +889,7 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 			return ""
 		}, volume
 	}
-	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil)
+	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{code, share}, nil, nil)
 	goCheckIntegrity(t, inv)
 
 	if len(inv.Projects) != 0 {
@@ -884,8 +902,48 @@ func TestGoScanner_WalkBoundaries(t *testing.T) {
 	}
 	root := goMustSource(t, inv, model.GoSourceProjectSearchRoot, code)
 	goStatusOf(t, root.Status, model.GoStatusPartial, "root with excluded mount")
-	if !slices.Contains(root.Reasons, model.GoReasonSkippedProtected) {
-		t.Errorf("root reasons = %v, want skipped_protected for the volume", root.Reasons)
+	if !slices.Contains(root.Reasons, model.GoReasonRefusedNetworkVolume) {
+		t.Errorf("root reasons = %v, want refused_network_volume for the volume", root.Reasons)
+	}
+	mounted := goMustSource(t, inv, model.GoSourceProjectSearchRoot, share)
+	if mounted.Status != model.GoStatusSkipped || !slices.Equal(mounted.Reasons, []string{model.GoReasonRefusedNetworkVolume}) {
+		t.Errorf("mounted root = %s %v, want skipped with refused_network_volume", mounted.Status, mounted.Reasons)
+	}
+	i := slices.IndexFunc(audit.Files, func(f model.GoConfigFile) bool { return f.Scope == model.GoConfigScopeToolchain })
+	if i < 0 || audit.Files[i].Status != model.GoConfigSkippedProtected || !slices.Equal(audit.Files[i].Reasons, []string{model.GoReasonSkippedProtected}) {
+		t.Errorf("audit files = %+v, want the toolchain go.env on a mount skipped_protected", audit.Files)
+	}
+}
+
+func TestGoScanner_ProtectedFolderReportedOnce(t *testing.T) {
+	home := goTestHome(t)
+	code := filepath.Join(home, "code")
+	private := filepath.Join(code, "private")
+	goWrite(t, filepath.Join(private, "go.mod"), "module example.com/private\n", 0o644)
+	goWrite(t, filepath.Join(code, "app", "go.mod"), "module example.com/app\n", 0o644)
+
+	s := goTestScanner(t, nil)
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
+		return func(p string) string {
+			if p == private || goPathWithin(p, private) {
+				return model.GoReasonSkippedProtected
+			}
+			return ""
+		}, func(string) bool { return false }
+	}
+	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+	goCheckIntegrity(t, inv)
+
+	if goFindProject(inv, filepath.Join(code, "app", "go.mod")) == nil || goFindProject(inv, filepath.Join(private, "go.mod")) != nil {
+		t.Errorf("projects = %+v, want app only", inv.Projects)
+	}
+	goStatusOf(t, inv.Status, model.GoStatusPartial, "inventory status")
+	if !slices.Contains(inv.Reasons, model.GoReasonSkippedProtected) {
+		t.Errorf("inventory reasons = %v, want skipped_protected", inv.Reasons)
+	}
+	root := goMustSource(t, inv, model.GoSourceProjectSearchRoot, code)
+	if root.Status != model.GoStatusComplete || len(root.Reasons) != 0 {
+		t.Errorf("root = %s %v, want complete with no reasons", root.Status, root.Reasons)
 	}
 }
 
@@ -896,7 +954,7 @@ func TestGoScanner_Redirects(t *testing.T) {
 	t.Run("relative GOBIN", func(t *testing.T) {
 		home := goTestHome(t)
 		t.Setenv("GOBIN", "bin")
-		inv, _ := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, _ := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		for _, src := range inv.Sources {
 			if src.Kind == model.GoSourceBinRoot {
 				t.Errorf("relative GOBIN produced bin root %s", src.Path)
@@ -909,7 +967,7 @@ func TestGoScanner_Redirects(t *testing.T) {
 	t.Run("unverified process env ignored", func(t *testing.T) {
 		home := goTestHome(t)
 		t.Setenv("GOBIN", filepath.Join(home, "elsewhere"))
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		goMustSource(t, inv, model.GoSourceBinRoot, filepath.Join(home, "go", "bin"))
 	})
 	t.Run("GOPATH link outside scope", func(t *testing.T) {
@@ -920,7 +978,7 @@ func TestGoScanner_Redirects(t *testing.T) {
 		if err := os.Symlink(other, filepath.Join(home, "go")); err != nil {
 			t.Fatal(err)
 		}
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		for _, kind := range []string{model.GoSourceBinRoot, model.GoSourceCacheRoot} {
 			src := goMustSource(t, inv, kind, filepath.Join(home, "go", map[string]string{model.GoSourceBinRoot: "bin", model.GoSourceCacheRoot: filepath.Join("pkg", "mod")}[kind]))
 			goStatusOf(t, src.Status, model.GoStatusSkipped, kind+" status")
@@ -949,7 +1007,7 @@ func TestGoScanner_ChecksumEdges(t *testing.T) {
 	s := goTestScanner(t, nil)
 	scan := func() *model.GoProject {
 		t.Helper()
-		inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil)
+		inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
 		p := goFindProject(inv, manifest)
 		if p == nil {
 			t.Fatal("project missing")
@@ -1020,7 +1078,7 @@ func TestGoScanner_VerifiedEnvNoSecrets(t *testing.T) {
 	stderr := os.Stderr
 	os.Stderr = w
 	s := NewGoScanner(&goTrap{Executor: executor.NewReal(), t: t, current: &user.User{Uid: "1000"}}, progress.NewLogger(progress.LevelDebug))
-	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, audit := s.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	os.Stderr = stderr
 	_ = w.Close()
 	logs, _ := io.ReadAll(r)
@@ -1068,7 +1126,7 @@ func TestGoScanner_CacheMarkerUnreadable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(vDir, 0o755) })
 
-	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil)
+	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 	src := goMustSource(t, inv, model.GoSourceCacheRoot, cache)
 	if src.Status != model.GoStatusPartial || !slices.Contains(src.Reasons, model.GoReasonPermissionDenied) {
 		t.Errorf("cache root = %s %v, want partial permission_denied", src.Status, src.Reasons)
@@ -1091,7 +1149,7 @@ func TestGoScanner_BinOversize(t *testing.T) {
 	bin := filepath.Join(home, "go", "bin")
 	goWrite(t, filepath.Join(bin, "big"), "#!/bin/sh\n"+strings.Repeat("#", 64)+"\n", 0o755)
 	goLimit(t, &maxGoBinaryBytes, 16)
-	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil)
+	inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 	b := goMustSource(t, inv, model.GoSourceBinary, filepath.Join(bin, "big"))
 	if b.Status != model.GoStatusPartial || !slices.Equal(b.Reasons, []string{model.GoReasonSizeLimit}) || len(inv.InstalledTools) != 0 {
 		t.Errorf("oversized binary = %+v, tools = %d", b, len(inv.InstalledTools))
@@ -1147,7 +1205,7 @@ func TestGoScanner_CacheCoverage(t *testing.T) {
 			if tc.entryCap > 0 {
 				goLimit(t, &maxGoZipEntries, tc.entryCap)
 			}
-			inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			src := goMustSource(t, inv, model.GoSourceCacheRoot, cache)
 			if !slices.Equal(src.Reasons, tc.reasons) {
 				t.Errorf("cache root reasons = %v, want %v", src.Reasons, tc.reasons)
@@ -1199,7 +1257,7 @@ func TestGoScanner_VendorUnreadable(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = os.Chmod(denied, 0o755) })
 			}
-			inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+			inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 			src := goMustSource(t, inv, model.GoSourceVendorRoot, filepath.Join(app, "vendor"))
 			goStatusOf(t, src.Status, tc.wantStatus, "vendor root status")
 			if tc.deny && !slices.Equal(src.Reasons, []string{model.GoReasonPermissionDenied}) {
@@ -1235,7 +1293,7 @@ func TestGoScanner_QuotedModfile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GOFLAGS", tc.flags)
-			inv, _ := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+			inv, _ := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 			goCheckIntegrity(t, inv)
 			p := goFindProject(inv, alt)
 			if (p != nil) != tc.found {
@@ -1259,7 +1317,7 @@ func TestGoScanner_PathCase(t *testing.T) {
 		ws := filepath.Join(home, "code", "ws")
 		goWrite(t, filepath.Join(ws, "go.work"), "go 1.24\n\nuse ./APP\n", 0o644)
 		goWrite(t, filepath.Join(ws, "app", "go.mod"), "module example.com/App\n", 0o644)
-		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil)
+		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "code")}, nil, nil)
 		app := goFindProject(inv, filepath.Join(ws, "app", "go.mod"))
 		if len(inv.Workspaces) != 1 || len(inv.Workspaces[0].Members) != 1 || app == nil {
 			t.Fatalf("workspaces = %+v, app = %v", inv.Workspaces, app)
@@ -1280,7 +1338,7 @@ func TestGoScanner_PathCase(t *testing.T) {
 		home := goTestHome(t)
 		goMkdir(t, filepath.Join(home, "code"))
 		inv, _ := goTestScanner(t, nil).Scan(context.Background(), goTestTarget(home),
-			[]string{filepath.Join(home, "code"), filepath.Join(home, "CODE")}, nil)
+			[]string{filepath.Join(home, "code"), filepath.Join(home, "CODE")}, nil, nil)
 		roots, want := 0, 2
 		if folds {
 			want = 1
@@ -1299,7 +1357,7 @@ func TestGoScanner_PathCase(t *testing.T) {
 func TestGoScanner_UnknownRedirectAbsentRoots(t *testing.T) {
 	home := goTestHome(t)
 	t.Setenv("GOENV", "relative.env")
-	inv, audit := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), nil, nil)
+	inv, audit := goTestScanner(t, &user.User{Uid: "1000"}).Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 	if audit.Status != model.GoStatusPartial || inv.Status != model.GoStatusPartial || !slices.Contains(inv.Reasons, model.GoReasonRootRedirectUnknown) {
 		t.Errorf("audit=%s, inventory=%s %v, want partial root_redirect_unknown", audit.Status, inv.Status, inv.Reasons)
 	}

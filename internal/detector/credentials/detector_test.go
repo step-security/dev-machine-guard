@@ -499,6 +499,11 @@ func TestDetect_InventoriesTheKnownLocations(t *testing.T) {
 			if got.Kinds == nil || *got.Kinds != (model.CredentialKinds{APIKey: got.Count}) {
 				t.Errorf("%s: API fixture kinds = %+v", id, got.Kinds)
 			}
+		} else if id == sourceGitHubCLIHosts {
+			// The fixture's token has no GitHub token's shape.
+			if got.Kinds == nil || *got.Kinds != (model.CredentialKinds{Other: 1}) {
+				t.Errorf("%s: kinds = %+v", id, got.Kinds)
+			}
 		} else if got.Kinds != nil {
 			t.Errorf("%s: existing and MCP sources must omit kinds", id)
 		}
@@ -527,16 +532,15 @@ func TestDetect_InventoriesTheKnownLocations(t *testing.T) {
 func TestDetect_ReportsOnlyMaterial(t *testing.T) {
 	home := testHome(t)
 	writeTree(t, home, map[string]string{
-		".gitconfig":           "[credential]\n\thelper = store\n",
-		".aws/config":          "[profile work]\nsso_start_url = https://example.awsapps.com/start\nsso_account_id = 123456789012\n",
-		".aws/credentials":     "[default]\naws_access_key_id = AKIAEXAMPLE\n",
-		".docker/config.json":  `{"credsStore":"desktop","credHelpers":{"registry.example.invalid":"ecr-login"}}`,
-		".kube/config":         "users:\n  - name: dev\n    user:\n      exec:\n        command: aws\n",
-		".config/gh/hosts.yml": "example.invalid:\n    user: a-user\n    git_protocol: ssh\n",
-		".npmrc":               "//registry.example.invalid/:_authToken=${NPM_TOKEN}\n",
-		".git-credentials":     "https://a-user@example.invalid\n",
-		".vault-token":         "${VAULT_TOKEN}\n",
-		".ssh/id_ed25519.pub":  sshPublicKeyLine() + "\n",
+		".gitconfig":          "[credential]\n\thelper = store\n",
+		".aws/config":         "[profile work]\nsso_start_url = https://example.awsapps.com/start\nsso_account_id = 123456789012\n",
+		".aws/credentials":    "[default]\naws_access_key_id = AKIAEXAMPLE\n",
+		".docker/config.json": `{"credsStore":"desktop","credHelpers":{"registry.example.invalid":"ecr-login"}}`,
+		".kube/config":        "users:\n  - name: dev\n    user:\n      exec:\n        command: aws\n",
+		".npmrc":              "//registry.example.invalid/:_authToken=${NPM_TOKEN}\n",
+		".git-credentials":    "https://a-user@example.invalid\n",
+		".vault-token":        "${VAULT_TOKEN}\n",
+		".ssh/id_ed25519.pub": sshPublicKeyLine() + "\n",
 	})
 
 	info := detect(t, home)
@@ -582,6 +586,11 @@ func TestDetect_AsksNoToolAboutItsCredentials(t *testing.T) {
 // file is the case worth naming: its whole contents are the credential and this
 // build now opens it, so the canary is in the read buffer by construction.
 func TestDetect_NeverEmitsCredentialMaterial(t *testing.T) {
+	// A second account's expiring login, whose access token is the one value
+	// here with a fragment.
+	ghAccess := "gho_" + strings.Repeat("c", 32) + "9012"
+	ghRefresh := "ghr_" + strings.Repeat("d", 72)
+	gh := ghBody + "    users:\n        a-user:\n            oauth_token: " + canary + "\n        b-user:\n            refreshable_oauth_token:\n                access_token: " + ghAccess + "\n                refresh_token: " + ghRefresh + "\n"
 	home := testHome(t)
 	writeTree(t, home, map[string]string{
 		".aws/credentials":                     "[default]\naws_access_key_id = AKIA" + canary + "\naws_secret_access_key = " + canary + "\n",
@@ -591,22 +600,29 @@ func TestDetect_NeverEmitsCredentialMaterial(t *testing.T) {
 		".kube/config":                         kubeBody,
 		".vault-token":                         canary,
 		".ssh/id_ed25519":                      string(opensshKey("none", "none", "ssh-ed25519")),
-		".config/gh/hosts.yml":                 ghBody,
+		".config/gh/hosts.yml":                 gh,
+		"AppData/Roaming/GitHub CLI/hosts.yml": gh,
 		insomniaRel("insomnia.Request.db"):     insomniaBody,
 		insomniaRel("insomnia.Environment.db"): `{"_id":"env_1","type":"Environment","data":{"token":"` + canary + `"},"kvPairData":[{"name":"` + canary + `","value":"` + canary + `","type":"secret"}]}` + "\n",
 	})
 
-	info := New(newMock(t, home)).withEnv(staticEnv(nil)).Detect(context.Background())
+	info := New(newMock(t, home)).withEnv(staticEnv(nil)).WithKeyFragments(true).Detect(context.Background())
 
 	payload, err := json.Marshal(info)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if strings.Contains(string(payload), canary) {
-		t.Errorf("payload carries credential material: %s", payload)
+	// No fragment is taken from a refresh token, so not even its prefix is here.
+	for _, material := range []string{canary, ghAccess, "ghr_"} {
+		if strings.Contains(string(payload), material) {
+			t.Errorf("payload carries credential material: %s", payload)
+		}
+	}
+	if finding, ok := findingFor(info, sourceGitHubCLIHosts); !ok || len(finding.KeyFragments) != 1 {
+		t.Errorf("the GitHub CLI finding must carry the access token's fragment: %+v", finding)
 	}
 	// Account and host names are read to iterate entries and never stored.
-	for _, named := range []string{"a-user", "example.invalid"} {
+	for _, named := range []string{"a-user", "b-user", "example.invalid"} {
 		if strings.Contains(string(payload), named) {
 			t.Errorf("payload names %q: %s", named, payload)
 		}
@@ -713,6 +729,15 @@ func TestDetect_Findings(t *testing.T) {
 			tree:     map[string]string{"gh-dir/hosts.yml": ghBody, "cfg/gh/hosts.yml": ghBody},
 			env:      map[string]string{"GH_CONFIG_DIR": "{home}/gh-dir", "XDG_CONFIG_HOME": "{home}/cfg"},
 			want:     obsPlain(1),
+			location: "$HOME/gh-dir/hosts.yml",
+		},
+		// An account declared with its token in a store is the tool's file, so the
+		// file it would have fallen back to is not read.
+		{
+			name: "a declared account ends the search", source: sourceGitHubCLIHosts,
+			tree:     map[string]string{"gh-dir/hosts.yml": "example.invalid:\n    user: a-user\n    git_protocol: ssh\n", ".config/gh/hosts.yml": ghBody, "AppData/Roaming/GitHub CLI/hosts.yml": ghBody},
+			env:      map[string]string{"GH_CONFIG_DIR": "{home}/gh-dir"},
+			want:     obsProt(1),
 			location: "$HOME/gh-dir/hosts.yml",
 		},
 		// The family that does honour the configuration variable. Its default is not

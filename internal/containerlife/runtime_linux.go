@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,73 @@ type runtime struct {
 	client      *http.Client
 	metadata    *model.ContainerMetadata
 	logMu       sync.Mutex
+	// idMu guards the scan identity (state.DeviceID, state.StartID,
+	// partialUploads and runStarted) between the worker loop, the only writer, and the scan
+	// goroutine. The loop reads them without the lock.
+	idMu sync.RWMutex
+	// partialUploads records whether the accepted start of the current run
+	// returned model.CapabilityPartialUploads. Not persisted: every worker
+	// start asks the backend again, and a re-enrolment clears it until its own
+	// start is accepted.
+	partialUploads bool
+	// runStarted records that the backend accepted the current run's start.
+	// No scan is launched before it, so a scan always knows the capability.
+	runStarted bool
+	// startAccepted wakes the scan loop when a start is accepted, so a scan under
+	// a re-enrolled identity does not wait for the next scan interval. One slot,
+	// sent without blocking; made by run before the first start.
+	startAccepted chan struct{}
+	// Worker loop bookkeeping. Only the loop goroutine touches these.
+	heartbeatEvery  time.Duration // zero means 30s
+	saveFailed      bool
+	staleGeneration int64
+	staleAt         []time.Time // clone evidence inside the window, oldest first
+}
+
+const (
+	// staleLimit is how many rejections that show a competing writer mark the
+	// identity as cloned, when they fall inside staleWindow heartbeat intervals.
+	staleLimit  = 3
+	staleWindow = 10
+)
+
+// staleRejection is a heartbeat or stop that the backend refused, with what it
+// held at the time. The backend answers accepted:false with its current row,
+// so the rejection says who moved the lifecycle past us.
+type staleRejection struct {
+	generation, sequence int64 // what this worker sent
+	retry                bool  // answered a retry of the same request, not its first attempt
+	current              model.ContainerLifecycle
+}
+
+func (e *staleRejection) Error() string {
+	return fmt.Sprintf("lifecycle event rejected as stale (sent generation %d sequence %d, backend holds generation %d sequence %d status %q)", e.generation, e.sequence, e.current.Generation, e.current.Sequence, e.current.Status)
+}
+
+// competingWriter reports whether the rejection is evidence of a second live
+// worker. The backend must hold an active run that has moved past us:
+//   - a newer generation: a newcomer sharing our device ID started, and our own
+//     retries cannot produce that;
+//   - the same generation with a sequence beyond the one we sent;
+//   - the same generation with the very sequence we sent, but only on the first
+//     attempt. A retry whose first attempt landed with its response lost is
+//     answered with our own sequence, so equality proves nothing there. Every
+//     tick sends a new sequence, so on a first attempt it cannot be our echo.
+//
+// A stopped or offline run is not counted.
+func (e *staleRejection) competingWriter() bool {
+	if e.current.Status != "active" {
+		return false
+	}
+	switch {
+	case e.current.Generation > e.generation:
+		return true
+	case e.current.Generation == e.generation && e.retry:
+		return e.current.Sequence > e.sequence
+	case e.current.Generation == e.generation:
+		return e.current.Sequence >= e.sequence
+	}
+	return false
 }
 
 func Run(args []string) error {
@@ -57,7 +126,7 @@ func Run(args []string) error {
 	output := fs.String("output", "", "script output directory")
 	workspace := fs.String("workspace-name", "", "workspace label (setup only)")
 	repository := fs.String("repository-url", "", "HTTPS repository URL (setup only)")
-	environment := fs.String("environment", "", "docker, devcontainer or codespaces (setup only)")
+	environment := fs.String("environment", "", "docker, devcontainer, codespaces or microvm (setup only)")
 	if err = fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -95,9 +164,9 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	r := runtime{dir: abs, binary: binary, client: &http.Client{Timeout: 5 * time.Second}}
+	r := runtime{dir: abs, binary: binary, client: &http.Client{Timeout: lifecycleRequestTimeout}}
 	if args[0] == "stop" {
-		return r.control("stop", 35*time.Second)
+		return r.control("stop", controlTimeout)
 	}
 	if args[0] == "run" {
 		return r.run()
@@ -211,7 +280,7 @@ func (r *runtime) setup() error {
 		return fmt.Errorf("configure DMG or provide DMG_CUSTOMER_ID, DMG_API_ENDPOINT and DMG_API_KEY")
 	}
 	if r.state.DeviceID == "" {
-		r.state.DeviceID = "container-" + uuid.NewString()
+		r.state.DeviceID = newDeviceID()
 	}
 	cfg.DeviceID = r.state.DeviceID
 	cfg.InstallDir = r.dir
@@ -246,8 +315,20 @@ func (r *runtime) control(command string, timeout time.Duration) error {
 	}
 	return nil
 }
-func (r *runtime) event(kind string) error {
+func (r *runtime) event(kind string) error { return r.eventContext(context.Background(), kind) }
+
+// eventContext posts one lifecycle event that ctx can abandon, with its retries.
+func (r *runtime) eventContext(ctx context.Context, kind string) error {
+	return r.send(ctx, kind, "")
+}
+
+// send posts one lifecycle event. reason is sent only on a stop. A done ctx
+// ends the request in flight and any retry still to come.
+func (r *runtime) send(ctx context.Context, kind, reason string) error {
 	req := model.ContainerLifecycleEvent{DeviceID: r.state.DeviceID, Event: kind, Generation: r.state.Generation, Sequence: r.state.Sequence}
+	if kind == "stop" {
+		req.Reason = reason
+	}
 	if kind == "start" {
 		req.StartID = r.state.StartID
 		req.Metadata = r.metadata
@@ -258,8 +339,11 @@ func (r *runtime) event(kind string) error {
 		return err
 	}
 	url := strings.TrimRight(r.cfg.APIEndpoint, "/") + "/v1/" + r.cfg.CustomerID + "/developer-mdm-agent/container-lifecycle"
-	for attempt := 0; attempt < 3; attempt++ {
-		request, e := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+	for attempt := 0; attempt < lifecycleAttempts; attempt++ {
+		if attempt > 0 && ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		request, e := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 		if e != nil {
 			return e
 		}
@@ -288,6 +372,14 @@ func (r *runtime) event(kind string) error {
 				return fmt.Errorf("invalid lifecycle generation")
 			}
 			r.state.Generation = result.Lifecycle.Generation
+			r.idMu.Lock()
+			r.partialUploads = slices.Contains(result.Capabilities, model.CapabilityPartialUploads)
+			r.runStarted = true
+			r.idMu.Unlock()
+			select {
+			case r.startAccepted <- struct{}{}:
+			default:
+			}
 			return r.save()
 		}
 		if kind == "stop" && result.Lifecycle.Status == "stopped" && result.Lifecycle.Generation == r.state.Generation && result.Lifecycle.Sequence == r.state.Sequence {
@@ -297,11 +389,105 @@ func (r *runtime) event(kind string) error {
 			return fmt.Errorf("lifecycle stop was not acknowledged")
 		}
 		if result.Accepted != nil && !*result.Accepted {
-			return fmt.Errorf("lifecycle event rejected as stale")
+			return &staleRejection{generation: req.Generation, sequence: req.Sequence, retry: attempt > 0, current: result.Lifecycle}
 		}
 		return nil
 	}
 	return err
+}
+
+// scanIdentity is what one scan child is launched under. It is read in one
+// piece so that a re-enrolment in between cannot pair a new device ID with
+// the old start ID or capability.
+type scanIdentity struct {
+	deviceID, startID string
+	partialUploads    bool
+	started           bool
+}
+
+// scanIdentity is safe to call from the scan goroutine while the worker loop may re-enrol.
+func (r *runtime) scanIdentity() scanIdentity {
+	r.idMu.RLock()
+	defer r.idMu.RUnlock()
+	return scanIdentity{deviceID: r.state.DeviceID, startID: r.state.StartID, partialUploads: r.partialUploads, started: r.runStarted}
+}
+
+// scanEnv is the environment the scan child runs with: the pinned device
+// identity, the run's start_id, the partial-upload flag and the first-scan
+// flag. Each flag is set to "" when off so that a value inherited from the
+// container's own environment cannot turn it on.
+func scanEnv(id scanIdentity, firstScan bool) map[string]string {
+	partial := ""
+	if id.partialUploads {
+		partial = "1"
+	}
+	first := ""
+	if firstScan {
+		first = "1"
+	}
+	return map[string]string{
+		"STEPSEC_DEVICE_ID":              id.deviceID,
+		model.EnvContainerStartID:        id.startID,
+		model.EnvContainerPartialUploads: partial,
+		model.EnvContainerFirstScan:      first,
+	}
+}
+
+// Shutdown timing. "container stop" waits controlTimeout for the worker's
+// answer, and the worker holds the control connection open as long. The whole
+// shutdown runs against one deadline, controlReplyMargin before that, so the
+// answer is written before either side gives up: an in-flight heartbeat or
+// start is abandoned as soon as a stop is requested, the flush wait leaves
+// stopReportReserve for the stop event, and the stop event ends at the deadline.
+const (
+	controlTimeout          = 35 * time.Second
+	controlReplyMargin      = 2 * time.Second
+	lifecycleRequestTimeout = 5 * time.Second
+	lifecycleAttempts       = 3
+	// stopReportReserve is the longest the stop event takes with its retries.
+	stopReportReserve = lifecycleAttempts * lifecycleRequestTimeout
+)
+
+// shutdownWorstCase is the longest a stop takes once the worker loop has it:
+// the flush wait, then the stop event with every retry timing out.
+func shutdownWorstCase(budget time.Duration) time.Duration {
+	return budget + flushExitGrace + stopReportReserve
+}
+
+// Flush budget (spec Behavior 3): how long a scan child gets to upload what
+// it collected after the worker is told to stop. Overridden like the
+// checkpoint cadence, from the environment, and passed on to the child.
+const (
+	defaultFlushBudget = 5 * time.Second
+	// maxFlushBudget keeps "container stop" inside controlTimeout:
+	// shutdownWorstCase(maxFlushBudget) is 30.5s, inside the 33s deadline.
+	maxFlushBudget = 15 * time.Second
+	// flushExitGrace is how long past the budget the worker waits for the
+	// killed child before it sends stop anyway.
+	flushExitGrace = 500 * time.Millisecond
+)
+
+// flushBudget resolves the flush budget from the environment. An
+// unparseable or non-positive value is ignored, as with the cadence.
+func flushBudget() time.Duration {
+	budget := defaultFlushBudget
+	if v := strings.TrimSpace(os.Getenv(model.EnvContainerFlushBudget)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			budget = d
+		}
+	}
+	return min(budget, maxFlushBudget)
+}
+
+func (r *runtime) stopReasonPath() string { return filepath.Join(r.dir, "stop-reason") }
+
+// signalReason is the stop reason for a signal: "signal:SIGTERM".
+func signalReason(sig os.Signal) string {
+	name := sig.String()
+	if s, ok := sig.(unix.Signal); ok {
+		name = unix.SignalName(s)
+	}
+	return model.StopReasonSignalPrefix + name
 }
 func (r *runtime) run() (runErr error) {
 	f, err := r.acquire("runtime.lock")
@@ -324,11 +510,9 @@ func (r *runtime) run() (runErr error) {
 	if r.metadata, err = readMetadata(r.dir); err != nil {
 		return err
 	}
+	r.startAccepted = make(chan struct{}, 1)
 	if r.state.StartID == "" || r.state.Stopped || r.state.Generation > 0 {
-		r.state.StartID = uuid.NewString()
-		r.state.Generation = 0
-		r.state.Sequence = 0
-		r.state.Stopped = false
+		r.newRun()
 		if err = r.save(); err != nil {
 			return err
 		}
@@ -336,6 +520,29 @@ func (r *runtime) run() (runErr error) {
 	if err = r.event("start"); err != nil {
 		return err
 	}
+	// From here a SIGTERM or SIGINT flushes the scan and sends stop. Taken
+	// before the control socket exists, so a worker that answers ping
+	// handles signals.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, unix.SIGTERM, unix.SIGINT)
+	defer signal.Stop(signals)
+	// stopRequested is done once a stop command or a signal arrives. A
+	// heartbeat or start in flight on the loop is abandoned then, so the loop
+	// reaches the stop without waiting out that request's retries.
+	stopRequested, requestStop := context.WithCancel(context.Background())
+	defer requestStop()
+	signalWake := make(chan os.Signal, 1)
+	signal.Notify(signalWake, unix.SIGTERM, unix.SIGINT)
+	defer signal.Stop(signalWake)
+	go func() {
+		select {
+		case <-signalWake:
+			requestStop()
+		case <-stopRequested.Done():
+		}
+	}()
+	budget := flushBudget()
+	_ = os.Remove(r.stopReasonPath())
 	// Only the lock owner may replace a stale socket from a previous process.
 	if err = os.Remove(r.socketPath()); err != nil && !os.IsNotExist(err) {
 		return err
@@ -344,7 +551,13 @@ func (r *runtime) run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	stop := make(chan net.Conn)
+	// stopCommand is a "container stop" connection and the deadline its
+	// shutdown has to finish by.
+	type stopCommand struct {
+		conn     net.Conn
+		deadline time.Time
+	}
+	stop := make(chan stopCommand)
 	listenerClosing := make(chan struct{})
 	listenerDone := make(chan struct{})
 	var connectionMu sync.Mutex
@@ -378,7 +591,7 @@ func (r *runtime) run() (runErr error) {
 			}
 			activeConnection = c
 			connectionMu.Unlock()
-			deadline := time.Now().Add(35 * time.Second)
+			deadline := time.Now().Add(controlTimeout)
 			_ = c.SetDeadline(deadline)
 			var cmd string
 			_, e = fmt.Fscanln(c, &cmd)
@@ -387,9 +600,10 @@ func (r *runtime) run() (runErr error) {
 				continue
 			}
 			if cmd == "stop" {
+				requestStop()
 				timer := time.NewTimer(time.Until(deadline))
 				select {
-				case stop <- c:
+				case stop <- stopCommand{conn: c, deadline: deadline.Add(-controlReplyMargin)}:
 				case <-timer.C:
 					_ = c.Close()
 				case <-listenerClosing:
@@ -404,6 +618,10 @@ func (r *runtime) run() (runErr error) {
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// flush is closed when the worker is told to stop: the running scan gets
+	// SIGTERM and the flush budget to upload what it has, and no new scan
+	// starts.
+	flush := make(chan struct{})
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
@@ -411,32 +629,57 @@ func (r *runtime) run() (runErr error) {
 		if h, e := strconv.ParseFloat(r.cfg.ScanFrequencyHours, 64); e == nil && h > 0 {
 			interval = time.Duration(h * float64(time.Hour))
 		}
+		// Only the first scan of a run may send checkpoints; later scans of a
+		// long-lived run upload once. A re-enrolment starts a new run under a
+		// new device with no inventory, so its first scan is a first scan too.
+		lastStartID := ""
 		for {
-			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnv(ctx, 30*time.Minute, map[string]string{"STEPSEC_DEVICE_ID": r.state.DeviceID}, r.binary, "send-telemetry", "--config", r.configPath())
+			id := r.scanIdentity()
+			if !id.started {
+				// A re-enrolment whose start has not been accepted yet: wait
+				// for it, so the first scan of the new run has its capability.
+				select {
+				case <-ctx.Done():
+					return
+				case <-flush:
+					return
+				case <-time.After(time.Second):
+				}
+				continue
+			}
+			firstScan := id.startID != lastStartID
+			lastStartID = id.startID
+			select {
+			case <-flush:
+				return
+			default:
+			}
+			env := scanEnv(id, firstScan)
+			env[model.EnvContainerFlushBudget] = budget.String()
+			env[model.EnvContainerStopReasonFile] = r.stopReasonPath()
+			_, stderr, code, e := executor.NewReal().RunWithTimeoutEnvGraceful(ctx, 30*time.Minute, env, flush, budget, r.binary, "send-telemetry", "--config", r.configPath())
+			select {
+			case <-flush:
+				// Stopped by the worker: exit 130 after its upload is expected.
+				return
+			default:
+			}
 			if (e != nil || code != 0) && ctx.Err() == nil {
 				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
 			}
-			select {
-			case <-ctx.Done():
+			if !r.waitForNextScan(ctx, flush, interval, lastStartID) {
 				return
-			case <-time.After(interval):
 			}
 		}
 	}()
 	defer func() { cancel(); <-scanDone }()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(r.heartbeatPeriod())
 	defer ticker.Stop()
 	for {
 		select {
-		case c := <-stop:
-			cancel()
-			<-scanDone
-			r.state.Sequence++
-			r.state.Stopped = true
-			err = r.save()
-			if err == nil {
-				err = r.event("stop")
-			}
+		case cmd := <-stop:
+			c := cmd.conn
+			err = r.stop(model.StopReasonCommand, flush, scanDone, budget, cmd.deadline)
 			if err != nil {
 				_, _ = fmt.Fprintln(c, err)
 			} else {
@@ -444,14 +687,173 @@ func (r *runtime) run() (runErr error) {
 			}
 			_ = c.Close()
 			return err
+		case sig := <-signals:
+			reason := signalReason(sig)
+			r.logError("container worker stopping: %s", reason)
+			return r.stop(reason, flush, scanDone, budget, time.Now().Add(controlTimeout-controlReplyMargin))
 		case <-ticker.C:
-			r.state.Sequence++
-			if err = r.save(); err != nil {
-				return err
+			if r.state.Generation == 0 {
+				// A re-enrolment whose start did not land: retry it before any heartbeat.
+				r.sendStart(stopRequested)
+				continue
 			}
-			if err = r.event("heartbeat"); err != nil {
+			r.state.Sequence++
+			r.saveRunning()
+			if err = r.eventContext(stopRequested, "heartbeat"); err != nil {
+				if stopRequested.Err() != nil {
+					// Abandoned for a stop; the stop event follows.
+					continue
+				}
 				r.logError("container heartbeat: %v", err)
+				var stale *staleRejection
+				if errors.As(err, &stale) && stale.competingWriter() && r.countStale(time.Now()) >= staleLimit {
+					r.reenroll(stopRequested)
+				}
 			}
 		}
 	}
+}
+
+// waitForNextScan blocks until the next scan is due: the scan interval has
+// passed, or a start was accepted for an identity other than the one the last
+// scan ran under (a re-enrolment, see reenroll), which has no inventory yet. It
+// reports false when the worker is shutting down. It runs only between scans,
+// so a scan under the old identity has finished or failed on its own first.
+func (r *runtime) waitForNextScan(ctx context.Context, flush <-chan struct{}, interval time.Duration, lastStartID string) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-flush:
+			return false
+		case <-timer.C:
+			return true
+		case <-r.startAccepted:
+			// The worker's own first start leaves a signal behind: ignore it
+			// unless the accepted start is a new one.
+			if id := r.scanIdentity(); id.started && id.startID != lastStartID {
+				return true
+			}
+		}
+	}
+}
+
+// stop ends the run: the running scan, if any, gets SIGTERM and up to the
+// flush budget to upload what it collected (the executor kills it after
+// that), then the lifecycle stop goes out with reason. The reason is written
+// for the scan child first, so its partial upload carries the same one.
+//
+// All of it ends by deadline: the flush wait leaves stopReportReserve for the
+// stop event, and the stop event is cut off at the deadline.
+func (r *runtime) stop(reason string, flush chan struct{}, scanDone <-chan struct{}, budget time.Duration, deadline time.Time) error {
+	if err := os.WriteFile(r.stopReasonPath(), []byte(reason+"\n"), 0600); err != nil {
+		r.logError("container stop: could not record the stop reason for the scan: %v", err)
+	}
+	close(flush)
+	wait := min(budget+flushExitGrace, max(time.Until(deadline)-stopReportReserve, 0))
+	timer := time.NewTimer(wait)
+	select {
+	case <-scanDone:
+	case <-timer.C:
+		r.logError("container stop: the scan did not exit within the %s flush budget; sending stop without it", budget)
+	}
+	timer.Stop()
+	_ = os.Remove(r.stopReasonPath())
+	r.state.Sequence++
+	r.state.Stopped = true
+	r.saveRunning()
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return r.send(ctx, "stop", reason)
+}
+
+func newDeviceID() string { return "container-" + uuid.NewString() }
+
+// newRun gives the worker a fresh start ID and an unstarted lifecycle.
+func (r *runtime) newRun() {
+	r.idMu.Lock()
+	defer r.idMu.Unlock()
+	r.newRunLocked()
+}
+
+// newRunLocked is newRun for a caller that holds idMu. The new run has no
+// capability until its own start is accepted.
+func (r *runtime) newRunLocked() {
+	r.partialUploads = false
+	r.runStarted = false
+	r.state.StartID = uuid.NewString()
+	r.state.Generation = 0
+	r.state.Sequence = 0
+	r.state.Stopped = false
+}
+
+func (r *runtime) heartbeatPeriod() time.Duration {
+	if r.heartbeatEvery > 0 {
+		return r.heartbeatEvery
+	}
+	return 30 * time.Second
+}
+
+// saveRunning saves state from the running loop. A full or read-only state
+// directory must not end the worker: it carries on from memory and logs once
+// per failure streak.
+func (r *runtime) saveRunning() { r.saveResult(r.save()) }
+
+func (r *runtime) saveResult(err error) {
+	if err != nil && !r.saveFailed {
+		r.logError("container state save failed, continuing from memory: %v", err)
+	}
+	r.saveFailed = err != nil
+}
+
+// sendStart sends a start from the running loop. Unlike the first start it
+// never ends the worker: Generation stays 0 until the backend acknowledges,
+// and the loop retries on its next tick.
+func (r *runtime) sendStart(ctx context.Context) {
+	err := r.eventContext(ctx, "start")
+	if err != nil && r.state.Generation == 0 {
+		if ctx.Err() == nil {
+			r.logError("container start: %v", err)
+		}
+		return
+	}
+	// Acknowledged: event has already stored the generation, so any error is that save.
+	r.saveResult(err)
+}
+
+// countStale records one piece of clone evidence in the current generation and
+// returns how many fall inside the window. Older evidence is dropped, so rare
+// rejections spread over days never add up.
+func (r *runtime) countStale(at time.Time) int {
+	if r.staleGeneration != r.state.Generation {
+		r.staleGeneration, r.staleAt = r.state.Generation, nil
+	}
+	kept := r.staleAt[:0]
+	for _, t := range r.staleAt {
+		if at.Sub(t) <= staleWindow*r.heartbeatPeriod() {
+			kept = append(kept, t)
+		}
+	}
+	r.staleAt = append(kept, at)
+	return len(r.staleAt)
+}
+
+// reenroll replaces the identity of a worker whose state was cloned: another
+// live worker holds the same device ID and start ID, so the backend keeps
+// rejecting this one as stale. A scan already running keeps the old identity
+// and finishes or fails on its own; the next scan reads the new device ID and
+// start ID together, counts as the first scan of the new run, and takes the
+// capability from the new start once it is accepted. That acceptance wakes the
+// scan loop, so the new device does not wait for the next scan interval.
+func (r *runtime) reenroll(ctx context.Context) {
+	r.logError("container identity looks cloned: %d stale lifecycle rejections showing another writer in generation %d within %d heartbeat intervals, discarding device %s and start %s to enrol as a new device", len(r.staleAt), r.state.Generation, staleWindow, r.state.DeviceID, r.state.StartID)
+	r.idMu.Lock()
+	r.state.DeviceID = newDeviceID()
+	r.newRunLocked()
+	r.idMu.Unlock()
+	r.staleAt = nil
+	r.saveRunning()
+	r.sendStart(ctx)
 }

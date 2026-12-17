@@ -57,7 +57,7 @@ type NixScanner struct {
 	log  *progress.Logger
 	// protection builds the path guards; a seam so tests can place protected
 	// paths.
-	protection func(home string, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
+	protection func(home string, includeTCCProtected, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
 }
 
 func NewNixScanner(exec executor.Executor, log *progress.Logger) *NixScanner {
@@ -76,10 +76,10 @@ func NewNixScanner(exec executor.Executor, log *progress.Logger) *NixScanner {
 // Each name is sent once, the first by (version, install path), and a name
 // in existing (the names another package source reported in this run) is
 // not sent: the existing inventory owns it.
-func (s *NixScanner) Scan(ctx context.Context, target *user.User, includeNetworkVolumes *bool,
+func (s *NixScanner) Scan(ctx context.Context, target *user.User, includeTCCProtected, includeNetworkVolumes *bool,
 	existing map[string]bool, reported bool) (scan *model.SystemPackageScanResult, present bool) {
 	start := time.Now()
-	inv := s.scan(ctx, target, includeNetworkVolumes)
+	inv := s.scan(ctx, target, includeTCCProtected, includeNetworkVolumes)
 	if !inv.present && !reported {
 		return nil, false
 	}
@@ -144,7 +144,7 @@ func nixSystemPaths(platform string) (system, perUser string, roots []string) {
 // scan reads the machine sources and, for a real user, that user's sources.
 // A service identity or a nil target reads the machine sources only. A nil
 // target is a failed user lookup, so that read is incomplete.
-func (s *NixScanner) scan(ctx context.Context, target *user.User, includeNetworkVolumes *bool) nixInventory {
+func (s *NixScanner) scan(ctx context.Context, target *user.User, includeTCCProtected, includeNetworkVolumes *bool) nixInventory {
 	platform := s.exec.GOOS()
 	system, perUser, roots := nixSystemPaths(platform)
 	if system == "" {
@@ -159,7 +159,7 @@ func (s *NixScanner) scan(ctx context.Context, target *user.User, includeNetwork
 		roots = append(roots, home)
 	}
 	// Nix reads fixed profile paths and has no user-selected search directories.
-	guard, _ := s.protection(home, includeNetworkVolumes, nil)
+	guard, _ := s.protection(home, includeTCCProtected, includeNetworkVolumes, nil)
 	n.files = s.exec.GuardedFiles(roots, guard, maxNixManifestBytes)
 
 	// Only a missing /nix is a definitive absence; leftover links such as

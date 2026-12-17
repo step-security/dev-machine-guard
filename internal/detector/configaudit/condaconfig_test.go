@@ -438,12 +438,15 @@ func TestCondaConfigProcessVariants(t *testing.T) {
 	})
 	t.Run("credential files present and guarded", func(t *testing.T) {
 		m, scope := condaConfigTest(t)
+		on := true
+		scope.Protected, _ = GoProtection(scope.Home, &on, nil, nil) // opens Documents, never credentials
 		netrc := filepath.Join(scope.Home, ".netrc")
 		binstar := filepath.Join(scope.Home, ".config", "binstar", "data")
 		m.SetFile(netrc, []byte("machine x login CANARY password CANARY\n"))
 		m.SetDir(binstar)
 		a := NewCondaConfigDetector(m).Detect(context.Background(), scope)
-		if a.ContentGuard(netrc) != "skipped_protected" || a.ContentGuard(filepath.Join(binstar, "token")) != "skipped_protected" || a.ContentGuard(filepath.Join(scope.Home, ".condarc")) != "" {
+		if a.ContentGuard(netrc) != "skipped_protected" || a.ContentGuard(filepath.Join(binstar, "token")) != "skipped_protected" || a.ContentGuard(filepath.Join(scope.Home, ".condarc")) != "" ||
+			a.ContentGuard(filepath.Join(scope.Home, "Documents", "x")) != "" {
 			t.Error("credential paths not guarded")
 		}
 		audit := a.Finish()

@@ -31,7 +31,7 @@ var (
 type ComposerScanner struct {
 	exec       executor.Executor
 	log        *progress.Logger
-	protection func(string, *bool, []string) (func(string) string, func(string) bool)
+	protection func(string, *bool, *bool, []string) (func(string) string, func(string) bool)
 }
 
 func NewComposerScanner(exec executor.Executor, log *progress.Logger) *ComposerScanner {
@@ -72,7 +72,7 @@ func emptyComposerInventory() model.ComposerInventory {
 	return model.ComposerInventory{SchemaVersion: model.ComposerInventorySchemaVersion, Status: "complete", Reasons: []string{}, Sources: []model.ComposerSource{}, Projects: []model.ComposerProject{}, Packages: []model.ComposerPackage{}}
 }
 
-func (s *ComposerScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.ComposerInventory, *model.ComposerConfigAudit) {
+func (s *ComposerScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.ComposerInventory, *model.ComposerConfigAudit) {
 	start := time.Now()
 	inv := emptyComposerInventory()
 	configDetector := configaudit.NewComposerConfigDetector(s.exec)
@@ -81,7 +81,7 @@ func (s *ComposerScanner) Scan(ctx context.Context, target *user.User, searchDir
 		audit := configDetector.Detect(ctx, configaudit.ComposerConfigScope{}).Finish()
 		return &inv, &audit
 	}
-	guard, volume := s.protection(target.HomeDir, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(target.HomeDir, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	// Reserve the audit's separate 256 KiB allowance before collecting inventory.
 	c := &composerScan{ctx: ctx, exec: s.exec, home: filepath.Clean(target.HomeDir), identity: target.Username, goos: s.exec.GOOS(), guard: guard, volume: volume, inv: inv,
 		byID: map[string]*model.ComposerSource{}, manifests: map[string]*composerProjectState{}, receipts: map[string]string{}, vendors: map[string]bool{}, caches: map[string]bool{}, remaining: maxComposerRecords, bytes: goJSONSize(&inv) + (256 << 10)}

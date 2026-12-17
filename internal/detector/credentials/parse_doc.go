@@ -176,42 +176,121 @@ func parseTerraformCredentials(data []byte) observation {
 	})
 }
 
-// ghHostEntry is the part of the GitHub CLI's configuration that can hold a
-// token: the host itself in the older layout, and each account in the current
-// one. Host and account names are read to iterate and are never reported.
+// ghHostEntry is the part of the GitHub CLI's configuration that says which
+// accounts a host has and where their tokens are: the host itself in the older
+// layout, each account in the current one, and a host-level copy of the active
+// account's plaintext token. Host and account names are read to iterate and
+// compare and are never reported.
 type ghHostEntry struct {
-	OAuthToken string `yaml:"oauth_token"`
-	Users      map[string]struct {
-		OAuthToken string `yaml:"oauth_token"`
-	} `yaml:"users"`
+	User       string               `yaml:"user"`
+	OAuthToken string               `yaml:"oauth_token"`
+	Users      map[string]ghAccount `yaml:"users"`
 }
 
-// parseGitHubCLIHosts counts the hosts whose token is written into the file. The
-// usual arrangement keeps it in an OS keystore instead, which this file cannot
-// show and which is not material in any file this agent reads — so a configured
-// host with no inline token is not a finding, and nothing here asks the CLI.
-func parseGitHubCLIHosts(data []byte) observation {
-	return observed(data, func(data []byte, f *fold) bool {
+// ghAccount is one account of a host. An expiring sign-in keeps its access and
+// refresh token pair in a record of its own. The record's expiry fields hold no
+// material and are not decoded.
+type ghAccount struct {
+	OAuthToken  string `yaml:"oauth_token"`
+	Refreshable struct {
+		AccessToken  string `yaml:"access_token"`
+		RefreshToken string `yaml:"refresh_token"`
+	} `yaml:"refreshable_oauth_token"`
+}
+
+// ghOAuthToken is the OAuth access token the GitHub CLI signs in with. It is
+// recognized only here, where the field is known to hold a GitHub token, so the
+// AI-tool and MCP sources keep the fragments they report.
+var ghOAuthToken = keyFamily{"github_oauth_token", "gho_", regexp.MustCompile(`^gho_[A-Za-z0-9]{36}$`)}
+
+// parseGitHubCLIHosts counts the hosts that hold a token or declare an account,
+// since the tool authenticates to a host, and sorts what each host holds into
+// kinds. An account declared with no token in the file signed in with an OS
+// store, or its stored token is gone. The file cannot tell which, and nothing
+// here asks the CLI or the store, so the account is reported protected.
+func parseGitHubCLIHosts(data []byte, fragments bool) parsed {
+	return observedKeys(data, fragments, func(data []byte, f *fold) bool {
 		var hosts map[string]ghHostEntry
 		if !decodeYAMLDocument(data, &hosts) {
 			return false
 		}
-		for _, entry := range hosts {
-			// One host is one credential however many of its accounts carry a
-			// token, since the tool authenticates to the host.
-			if concrete(entry.OAuthToken) {
-				f.add(model.CredentialProtectionPlaintext)
-				continue
-			}
-			for _, account := range entry.Users {
-				if concrete(account.OAuthToken) {
-					f.add(model.CredentialProtectionPlaintext)
-					break
-				}
-			}
+		for _, host := range hosts {
+			countGHHost(f, host)
 		}
 		return true
 	})
+}
+
+// countGHHost records one host: once in the count, and in kinds once per
+// distinct token, per expiring record and per account with no token in the
+// file.
+func countGHHost(f *fold, host ghHostEntry) {
+	// The active account's plaintext token is written at host level as well,
+	// so tokens are counted by value.
+	tokens := map[string]bool{}
+	if concrete(host.OAuthToken) {
+		tokens[host.OAuthToken] = true
+	}
+	accounts := host.Users
+	if len(accounts) == 0 && concrete(host.User) {
+		// The layout before several accounts per host names its one account
+		// here.
+		accounts = map[string]ghAccount{host.User: {}}
+	}
+	expiring, notInFile := 0, 0
+	for name, account := range accounts {
+		held := false
+		if concrete(account.OAuthToken) {
+			tokens[account.OAuthToken] = true
+			held = true
+		}
+		// One credential whichever of its two tokens is filled in. Only the
+		// access token can leave a fragment.
+		if r := account.Refreshable; concrete(r.AccessToken) || concrete(r.RefreshToken) {
+			expiring++
+			if f.fragments && ghOAuthToken.form.MatchString(r.AccessToken) {
+				f.hint(ghOAuthToken.hint(r.AccessToken), 1)
+			}
+			held = true
+		}
+		if !held && (name != host.User || !concrete(host.OAuthToken)) {
+			notInFile++
+		}
+	}
+	switch {
+	case len(tokens)+expiring > 0:
+		f.add(model.CredentialProtectionPlaintext)
+	case notInFile > 0:
+		f.add(model.CredentialProtectionProtected)
+	}
+	for token := range tokens {
+		countGHToken(f, token)
+	}
+	f.kinds.ExpiringOAuth += expiring
+	f.kinds.NotInFile += notInFile
+}
+
+// countGHToken sorts one plaintext token by its shape, since one field holds
+// whichever kind of token the account signed in with, and keeps its fragment
+// when the tenant opted in.
+func countGHToken(f *fold, value string) {
+	var family keyFamily
+	var bucket *int
+	switch {
+	case ghOAuthToken.form.MatchString(value):
+		family, bucket = ghOAuthToken, &f.kinds.OAuthAccessToken
+	case githubClassicPAT.form.MatchString(value):
+		family, bucket = githubClassicPAT, &f.kinds.ClassicPAT
+	case githubFineGrainedPAT.form.MatchString(value):
+		family, bucket = githubFineGrainedPAT, &f.kinds.FineGrainedPAT
+	default:
+		f.kinds.Other++
+		return
+	}
+	*bucket++
+	if f.fragments {
+		f.hint(family.hint(value), 1)
+	}
 }
 
 // kubeconfigDoc is the subset of a cluster configuration that can hold material.

@@ -340,6 +340,13 @@ func TestParseSwiftGitConfig(t *testing.T) {
 	}
 }
 
+func TestParseGitConfig_EveryOrigin(t *testing.T) {
+	bare, origins, ok := parseGitConfig([]byte("[remote \"origin\"]\nurl = a\nurl = b\n[remote \"upstream\"]\nurl = c\n"))
+	if bare || !ok || !slices.Equal(origins, []string{"a", "b"}) {
+		t.Fatalf("= %v %q %v", bare, origins, ok)
+	}
+}
+
 func TestParseSwiftReceipt(t *testing.T) {
 	if got, err := parseSwiftReceipt(swiftFixture(t, "registry-receipt.json")); err != nil || got != "http://127.0.0.1:8080" {
 		t.Fatalf("receipt = %q, %v", got, err)

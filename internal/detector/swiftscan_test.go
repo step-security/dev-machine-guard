@@ -55,16 +55,16 @@ func swiftTestScanner(t *testing.T, home, goos string) (*SwiftScanner, *swiftTra
 	_, inner := rubyTestScanner(t, home)
 	x := &swiftTrap{rubyTrap: inner, goos: goos, lists: map[string]int{}, listErrors: map[string]error{}}
 	s := NewSwiftScanner(x, progress.NewNoop())
-	s.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(string) string { return "" }, func(string) bool { return false }
 	}
 	return s, x
 }
 
 // swiftTCC refuses all of ~/Library, as macOS privacy protection does for walks.
-func swiftTCC(home string) func(string, *bool, []string) (func(string) string, func(string) bool) {
+func swiftTCC(home string) func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 	lib := strings.ToLower(filepath.Join(home, "Library"))
-	return func(string, *bool, []string) (func(string) string, func(string) bool) {
+	return func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 		return func(p string) string {
 			if k := strings.ToLower(filepath.Clean(p)); k == lib || strings.HasPrefix(k, lib+"/") {
 				return "skipped_protected"
@@ -227,7 +227,7 @@ func TestSwiftScanFixture(t *testing.T) {
 	swiftWriteFixture(t, home, root)
 	scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 	scanner.protection = swiftTCC(home)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if inv.Status != "complete" || audit.Status != "complete" {
 		t.Fatalf("inventory = %s %v, audit = %s %v", inv.Status, inv.Reasons, audit.Status, audit.Reasons)
@@ -376,7 +376,7 @@ func TestSwiftScanEmptyHome(t *testing.T) {
 		t.Run(goos, func(t *testing.T) {
 			home := goTestHome(t)
 			scanner, _ := swiftTestScanner(t, home, goos)
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "missing")}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{filepath.Join(home, "missing")}, nil, nil)
 			swiftAssertRefs(t, inv)
 			if inv.Status != "complete" || len(inv.Packages) != 0 || audit.Status != "complete" {
 				t.Fatalf("inventory = %+v audit = %+v", inv, audit)
@@ -406,7 +406,7 @@ func TestSwiftScanDiscoveredSources(t *testing.T) {
 	goWrite(t, filepath.Join(broken, "app", "Package.swift"), "", 0o600)
 	scanner, x := swiftTestScanner(t, home, model.PlatformLinux)
 	x.listErrors[filepath.Join(broken, "app")] = os.ErrPermission
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{empty, broken}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{empty, broken}, nil, nil)
 	swiftAssertRefs(t, inv)
 	raw := map[string]json.RawMessage{}
 	for _, s := range inv.Sources {
@@ -434,7 +434,7 @@ func TestSwiftScanDeclines(t *testing.T) {
 	}{{"nil", nil}, {"service", service}, {"relative home", &user.User{Username: "dev", Uid: "1000", HomeDir: "home"}}} {
 		t.Run(tc.name, func(t *testing.T) {
 			scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
-			inv, audit := scanner.Scan(context.Background(), tc.target, []string{home}, nil)
+			inv, audit := scanner.Scan(context.Background(), tc.target, []string{home}, nil, nil)
 			if inv.Status != "partial" || !slices.Equal(inv.Reasons, []string{"user_unresolved"}) || len(inv.Sources) != 0 || audit.Status != "partial" || len(audit.Contexts) != 0 || *x.calls != 0 {
 				t.Fatalf("inventory = %+v audit = %+v calls = %d", inv, audit, *x.calls)
 			}
@@ -449,7 +449,7 @@ func TestSwiftScanCanceled(t *testing.T) {
 	scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(ctx, goTestTarget(home), []string{root}, nil, nil)
 	if *x.calls != 0 || len(x.reads) != 0 || len(inv.Packages) != 0 || !slices.Contains(inv.Reasons, "deadline_exceeded") || audit.Status != "partial" {
 		t.Fatalf("filesystem calls = %d reads = %v inventory = %+v", *x.calls, x.reads, inv)
 	}
@@ -460,7 +460,7 @@ func TestSwiftScanLimits(t *testing.T) {
 	root := filepath.Join(home, "projects")
 	swiftWriteFixture(t, home, root)
 	scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
-	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	full, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	total := len(full.Sources) + len(full.Projects) + len(full.Packages)
 	for _, tc := range []struct {
 		name   string
@@ -480,7 +480,7 @@ func TestSwiftScanLimits(t *testing.T) {
 			}()
 			tc.set()
 			scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			swiftAssertRefs(t, inv)
 			if tc.reason == "" {
 				if inv.Status != "complete" || len(inv.Packages) != len(full.Packages) {
@@ -523,7 +523,7 @@ func TestSwiftScanExactWalkBudget(t *testing.T) {
 				goWrite(t, filepath.Join(root, "README"), "", 0o600)
 			}
 			scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			swiftAssertRefs(t, inv)
 			walk := swiftSource(t, inv, "project_search_root", root)
 			if tc.cut {
@@ -561,7 +561,7 @@ func TestSwiftScanUnsafeLockURL(t *testing.T) {
 	swiftDir(t, filepath.Join(repo, "objects"))
 	swiftDir(t, filepath.Join(repo, "refs"))
 	scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if src := swiftSource(t, inv, "cache_root", cache); !slices.Equal(src.Reasons, []string{"origin_unresolved"}) {
 		t.Errorf("cache root = %+v", src)
@@ -597,7 +597,7 @@ func TestSwiftScanCredentialIdentity(t *testing.T) {
 		`{"basedOn":null,"packageRef":`+local+`,"state":{"name":"fileSystem","path":"/src/Local Library"},"subpath":"local library"}],`+
 		`"artifacts":[{"packageRef":`+bad+`,"targetName":"Bin","path":"/opt/Bin.xcframework","source":{"type":"local"},"kind":"xcframework"}],"prebuilts":[]}}`, 0o600)
 	scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if raw := swiftJSON(t, inv, audit); strings.Contains(strings.ToLower(raw), "canary") {
 		t.Fatalf("canary reached the wire: %s", raw)
@@ -638,7 +638,7 @@ func TestSwiftScanSelectedBundle(t *testing.T) {
 			goWrite(t, filepath.Join(base, "xcshareddata", "swiftpm", "Package.resolved"), lock, 0o600)
 			scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
 			for _, dir := range []string{root, bundle} {
-				inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{dir}, nil)
+				inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{dir}, nil, nil)
 				swiftAssertRefs(t, inv)
 				if len(inv.Projects) != 1 || inv.Projects[0].ProjectPath != bundle || len(inv.Packages) != 1 || inv.Packages[0].ProjectPath != bundle {
 					t.Errorf("scan of %s: projects = %+v packages = %+v", dir, inv.Projects, inv.Packages)
@@ -656,7 +656,7 @@ func TestSwiftScanSelectedBundle(t *testing.T) {
 			swiftDir(t, filepath.Join(dir, "xcshareddata", "swiftpm"))
 		}
 		scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
-		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), aux, nil)
+		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), aux, nil, nil)
 		if len(inv.Projects) != 0 {
 			t.Errorf("projects = %+v", inv.Projects)
 		}
@@ -682,7 +682,7 @@ func TestSwiftScanLibraryBoundary(t *testing.T) {
 	}
 	scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 	scanner.protection = swiftTCC(home)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{home}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if strings.Contains(swiftJSON(t, inv), "CANARY") {
 		t.Error("Library content outside the SwiftPM roots reached the inventory")
@@ -708,10 +708,10 @@ func TestSwiftScanLibraryBoundary(t *testing.T) {
 
 	t.Run("network volume", func(t *testing.T) {
 		scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
-		scanner.protection = func(string, *bool, []string) (func(string) string, func(string) bool) {
+		scanner.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
 			return func(string) string { return "" }, func(p string) bool { return strings.HasPrefix(p, cache) }
 		}
-		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		if src := swiftSource(t, inv, "cache_root", cache); src.Presence != "unknown" || !slices.Contains(src.Reasons, "refused_network_volume") {
 			t.Errorf("network cache = %+v", src)
 		}
@@ -730,7 +730,7 @@ func TestSwiftScanLibraryBoundary(t *testing.T) {
 				}
 				scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 				scanner.protection = swiftTCC(home)
-				inv, _ := scanner.Scan(t.Context(), goTestTarget(home), nil, nil)
+				inv, _ := scanner.Scan(t.Context(), goTestTarget(home), nil, nil, nil)
 				if x.reads[source] != 0 || x.reads[target] != 0 || len(inv.Packages) != 0 || !slices.Contains(inv.Reasons, "skipped_protected") {
 					t.Errorf("output link read: reads=%v packages=%v reasons=%v", x.reads, inv.Packages, inv.Reasons)
 				}
@@ -769,7 +769,7 @@ func TestSwiftScanLibrarySecurity(t *testing.T) {
 			swiftCopy(t, "workspace-macos.json", file, filepath.Join(home, "lab"))
 			allowed := filepath.Join(lib, "configuration", "mirrors.json")
 			goWrite(t, allowed, `{"object":[],"version":1}`, 0o600)
-			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, audit := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			if x.reads[file] != 0 || len(inv.Packages) != 0 {
 				t.Errorf("security metadata reads = %d packages = %+v", x.reads[file], inv.Packages)
 			}
@@ -806,7 +806,7 @@ func TestSwiftScanLinuxLeads(t *testing.T) {
 	scanner, x := swiftTestScanner(t, home, model.PlatformLinux)
 	x.env["XDG_CACHE_HOME"] = xdg
 	x.env["SWIFTPM_BUILD_DIR"] = build
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if len(inv.Projects) != 0 {
 		t.Errorf("projects = %+v", inv.Projects)
@@ -840,7 +840,7 @@ func TestSwiftScanLinuxLeads(t *testing.T) {
 	t.Run("relative leads", func(t *testing.T) {
 		scanner, x := swiftTestScanner(t, home, model.PlatformLinux)
 		x.env["SWIFTPM_BUILD_DIR"] = "out"
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		if !slices.Contains(inv.Reasons, "path_unresolved") || audit.Status != "complete" {
 			t.Errorf("inventory = %v, audit = %s %v", inv.Reasons, audit.Status, audit.Reasons)
 		}
@@ -848,7 +848,7 @@ func TestSwiftScanLinuxLeads(t *testing.T) {
 	t.Run("unverified process", func(t *testing.T) {
 		scanner, x := swiftTestScanner(t, home, model.PlatformLinux)
 		x.current = &user.User{Username: "agent", Uid: "1001"}
-		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+		inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 		if audit.Status != "partial" || !slices.Contains(audit.Reasons, "user_unresolved") {
 			t.Errorf("audit = %s %v", audit.Status, audit.Reasons)
 		}
@@ -881,7 +881,7 @@ func TestSwiftScanLinuxLeads(t *testing.T) {
 				} else {
 					x.current = &user.User{Username: "root", Uid: "0"}
 				}
-				inv, _ := scanner.Scan(t.Context(), goTestTarget(home), nil, nil)
+				inv, _ := scanner.Scan(t.Context(), goTestTarget(home), nil, nil, nil)
 				want := 1
 				if kind == "foreign home" {
 					want = 0
@@ -928,7 +928,7 @@ func TestSwiftScanRegistryLayouts(t *testing.T) {
 				goWrite(t, filepath.Join(dir, name), data, 0o600)
 			}
 			scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			swiftAssertRefs(t, inv)
 			src := swiftSource(t, inv, "cache_root", cache)
 			if len(inv.Packages) != tc.packages || tc.reason != "" && !slices.Contains(src.Reasons, tc.reason) || tc.reason == "" && src.Status != "complete" {
@@ -980,7 +980,7 @@ func TestSwiftScanCachedRepositories(t *testing.T) {
 				swiftDir(t, filepath.Join(repo, "refs"))
 			}
 			scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 			swiftAssertRefs(t, inv)
 			src := swiftSource(t, inv, "cache_root", cache)
 			if len(inv.Packages) != tc.packages || (tc.reason == "") != (src.Status == "complete") || tc.reason != "" && !slices.Contains(src.Reasons, tc.reason) {
@@ -1022,7 +1022,7 @@ func TestSwiftScanWorkspaceState(t *testing.T) {
 	swiftDir(t, filepath.Join(app, ".build", "checkouts", "present"))
 	goWrite(t, filepath.Join(app, ".build", "registry", "downloads", "acme", "Lib", "2.0.0", ".registry-metadata"), `{"registry":"https://registry.example.invalid"}`, 0o600)
 	scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	swiftAssertRefs(t, inv)
 	if strings.Contains(swiftJSON(t, inv), "CANARY") {
 		t.Error("artifact URL credential leaked")
@@ -1076,7 +1076,7 @@ func TestSwiftScanWorkspaceState(t *testing.T) {
 		edited := `{"basedOn":` + checkout("lib", "lib") + `,"packageRef":` + ref("lib", "https://example.invalid/lib.git") + `,"state":{"name":"edited","path":null},"subpath":"lib"}`
 		goWrite(t, filepath.Join(dir, "workspace-state.json"), ws([]string{edited, checkout("dup", "a"), checkout("dup", "b")}, []string{artifact("lib", sum), artifact("dup", sum)}), 0o600)
 		scanner, _ := swiftTestScanner(t, home, model.PlatformLinux)
-		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{dir}, nil)
+		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{dir}, nil, nil)
 		for _, name := range []string{"lib", "dup"} {
 			if p := swiftPackages(inv, "artifact_reference", name); len(p) != 1 || p[0].VersionStatus != "unknown" {
 				t.Errorf("%s artifact = %+v", name, p)
@@ -1099,7 +1099,7 @@ func TestSwiftScanUnlistedConfigFolder(t *testing.T) {
 	goWrite(t, filepath.Join(app, ".swiftpm", "configuration", "registries.json"), `{"version":1,"registries":{}}`, 0o600)
 	scanner, x := swiftTestScanner(t, home, model.PlatformLinux)
 	x.listErrors[filepath.Join(app, ".swiftpm", "configuration")] = os.ErrPermission
-	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	if src := swiftSource(t, inv, "project", app); src.Status != "partial" || src.DiscoveredSources != nil {
 		t.Errorf("project = %+v", src)
 	}
@@ -1137,7 +1137,7 @@ func TestSwiftScanMetadataFailures(t *testing.T) {
 			if tc.err != nil {
 				x.readErrors[path] = tc.err
 			}
-			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+			inv, _ := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 			swiftAssertRefs(t, inv)
 			src := swiftSource(t, inv, "workspace_state", path)
 			if src.Presence != tc.presence || !slices.Contains(src.Reasons, tc.reason) || len(swiftPackages(inv, "locked_package", "swift-numerics")) != 1 {
@@ -1154,7 +1154,7 @@ func TestSwiftScanMetadataFailures(t *testing.T) {
 		goWrite(t, state, string(swiftFixture(t, "workspace-macos.json")), 0o600)
 		goWrite(t, filepath.Join(filepath.Dir(filepath.Dir(state)), "info.plist"), "garbage", 0o600)
 		scanner, _ := swiftTestScanner(t, home, model.PlatformDarwin)
-		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil)
+		inv, _ := scanner.Scan(context.Background(), goTestTarget(home), nil, nil, nil)
 		if src := swiftSource(t, inv, "workspace_state", state); !slices.Equal(src.Reasons, []string{"parse_error"}) || len(inv.Packages) != 2 {
 			t.Errorf("source = %+v packages = %d", src, len(inv.Packages))
 		}
@@ -1167,7 +1167,7 @@ func TestSwiftScanNoProtectedReads(t *testing.T) {
 	swiftWriteFixture(t, home, root)
 	scanner, x := swiftTestScanner(t, home, model.PlatformDarwin)
 	x.readErrors[filepath.Join(home, ".netrc")] = errors.New("read netrc")
-	_, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, home}, nil)
+	_, audit := scanner.Scan(context.Background(), goTestTarget(home), []string{root, home}, nil, nil)
 	if x.reads[filepath.Join(home, ".netrc")] != 0 {
 		t.Error("netrc read")
 	}

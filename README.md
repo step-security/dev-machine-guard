@@ -371,12 +371,14 @@ See [SCAN_COVERAGE.md](SCAN_COVERAGE.md) for the full catalog of supported detec
 | Category             | Examples                                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------- |
 | IDEs & Desktop Apps  | VS Code, Cursor, Windsurf, Antigravity, Kiro, Zed, Claude, Copilot, JetBrains suite (13 IDEs), Eclipse, Android Studio |
+| IDE Security Settings | Workspace trust, automatic tasks, extension updates and signature checks for VS Code, Cursor (including Grok Build), Windsurf (including Devin), Antigravity and Kiro. Includes managed policy values and local trusted folders. |
 | AI CLI Tools         | Claude Code, Codex, Gemini CLI, Kiro CLI, GitHub Copilot CLI, Aider, OpenCode, Cursor Agent, Pi, Factory Droid, Amp, Grok Build, Kimi Code, Muse Code, Hermes Agent, Oh My Pi |
 | AI Agents            | Claude Cowork, OpenClaw, ClawdBot, GPT-Engineer                                          |
 | AI Frameworks        | Ollama, LM Studio, LocalAI, Text Generation WebUI                                        |
-| MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
-| Agent Plugins & Skills | Claude Code, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
-| IDE Extensions       | VS Code, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio        |
+| MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Devin, Kiro, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
+| Agent Plugins & Skills | Claude Code, Claude Desktop, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module and code file hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
+| AI Agent Configuration | Claude Code, Codex, GitHub Copilot, Cursor and Gemini CLI settings sources (managed, user, project): approval, permission, sandbox, command and traffic settings, rules files, and declared hooks with script hashes. Also includes Windsurf and Devin hooks. |
+| IDE Extensions       | VS Code, Cursor, Windsurf and Devin, Antigravity, Kiro, JetBrains, Eclipse, Xcode, Android Studio        |
 | Browser Extensions   | Google Chrome, Microsoft Edge, Mozilla Firefox                                           |
 | Node.js Packages     | npm, yarn, pnpm, bun (opt-in)                                                            |
 | Homebrew Packages    | Formulae and casks with rich metadata (opt-in)                                            |
@@ -508,12 +510,13 @@ Dev Machine Guard is a single compiled binary that scans your developer environm
 - IDE extension/plugin names, publishers, and versions (VS Code, Cursor, Windsurf, Antigravity, JetBrains, Eclipse, Xcode, Android Studio)
 - Browser extension records read from the browsers' own state files (Chrome, Edge, Firefox): identity, enabled state, install source, and the permissions the browser currently honours. Browsing history, cookies, saved passwords, and page content are never opened
 - MCP server configuration (server names and commands only)
+- AI agent settings sources with their approval, permission, sandbox, command and traffic settings, rules file hashes, declared hook commands and the hash of the script each command runs (home folder shown as `~`, secrets redacted)
 - Credential locations: which AI tools, MCP servers and other developer tools keep credential material on disk, with a count, file protection and location per file. AI-tool findings also distinguish API keys, recognized tool-account credentials and other secrets. This describes stored material, not current use, a paid subscription or billing. Values are read on the device and never sent. An administrator can opt in to a short hint for recognized API keys: the provider prefix with three more characters, and the last four characters
 - Node.js, Homebrew, Python, and system package listings (opt-in)
 - Package-manager configuration: effective registry, cooldown policy, and authentication surface across every scope (`.npmrc`, pnpm config, `bunfig.toml`, `.yarnrc`/`.yarnrc.yml`, `pip.conf`)
 - Suspicious files flagged by StepSecurity-maintained malicious-file rules (path and matched rule only — file contents are not collected)
 
-Detection uses platform-specific methods: `/Applications/` and `Info.plist` on macOS, `%LOCALAPPDATA%`/`%PROGRAMFILES%` and Windows Registry on Windows, `/opt`/`/usr/share`/`.desktop` files on Linux, and `$PATH` lookups on all platforms.
+Detection uses platform-specific methods: system `/Applications/` then `~/Applications/` with `Info.plist` on macOS, `%LOCALAPPDATA%`/`%PROGRAMFILES%` and Windows Registry on Windows, `/opt`/`/usr/share`/`.desktop` files on Linux, and `$PATH` lookups on all platforms.
 
 **What it does NOT collect:**
 

@@ -59,6 +59,9 @@ type ScanResult struct {
 	// Nil plugin coverage means unreported, not an empty inventory.
 	AgentPlugins *AgentPlugins `json:"agent_plugins,omitempty"`
 
+	// Nil agent configuration means unreported; the backend keeps stored state.
+	AgentConfig *AgentConfigScan `json:"agent_config,omitempty"`
+
 	Summary Summary `json:"summary"`
 }
 
@@ -218,11 +221,20 @@ type AITool struct {
 }
 
 type IDE struct {
-	IDEType     string `json:"ide_type"`
-	Version     string `json:"version"`
-	InstallPath string `json:"install_path"`
-	Vendor      string `json:"vendor"`
-	IsInstalled bool   `json:"is_installed"`
+	IDEType     string       `json:"ide_type"`
+	Version     string       `json:"version"`
+	InstallPath string       `json:"install_path"`
+	Vendor      string       `json:"vendor"`
+	IsInstalled bool         `json:"is_installed"`
+	Settings    *IDESettings `json:"settings,omitempty"`
+}
+
+// IDESettings reports security settings as written on disk.
+type IDESettings struct {
+	Unreadable     bool              `json:"unreadable,omitempty"`
+	Values         map[string]string `json:"values"`
+	Policies       map[string]string `json:"policies"`
+	TrustedFolders []string          `json:"trusted_folders"`
 }
 
 type Extension struct {
@@ -453,6 +465,7 @@ type BrewPackage struct {
 	InstallPath           string `json:"install_path,omitempty"`            // On-disk install path: <prefix>/Cellar/<name>/<version> (formulae) or <prefix>/Caskroom/<token> (casks)
 	InstallTimeUnix       int64  `json:"install_time_unix,omitempty"`       // Unix epoch when installed
 	InstalledAsDependency bool   `json:"installed_as_dependency,omitempty"` // true if pulled in by another package
+	InstalledOnRequest    *bool  `json:"installed_on_request,omitempty"`    // formulae: true if requested, false if installed as a dependency; absent when unknown
 	Deprecated            bool   `json:"deprecated,omitempty"`              // true if package is deprecated upstream
 	PouredFromBottle      bool   `json:"poured_from_bottle,omitempty"`      // true if installed from pre-built binary
 	AutoUpdates           bool   `json:"auto_updates,omitempty"`            // cask: app handles its own updates
@@ -1097,6 +1110,7 @@ const (
 const (
 	GoReasonUserUnresolved              = "user_unresolved"
 	GoReasonSkippedProtected            = "skipped_protected"
+	GoReasonRefusedNetworkVolume        = "refused_network_volume"
 	GoReasonOutsideApprovedRoots        = "outside_approved_roots"
 	GoReasonPathUnresolved              = "path_unresolved"
 	GoReasonPermissionDenied            = "permission_denied"
@@ -1446,7 +1460,7 @@ const (
 	CargoReasonPathUnresolved          = GoReasonPathUnresolved
 	CargoReasonSkippedProtected        = GoReasonSkippedProtected
 	CargoReasonOutsideApprovedRoots    = GoReasonOutsideApprovedRoots
-	CargoReasonRefusedNetworkVolume    = "refused_network_volume"
+	CargoReasonRefusedNetworkVolume    = GoReasonRefusedNetworkVolume
 	CargoReasonPermissionDenied        = GoReasonPermissionDenied
 	CargoReasonUnreadable              = "unreadable"
 	CargoReasonChangedDuringScan       = GoReasonChangedDuringScan

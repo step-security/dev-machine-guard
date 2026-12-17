@@ -1,9 +1,14 @@
 package detector
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,6 +154,7 @@ type claudeAdapter struct {
 	markets                  map[string]*claudeMarket
 	seeds                    []string
 	marketplaceRegistryError string
+	desktop                  bool // Claude Desktop's own plugin copies, not Claude Code's
 }
 
 // detectClaude inventories the Claude Code context, or returns nil when the
@@ -765,7 +771,7 @@ func (a *claudeAdapter) registryPlugin(nativeID string, rec claudeRegistryRecord
 			p.ManifestFormat = model.PluginManifestUnknown
 		}
 	}
-	a.enablement(p)
+	a.enablement(p, p.NativeID)
 	if !a.s.addPlugin(a.c, p) {
 		return
 	}
@@ -802,7 +808,7 @@ func (a *claudeAdapter) skillsDirPlugins() {
 			p.ProjectPath = r.project
 			p.InstallPath = dir
 			p.Source = &model.SourceLocator{Kind: model.PluginSourceLocal, NativeKind: "directory", Location: dir}
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if r.scope == model.PluginScopeProject {
 				// The primary working directory and session trust are not observable here.
 				p.Installed, p.EffectiveEnabled = nil, nil
@@ -991,7 +997,7 @@ func (a *claudeAdapter) directoryPlugin(gd *SkillsDetector, dir string, installe
 	p.Installed, p.FilesPresent = installed, boolPtr(true)
 	p.InstallPath, p.SourcePath = dir, dir
 	p.Source = &model.SourceLocator{Kind: model.PluginSourceLocal, NativeKind: "directory", Location: dir}
-	a.enablement(p)
+	a.enablement(p, p.NativeID)
 	if a.s.addPlugin(a.c, p) {
 		a.components(&a.c.Plugins[len(a.c.Plugins)-1], nil, nil)
 	}
@@ -1040,7 +1046,12 @@ func (a *claudeAdapter) syncedPlugins() {
 		p.FilesPresent = boolPtr(true)
 		p.InstallPath = payload
 		p.Source = &model.SourceLocator{Kind: model.PluginSourceAccount, NativeKind: claudeSyncedMarket}
-		a.enablement(p)
+		settingsID := p.NativeID
+		obj, _, _ := a.s.readJSONObject(a.gd.componentReader(payload), filepath.Join(payload, filepath.FromSlash(claudeManifestRel)))
+		if manifestName := jsonString(obj["name"]); manifestName != "" {
+			settingsID = manifestName + "@" + claudeSyncedMarket
+		}
+		a.enablement(p, settingsID)
 		if a.s.addPlugin(a.c, p) {
 			a.components(&a.c.Plugins[len(a.c.Plugins)-1], nil, nil)
 		}
@@ -1051,7 +1062,7 @@ func (a *claudeAdapter) syncedPlugins() {
 // enablement records every settings layer that names the plugin and resolves
 // the configured and effective states for the installation's own scope. The
 // effective value is claimed only when each relevant layer was readable.
-func (a *claudeAdapter) enablement(p *model.PluginObservation) {
+func (a *claudeAdapter) enablement(p *model.PluginObservation, settingsID string) {
 	// Precedence, lowest first; a higher layer replaces the whole entry.
 	order := []string{model.PluginScopeUser, model.PluginScopeProject, model.PluginScopeLocal, model.PluginScopeSystem}
 	projectScoped := p.Scope == model.PluginScopeProject || p.Scope == model.PluginScopeLocal
@@ -1072,7 +1083,7 @@ func (a *claudeAdapter) enablement(p *model.PluginObservation) {
 			if !layer.ok {
 				allReadable = false
 			}
-			v, ok := layer.enabled[p.NativeID]
+			v, ok := layer.enabled[settingsID]
 			if !ok {
 				continue
 			}
@@ -1083,7 +1094,7 @@ func (a *claudeAdapter) enablement(p *model.PluginObservation) {
 			}
 		}
 	}
-	if allReadable && projectRead && p.InstallationKind != model.PluginInstallSynced {
+	if allReadable && projectRead && (p.InstallationKind != model.PluginInstallSynced || effective != nil && !*effective) {
 		p.EffectiveEnabled = effective
 	}
 }
@@ -1112,7 +1123,7 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 		}
 	}
 	root := p.InstallPath
-	if p.SourcePath != "" && market != nil && market.obs.Source != nil && market.obs.Source.NativeKind == "directory" && market.seedRoot == "" {
+	if p.SourcePath != "" && market != nil && market.obs.Source != nil && market.obs.Source.Kind == model.PluginSourceLocal && market.seedRoot == "" {
 		root = p.SourcePath
 		if present := a.s.dirExists(a.gd, root); present == nil || !*present {
 			p.ComponentStatus = model.AgentScanStatusPartial
@@ -1227,6 +1238,9 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 	r := &pluginRootScan{s: a.s, gd: a.gd, p: p, root: root, attr: nestedAttr{
 		agent: model.AgentClaudeCode, source: "claude_plugin", vendor: "Anthropic", scope: nestedScope(p.Scope), projectPath: p.ProjectPath,
 	}}
+	if a.desktop {
+		r.attr.agent, r.attr.source = model.AgentClaudeDesktop, claudeDesktopPluginSource
+	}
 
 	skillDeclarations := origins(mf.Skills, ed.Skills, "skills")
 	selectedSkills := false
@@ -1362,7 +1376,116 @@ func (a *claudeAdapter) components(p *model.PluginObservation, entry *claudeCata
 			}
 		}
 	}
+	for _, c := range p.Components {
+		if c.Kind == model.PluginComponentHook && len(c.Modules) > 0 {
+			r.codeFiles()
+			break
+		}
+	}
+}
 
+// modCodeExts are the extensions Claude Code loads a mod module or import from.
+var modCodeExts = []string{".ts", ".tsx", ".jsx", ".js", ".mjs", ".cjs", ".mts", ".cts"}
+
+// codeFiles lists every file under the plugin root named like code, with its
+// size and hash: a superset of what the hook modules can import, since Claude
+// Code loads only files inside the plugin folder. Symlinks are not followed: a
+// link inside the folder names a file listed under its real path, and Claude
+// Code refuses one that leaves it. Generated types and .git are skipped.
+func (r *pluginRootScan) codeFiles() {
+	var files []model.ModCodeFile
+	var total int64
+	partial, limited := false, false
+	visited := 0
+	var walk func(dir, rel string, depth int)
+	walk = func(dir, rel string, depth int) {
+		visited++
+		if visited > maxComponentDirs {
+			limited = true
+			return
+		}
+		if r.s.ctx.Err() != nil {
+			partial = true
+			return
+		}
+		entries, code := r.s.listDir(r.gd, dir)
+		if code != "" {
+			partial = true
+			return
+		}
+		slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+		for _, e := range entries {
+			if limited || r.s.ctx.Err() != nil {
+				return
+			}
+			name := e.Name()
+			p, childRel := filepath.Join(dir, name), path.Join(rel, name)
+			isCode := slices.Contains(modCodeExts, strings.ToLower(path.Ext(name)))
+			switch {
+			case e.Type()&fs.ModeSymlink != 0:
+				continue
+			case e.IsDir():
+				if name == ".git" || childRel == ".claude-plugin/types" {
+					continue
+				}
+			case !isCode:
+				continue
+			}
+			// A placeholder's stat comes from the listing; listing the folder
+			// or reading the file would start a download.
+			fi, err := e.Info()
+			if err != nil || r.s.d.placeholder(fi, p) {
+				partial = true
+				continue
+			}
+			if e.IsDir() {
+				if depth == maxComponentWalkDepth {
+					partial = true
+					continue
+				}
+				walk(p, childRel, depth+1)
+				continue
+			}
+			if len(files) == maxModCodeFiles || total+fi.Size() > maxModCodeBytes {
+				limited = true
+				return
+			}
+			meta := r.s.hashFile(r.gd, p, &r.s.modHashes, &r.s.modFiles, maxModFileReads)
+			switch {
+			case meta.code == model.AgentScanErrLimitExceeded:
+				limited = true
+				return
+			case meta.status != model.AgentConfigScriptHashed:
+				partial = true
+			case total+meta.size > maxModCodeBytes:
+				limited = true
+				return
+			default:
+				total += meta.size
+				files = append(files, model.ModCodeFile{Path: childRel, SizeBytes: meta.size, SHA256: meta.hash})
+			}
+		}
+	}
+	walk(r.root, "", 0)
+	if r.s.ctx.Err() != nil {
+		partial = true
+	}
+	slices.SortFunc(files, func(a, b model.ModCodeFile) int { return strings.Compare(a.Path, b.Path) })
+	r.p.CodeFiles, r.p.CodeFileCount = files, len(files)
+	switch {
+	case limited:
+		r.p.CodeFilesStatus = model.ModCodeFilesLimitExceeded
+	case partial:
+		r.p.CodeFilesStatus = model.ModCodeFilesPartial
+	default:
+		r.p.CodeFilesStatus = model.ModCodeFilesComplete
+		var lines strings.Builder
+		for _, f := range files {
+			lines.WriteString(f.SHA256 + "  " + f.Path + "\n")
+		}
+		sum := sha256.Sum256([]byte(lines.String()))
+		r.p.CodeFilesDigest = hex.EncodeToString(sum[:])
+	}
 }
 
 // skillsUnder emits every skill directory found under dir with the plugin's

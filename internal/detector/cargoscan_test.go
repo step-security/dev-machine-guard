@@ -22,7 +22,7 @@ import (
 func cargoTestScan(t *testing.T, home, code string) (*model.CargoInventory, *model.CargoConfigAudit) {
 	t.Helper()
 	exec := &goTrap{Executor: executor.NewReal(), t: t, current: &user.User{Username: "agent", Uid: "1001"}}
-	return NewCargoScanner(exec, progress.NewNoop()).Scan(context.Background(), goTestTarget(home), []string{code}, nil)
+	return NewCargoScanner(exec, progress.NewNoop()).Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
 }
 
 func cargoWritePackage(t *testing.T, dir, name string) {
@@ -58,6 +58,72 @@ func TestCargoScan_CleanScanHasNoNullArrays(t *testing.T) {
 		if bytes.Contains(b, []byte("null")) {
 			t.Errorf("%s serializes a null: %s", name, b)
 		}
+	}
+}
+
+func TestCargoScan_ProtectedFolderReportedOnce(t *testing.T) {
+	home := goTestHome(t)
+	code := filepath.Join(home, "code")
+	private := filepath.Join(code, "private")
+	cargoWritePackage(t, filepath.Join(code, "app"), "app")
+	cargoWritePackage(t, private, "private")
+
+	exec := &goTrap{Executor: executor.NewReal(), t: t, current: &user.User{Username: "agent", Uid: "1001"}}
+	s := NewCargoScanner(exec, progress.NewNoop())
+	s.protection = func(string, *bool, *bool, []string) (func(string) string, func(string) bool) {
+		return func(p string) string {
+			if p == private || goPathWithin(p, private) {
+				return model.CargoReasonSkippedProtected
+			}
+			return ""
+		}, func(string) bool { return false }
+	}
+	inv, _ := s.Scan(context.Background(), goTestTarget(home), []string{code}, nil, nil)
+
+	if inv.Status != model.CargoStatusPartial || !slices.Equal(inv.Reasons, []string{model.CargoReasonSkippedProtected}) {
+		t.Errorf("inventory = %s %v, want partial with skipped_protected", inv.Status, inv.Reasons)
+	}
+	for _, src := range inv.Sources {
+		if src.Kind == model.CargoSourceProjectSearchRoot && (src.Status != model.CargoStatusComplete || len(src.Reasons) != 0) {
+			t.Errorf("root = %s %v, want complete with no reasons", src.Status, src.Reasons)
+		}
+	}
+	for _, p := range inv.Packages {
+		if p.PackageName == "private" {
+			t.Errorf("protected package was read: %+v", p)
+		}
+	}
+}
+
+func TestParseCargoLock_Formats(t *testing.T) {
+	const pkg = `
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`
+	const v1Metadata = `
+[metadata]
+"checksum serde 1.0.200 (registry+https://github.com/rust-lang/crates.io-index)" = "abc"
+`
+	tests := []struct {
+		name, data, reason string
+		entries            int
+	}{
+		{"format 1", pkg + v1Metadata, "", 1},
+		{"format 2", pkg, "", 1},
+		{"format 3", "version = 3" + pkg, "", 1},
+		{"format 4", "version = 4" + pkg, "", 1},
+		{"future format", "version = 5" + pkg, model.CargoReasonUnsupportedFormat, 0},
+		{"quoted version", `version = "3"` + pkg, model.CargoReasonParseError, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			entries, reason := parseCargoLock([]byte(tc.data))
+			if reason != tc.reason || len(entries) != tc.entries {
+				t.Errorf("parseCargoLock = %d entries, %q; want %d, %q", len(entries), reason, tc.entries, tc.reason)
+			}
+		})
 	}
 }
 

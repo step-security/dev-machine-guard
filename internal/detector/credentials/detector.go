@@ -66,8 +66,9 @@ func (d *Detector) WithProjects(p ProjectCandidates) *Detector {
 	return d
 }
 
-// WithKeyFragments has recognized provider keys in the AI-tool and MCP sources
-// leave a bounded fragment on their finding. Off unless the tenant opted in.
+// WithKeyFragments has recognized provider keys in the AI-tool and MCP sources,
+// and GitHub tokens in the GitHub CLI's hosts file, leave a bounded fragment on
+// their finding. Off unless the tenant opted in.
 func (d *Detector) WithKeyFragments(on bool) *Detector {
 	d.keyFragments = on
 	return d
@@ -255,7 +256,7 @@ func (d *Detector) collectCandidate(ctx context.Context, scan *scanState, s sour
 		return false
 	}
 
-	obs, resolved, info, truncated, err := d.observe(s, path, resolver)
+	p, resolved, info, truncated, err := d.observe(s, path, resolver)
 	switch {
 	case err == nil:
 	case os.IsNotExist(err):
@@ -276,50 +277,31 @@ func (d *Detector) collectCandidate(ctx context.Context, scan *scanState, s sour
 	if s.Mode == readKeyDir {
 		return d.collectKeyDir(ctx, scan, s, path, resolver)
 	}
-	if truncated || obs.Capped {
-		// The parse saw a prefix of a longer document, or stopped counting at a
-		// bound of its own, so its count is a lower bound. Recorded before the
-		// count is looked at: a document whose credentials sit past the cap would
-		// otherwise read as empty and complete.
-		scan.markCapped(s.ID)
-	}
-	if obs.Unrecognized {
-		// Recorded before the count, and independently of it: a file can hold one
-		// confirmed credential and one entry this build cannot read, and reporting
-		// only the finding would present the rest of the file as clean.
-		scan.addErrorOnce(s.ID, model.CredentialReasonUnrecognizedFormat)
-	}
-	if obs.Count == 0 {
-		// The file is there and holds no credential material. A finding would
-		// assert something is in it.
-		return false
-	}
-
-	scan.addFinding(d.buildFinding(ctx, scan, s, path, resolved, info, obs))
-	return true
+	d.record(ctx, scan, s, path, resolved, info, truncated, p)
+	return p.Count > 0
 }
 
 // observe resolves a location, reads it, and classifies whatever came back. One
 // resolution and one read serve the whole candidate: the metadata is that of the
 // bytes read, not of a second look.
-func (d *Detector) observe(s source, path string, resolver *safepath.Resolver) (obs observation, resolved string, info os.FileInfo, truncated bool, err error) {
+func (d *Detector) observe(s source, path string, resolver *safepath.Resolver) (p parsed, resolved string, info os.FileInfo, truncated bool, err error) {
 	data, resolved, info, truncated, err := resolver.Read(path, s.MaxBytes)
 	if err != nil {
-		return observation{}, "", nil, false, err
+		return parsed{}, "", nil, false, err
 	}
 	if info.IsDir() {
 		// Nothing was read because there was nothing to read; the caller reports
 		// the shape mismatch from info.
-		return observation{}, resolved, info, false, nil
+		return parsed{}, resolved, info, false, nil
 	}
 	if hasUTF16BOM(data) {
 		// These parsers are byte-oriented, so a two-byte encoding parses to
 		// almost nothing rather than failing, and a file holding credentials
 		// would read as holding none. Reporting the encoding is the only
 		// outcome that does not under-report.
-		return observation{}, "", nil, false, errUnsupportedEncoding
+		return parsed{}, "", nil, false, errUnsupportedEncoding
 	}
-	return parseSource(s, data), resolved, info, truncated, nil
+	return parseSource(s, data, d.keyFragments), resolved, info, truncated, nil
 }
 
 // collectKeyDir lists the key directory and classifies each key in it. Each key
@@ -660,7 +642,8 @@ func (d *Detector) record(ctx context.Context, scan *scanState, s source, path, 
 		return
 	}
 	finding := d.buildFinding(ctx, scan, s, path, resolved, info, p.observation)
-	if s.Category == model.CredentialCategoryAITools {
+	// The GitHub CLI's count is hosts, so its kinds say what the hosts hold.
+	if s.Category == model.CredentialCategoryAITools || s.ID == sourceGitHubCLIHosts {
 		finding.Kinds = new(p.Kinds)
 	}
 	at := scan.addFinding(finding)

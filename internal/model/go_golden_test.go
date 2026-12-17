@@ -260,6 +260,7 @@ func TestGoGolden_CoversTheWholeVocabulary(t *testing.T) {
 		{GoConfigUnsupported, "unsupported"},
 		{GoReasonUserUnresolved, "user_unresolved"},
 		{GoReasonSkippedProtected, "skipped_protected"},
+		{GoReasonRefusedNetworkVolume, "refused_network_volume"},
 		{GoReasonOutsideApprovedRoots, "outside_approved_roots"},
 		{GoReasonPathUnresolved, "path_unresolved"},
 		{GoReasonPermissionDenied, "permission_denied"},

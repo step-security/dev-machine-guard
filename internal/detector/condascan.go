@@ -41,7 +41,7 @@ var (
 type CondaScanner struct {
 	exec       executor.Executor
 	log        *progress.Logger
-	protection func(string, *bool, []string) (func(string) string, func(string) bool)
+	protection func(string, *bool, *bool, []string) (func(string) string, func(string) bool)
 }
 
 func NewCondaScanner(exec executor.Executor, log *progress.Logger) *CondaScanner {
@@ -87,7 +87,7 @@ func emptyCondaInventory() model.CondaInventory {
 	return model.CondaInventory{SchemaVersion: model.CondaInventorySchemaVersion, Status: "complete", Reasons: []string{}, Sources: []model.CondaSource{}, Projects: []model.CondaProject{}, Packages: []model.CondaPackage{}}
 }
 
-func (s *CondaScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.CondaInventory, *model.CondaConfigAudit) {
+func (s *CondaScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.CondaInventory, *model.CondaConfigAudit) {
 	start := time.Now()
 	inv := emptyCondaInventory()
 	configDetector := configaudit.NewCondaConfigDetector(s.exec)
@@ -96,7 +96,7 @@ func (s *CondaScanner) Scan(ctx context.Context, target *user.User, searchDirs [
 		audit := configDetector.Detect(ctx, configaudit.CondaConfigScope{}).Finish()
 		return &inv, &audit
 	}
-	guard, volume := s.protection(target.HomeDir, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(target.HomeDir, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	// Reserve the audit's separate 256 KiB allowance before collecting inventory.
 	c := &condaScan{ctx: ctx, exec: s.exec, home: filepath.Clean(target.HomeDir), identity: target.Username, goos: s.exec.GOOS(), guard: guard, volume: volume, inv: inv,
 		byID: map[string]*model.CondaSource{}, projects: map[string]*condaProjectState{}, projectDirs: map[string]string{}, locks: map[string]bool{}, diskLocks: map[string]condaDiskLock{},

@@ -248,6 +248,14 @@ func (s *Skipper) rootWithinVolume(cleanRoot string) bool {
 	return false
 }
 
+// Placeholder reports whether a listed file or folder is a cloud placeholder
+// (a macOS dataless file, a Windows recall-on-access entry) whose content or
+// listing would start a download. fi is the listing's stat result; neither
+// check reads the content.
+func Placeholder(fi os.FileInfo, path string) bool {
+	return dataless(fi) || CloudPlaceholder(path)
+}
+
 // hasPathPrefix returns true when s starts with prefix AND the character
 // immediately after is a path separator, a dot, or end-of-string. This
 // keeps a sentinel like "/Volumes/.timemachine" from matching unrelated

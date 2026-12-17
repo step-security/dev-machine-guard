@@ -83,6 +83,12 @@ func (s *Scanner) unixRoots(darwin bool) []walkRoot {
 			walkRoot{"/Library/Developer/CommandLineTools/usr/bin", 0, nil, 0},
 			walkRoot{"/Applications", 7, nil, appsBudget},
 		)
+		if apps := h("Applications"); apps != "" {
+			// The generic home walk skips directory symlinks.
+			if _, err := s.exec.Readlink(apps); err != nil {
+				roots = append(roots, walkRoot{apps, 7, nil, appsBudget})
+			}
+		}
 	}
 	for _, kv := range []struct {
 		env   string

@@ -10,6 +10,50 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
+func TestEclipsePluginBundleLocation(t *testing.T) {
+	const home = "/Users/widgets"
+	const systemApp = "/Applications/Eclipse.app"
+	userApp := filepath.Join(home, systemApp)
+	for _, tc := range []struct {
+		name, goos string
+		systemApp  bool
+		wantApp    string
+		wantDirs   []string
+	}{
+		{"user bundle", "darwin", false, userApp, []string{"features", "dropins"}},
+		{"both bundles", "darwin", true, systemApp, []string{"features"}},
+		{"linux user bundle", "linux", false, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := executor.NewMock()
+			m.SetGOOS(tc.goos)
+			m.SetHomeDir(home)
+			m.SetDir(userApp)
+			const entry = "widgets_1.0.jar"
+			addPlugin := func(app, dir string) {
+				m.SetDirEntries(filepath.Join(app, "Contents", "Eclipse", dir), []os.DirEntry{executor.MockDirEntry(entry, false)})
+			}
+			addPlugin(userApp, "features")
+			addPlugin(userApp, "dropins")
+			if tc.systemApp {
+				m.SetDir(systemApp)
+				addPlugin(systemApp, "features")
+			}
+
+			got := NewExtensionDetector(m).DetectEclipsePlugins(t.Context(), nil)
+			if len(got) != len(tc.wantDirs) {
+				t.Fatalf("plugins = %+v, want directories %v", got, tc.wantDirs)
+			}
+			for i, dir := range tc.wantDirs {
+				wantPath := filepath.Join(tc.wantApp, "Contents", "Eclipse", dir, entry)
+				if got[i].InstallPath != wantPath || got[i].Source != "user_installed" {
+					t.Errorf("plugin = %+v, want user_installed at %s", got[i], wantPath)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateEclipseInstall(t *testing.T) {
 	mock := executor.NewMock()
 	mock.SetGOOS("windows")

@@ -59,7 +59,7 @@ func (d *JetBrainsPluginDetector) Detect(_ context.Context, ides []model.IDE) []
 //
 // Resolution order:
 //  1. Check idea.plugins.path in user's idea.properties (custom override)
-//  2. Use default: <config-base>/<vendor>/<dataDirectoryName>/plugins/
+//  2. Use the product data directory on Linux or the config directory's plugins folder elsewhere
 func (d *JetBrainsPluginDetector) resolvePluginsDir(ide model.IDE) string {
 	info := d.readProductInfo(ide.InstallPath)
 	if info.DataDirectoryName == "" {
@@ -81,6 +81,13 @@ func (d *JetBrainsPluginDetector) resolvePluginsDir(ide model.IDE) string {
 		return customPath
 	}
 
+	if d.exec.GOOS() == model.PlatformLinux {
+		base := d.exec.Getenv("XDG_DATA_HOME")
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(getHomeDir(d.exec), ".local", "share")
+		}
+		return filepath.Join(base, vendor, info.DataDirectoryName)
+	}
 	return filepath.Join(configDir, "plugins")
 }
 

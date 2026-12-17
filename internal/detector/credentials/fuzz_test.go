@@ -16,9 +16,23 @@ var materialProtections = map[string]bool{
 // checkObservation asserts the invariants every parser owes its caller, whatever
 // it was handed. The two directions matter equally: a count with no protection
 // would reach a reader as a credential it cannot render, and a protection with no
-// count would be a state describing nothing.
-func checkObservation(t *testing.T, sourceID string, obs observation) {
+// count would be a state describing nothing. A fragment stands for a key the
+// kinds counted, so fragments never outnumber them, and the GitHub CLI's kinds
+// describe every host it counts.
+func checkObservation(t *testing.T, sourceID string, p parsed) {
 	t.Helper()
+	occurrences := 0
+	for _, hint := range p.Hints {
+		occurrences += hint.Occurrences
+	}
+	total := kindsTotal(p.Kinds)
+	if occurrences > total {
+		t.Errorf("%s: %d fragment occurrences for %d kinds", sourceID, occurrences, total)
+	}
+	if sourceID == sourceGitHubCLIHosts && total < p.Count {
+		t.Errorf("%s: kinds sum %d below count %d", sourceID, total, p.Count)
+	}
+	obs := p.observation
 	switch {
 	case obs.Count < 0:
 		t.Errorf("%s: negative count %d", sourceID, obs.Count)
@@ -31,6 +45,11 @@ func checkObservation(t *testing.T, sourceID string, obs observation) {
 			t.Errorf("%s: count %d carries protection %q, which is not a material state", sourceID, obs.Count, obs.Protection)
 		}
 	}
+}
+
+// kindsTotal sums every kind bucket.
+func kindsTotal(k model.CredentialKinds) int {
+	return k.APIKey + k.ToolAccount + k.Other + k.ClassicPAT + k.FineGrainedPAT + k.OAuthAccessToken + k.ExpiringOAuth + k.NotInFile
 }
 
 // FuzzParseSource drives every parser with arbitrary bytes. Real inputs are bounded
@@ -56,6 +75,7 @@ func FuzzParseSource(f *testing.F) {
 		"users:\n  - user:\n      token: v\n",
 		"users:\n  - user:\n      client-key-data: dmFsdWU=\n",
 		"example.invalid:\n    oauth_token: v\n",
+		"example.invalid:\n    user: a\n    users:\n        a:\n            refreshable_oauth_token:\n                access_token: v\n                refresh_token: v\n                expires_at: \"1\"\n        b:\n",
 		"machine example.invalid login u password p\n",
 		"macdef x\n",
 		"machine example.invalid login password p\n",
@@ -86,7 +106,7 @@ func FuzzParseSource(f *testing.F) {
 				// listing drives, not through the dispatch; it is driven below.
 				continue
 			}
-			checkObservation(t, s.ID, parseSource(s, data))
+			checkObservation(t, s.ID, parseSource(s, data, true))
 		}
 		state, material, _ := classifySSHKey(data)
 		switch {

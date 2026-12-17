@@ -150,7 +150,7 @@ func TestStartupFailureIsLogged(t *testing.T) {
 	}
 }
 
-func TestStopWaitsForHeartbeat(t *testing.T) {
+func TestStopHandledDuringHeartbeat(t *testing.T) {
 	heartbeat := make(chan struct{})
 	release := make(chan struct{})
 	r := reviewRuntime(t, func(w http.ResponseWriter, req *http.Request) {
@@ -178,22 +178,17 @@ func TestStopWaitsForHeartbeat(t *testing.T) {
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- r.control("stop", 5*time.Second) }()
-	// Keep the heartbeat in flight beyond the old one-second handoff timeout.
-	select {
-	case err := <-stopped:
-		close(release)
-		t.Fatalf("stop discarded during heartbeat: %v", err)
-	case <-time.After(1500 * time.Millisecond):
-	}
-	close(release)
+	// The heartbeat stays in flight on the backend: the stop abandons it
+	// instead of waiting for it, and is still handled, not discarded.
 	select {
 	case err := <-stopped:
 		if err != nil {
-			t.Error(err)
+			t.Errorf("stop during heartbeat: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("stop not handled")
+		t.Fatal("stop not handled while a heartbeat was in flight")
 	}
+	close(release)
 	select {
 	case err := <-done:
 		if err != nil {

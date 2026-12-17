@@ -892,6 +892,8 @@ func pluginAgentDisplayName(agent string) string {
 		return "GitHub Copilot"
 	case model.AgentPi:
 		return "Pi"
+	case model.AgentClaudeDesktop:
+		return "Claude Desktop"
 	}
 	return agent
 }

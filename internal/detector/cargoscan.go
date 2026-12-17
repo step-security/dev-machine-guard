@@ -36,7 +36,7 @@ type CargoScanner struct {
 	log  *progress.Logger
 	// protection builds the path guards; a seam so tests can place protected
 	// directories and network volumes under a temp home.
-	protection func(home string, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
+	protection func(home string, includeTCCProtected, includeNetworkVolumes *bool, searchDirs []string) (protected func(string) string, volume func(string) bool)
 }
 
 // NewCargoScanner must be given the raw executor, never a UserAwareExecutor,
@@ -94,7 +94,7 @@ type cargoManifestState struct {
 // service identity is declined with user_unresolved and no filesystem
 // access: a root account's home is never a silent substitute for the
 // developer's.
-func (s *CargoScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeNetworkVolumes *bool) (*model.CargoInventory, *model.CargoConfigAudit) {
+func (s *CargoScanner) Scan(ctx context.Context, target *user.User, searchDirs []string, includeTCCProtected, includeNetworkVolumes *bool) (*model.CargoInventory, *model.CargoConfigAudit) {
 	start := time.Now()
 	detector := configaudit.NewCargoConfigDetector(s.exec)
 	if target == nil || target.Username == "" || target.HomeDir == "" || isGoServiceIdentity(s.exec.GOOS(), target) {
@@ -106,7 +106,7 @@ func (s *CargoScanner) Scan(ctx context.Context, target *user.User, searchDirs [
 	}
 
 	home := filepath.Clean(target.HomeDir)
-	guard, volume := s.protection(home, includeNetworkVolumes, searchDirs)
+	guard, volume := s.protection(home, includeTCCProtected, includeNetworkVolumes, searchDirs)
 	g := &cargoScan{
 		ctx: ctx, exec: s.exec, goos: s.exec.GOOS(), identity: target.Username, home: home, guard: guard, volume: volume,
 		roots: []string{home}, byID: map[string]*model.CargoSource{}, budget: maxCargoRecords,
@@ -497,10 +497,13 @@ func (g *cargoScan) walkRoot(r cargoRoot) {
 			case cargoSkippedDirNames[e.Name()], skip[g.key(p)]:
 				continue
 			case g.guard(p) != "":
-				// Protected directories are deliberate scope; an excluded mount
-				// depends on configuration, so it must not read as deletion.
+				// A protected directory is reported once for the run and leaves
+				// the root complete. An excluded mount depends on configuration,
+				// so the root reads as partial and nothing under it as deleted.
 				if g.volume(p) {
 					cargoDegrade(r.src, model.CargoReasonRefusedNetworkVolume)
+				} else {
+					g.globalReason(model.CargoReasonSkippedProtected)
 				}
 				continue
 			case d.depth+1 > maxCargoWalkDepth:

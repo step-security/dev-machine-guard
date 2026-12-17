@@ -25,7 +25,7 @@ func TestMavenGoldenProducer(t *testing.T) {
 	root := filepath.Join(home, "projects")
 	mavenWriteFixture(t, home, root)
 	scanner, _ := mavenTestScanner(t, home)
-	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil)
+	inv, maven, gradle := scanner.Scan(context.Background(), goTestTarget(home), []string{root}, nil, nil)
 	mavenAssertRefs(t, inv)
 	type sections struct {
 		Inventory *model.MavenInventory    `json:"maven_inventory"`

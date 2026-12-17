@@ -278,6 +278,68 @@ func TestIDEDetector_Darwin_Antigravity_PackageJSONFastPath(t *testing.T) {
 	}
 }
 
+func TestIDEDetector_Darwin_ApplicationOrder(t *testing.T) {
+	const system = "/Applications/Antigravity IDE.app"
+	const systemAlt = "/Applications/Antigravity.app"
+	const home = "/Users/test"
+	user, userAlt := filepath.Join(home, system), filepath.Join(home, systemAlt)
+	for _, tc := range []struct {
+		name  string
+		paths []string
+		want  string
+	}{
+		{"both system names", []string{system, systemAlt, user}, system},
+		{"system alternate before user", []string{systemAlt, user}, systemAlt},
+		{"both user names", []string{user, userAlt}, user},
+		{"user alternate only", []string{userAlt}, userAlt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := executor.NewMock()
+			m.SetHomeDir(home)
+			for _, p := range tc.paths {
+				m.SetDir(p)
+				m.SetFile(filepath.Join(p, "Contents", "Resources", "app", "package.json"), []byte(`{"version":"1.2.3"}`))
+			}
+			ides := NewIDEDetector(m).Detect(t.Context())
+			if len(ides) != 1 || ides[0].IDEType != "antigravity" || ides[0].InstallPath != tc.want || ides[0].Version != "1.2.3" {
+				t.Errorf("got %+v, want one Antigravity 1.2.3 at %s", ides, tc.want)
+			}
+		})
+	}
+}
+
+func TestIDEDetector_Darwin_UserVersionNeverRunsBundle(t *testing.T) {
+	const home = "/Users/test"
+	app := filepath.Join(home, "Applications", "Cursor.app")
+	for _, tc := range []struct {
+		name, file, want string
+		data             []byte
+	}{
+		{"product metadata", "Contents/Resources/product-info.json", "2.3.4", []byte(`{"version":"2.3.4"}`)},
+		{"plist without identifier", "Contents/Info.plist", "3.4.5", kiroPlist("", "3.4.5")},
+		{"invalid plist", "Contents/Info.plist", "unknown", []byte("bad plist")},
+		{"no metadata", "", "unknown", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ideRunRecorder{Mock: executor.NewMock()}
+			rec.SetHomeDir(home)
+			rec.SetIsRoot(true)
+			rec.SetDir(app)
+			rec.SetFile(filepath.Join(app, "Contents", "Resources", "app", "bin", "cursor"), nil)
+			if tc.file != "" {
+				rec.SetFile(filepath.Join(app, tc.file), tc.data)
+			}
+			ide := findIDE(NewIDEDetector(rec).Detect(t.Context()), "cursor")
+			if ide == nil || ide.InstallPath != app || ide.Version != tc.want {
+				t.Errorf("got %+v, want Cursor %s at %s", ide, tc.want, app)
+			}
+			if len(rec.runs) != 0 {
+				t.Errorf("user bundle version ran %v", rec.runs)
+			}
+		})
+	}
+}
+
 // The current Antigravity ships as "Antigravity IDE.app" (verified on a real
 // install: package.json version 1.107.0, bundle id com.google.antigravity-ide).
 // The detector must find it at the renamed bundle path via AppPathAlts and
@@ -1040,6 +1102,10 @@ type ideRunRecorder struct {
 	reads []string
 }
 
+func (r *ideRunRecorder) GuardedFiles([]string, func(string) string, int64) executor.Executor {
+	return r
+}
+
 // Everything that follows a path — stat or read — lands in reads; Readlink,
 // which does not follow, deliberately does not.
 func (r *ideRunRecorder) ReadFile(path string) ([]byte, error) {
@@ -1101,6 +1167,47 @@ func TestIDEDetector_Kiro_Darwin(t *testing.T) {
 	}
 	if len(rec.runs) != 0 {
 		t.Errorf("Kiro detection must launch nothing, ran %v", rec.runs)
+	}
+}
+
+func TestIDEDetector_Kiro_Darwin_UserApplications(t *testing.T) {
+	const system = "/Applications/Kiro.app"
+	const home = "/Users/test"
+	user := filepath.Join(home, system)
+	for _, tc := range []struct {
+		name, systemID, userLink, want string
+	}{
+		{"only user install", "", "", user},
+		{"valid system wins", "dev.kiro.desktop", "", system},
+		{"invalid system falls through", "example.com", "", user},
+		{"linked user bundle", "", user, ""},
+		{"linked user Applications folder", "", filepath.Dir(user), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &ideRunRecorder{Mock: executor.NewMock()}
+			rec.SetHomeDir(home)
+			if tc.systemID != "" {
+				kiroDarwinFixture(rec.Mock)
+				rec.SetFile(filepath.Join(system, "Contents", "Info.plist"), kiroPlist(tc.systemID, "1.0.437"))
+			}
+			rec.SetDir(user)
+			rec.SetFile(filepath.Join(user, "Contents", "Resources", "app", "bin", "code"), nil)
+			rec.SetFile(filepath.Join(user, "Contents", "Info.plist"), kiroPlist("dev.kiro.desktop", "1.0.437"))
+			if tc.userLink != "" {
+				rec.SetReadlink(tc.userLink, "/elsewhere")
+			}
+			ide := findIDE(NewIDEDetector(rec).Detect(t.Context()), "kiro")
+			if tc.want == "" {
+				if ide != nil {
+					t.Errorf("accepted linked Kiro: %+v", ide)
+				}
+			} else if ide == nil || ide.InstallPath != tc.want || ide.Version != "1.0.437" {
+				t.Errorf("got %+v, want Kiro at %s", ide, tc.want)
+			}
+			if len(rec.runs) != 0 {
+				t.Errorf("Kiro detection ran %v", rec.runs)
+			}
+		})
 	}
 }
 

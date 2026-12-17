@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -55,6 +56,61 @@ func setupKillgroupOnCancel(cmd *exec.Cmd) {
 
 // runCommand runs cmd; the process-group kill is set up before Start.
 func runCommand(cmd *exec.Cmd) error { return cmd.Run() }
+
+// RunWithTimeoutEnvGraceful is RunWithTimeoutEnv for a child that can wind
+// down. When stop is closed, the child's process group gets SIGTERM; a child
+// still running grace later is killed exactly as on timeout or cancel (the
+// whole group gets SIGKILL, and WaitDelay bounds the pipe wait).
+func (r *Real) RunWithTimeoutEnvGraceful(ctx context.Context, timeout time.Duration, env map[string]string, stop <-chan struct{}, grace time.Duration, name string, args ...string) (string, string, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204 -- argv from the caller, as in RunWithTimeoutEnv; no shell
+	if len(env) > 0 {
+		cmd.Env = os.Environ()
+		for key, value := range env {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
+	setupKillgroupOnCancel(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", "", -1, err
+	}
+	exited := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-stop:
+		case <-exited:
+			return
+		}
+		// Setsid made the child its own process group leader.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-exited:
+		}
+	}()
+	err := cmd.Wait()
+	close(exited)
+	<-watched
+	if ctx.Err() == context.DeadlineExceeded {
+		return stdout.String(), stderr.String(), 124, fmt.Errorf("command timed out after %s", timeout)
+	}
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return stdout.String(), stderr.String(), exitErr.ExitCode(), nil
+		}
+		return stdout.String(), stderr.String(), -1, err
+	}
+	return stdout.String(), stderr.String(), 0, nil
+}
 
 func (r *Real) IsRoot() bool {
 	return os.Getuid() == 0

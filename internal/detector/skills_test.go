@@ -1666,9 +1666,9 @@ func TestDiscoverProjects_Truncation(t *testing.T) {
 		extra = append(extra, p)
 	}
 	info := &model.AgentSkillScanInfo{}
-	got := NewSkillsDetector(m).discoverProjects(discoverClaudeProjects(m), extra, nil, info)
-	if len(got) != maxProjects {
-		t.Errorf("discoverProjects len = %d, want %d", len(got), maxProjects)
+	got, found := NewSkillsDetector(m).discoverProjects(slices.Concat(discoverClaudeProjects(m), extra), nil, maxProjects, info)
+	if len(got) != maxProjects || found != maxProjects+50 {
+		t.Errorf("discoverProjects = %d projects, %d found, want %d, %d", len(got), found, maxProjects, maxProjects+50)
 	}
 	if !info.Truncated {
 		t.Error("expected Truncated=true")

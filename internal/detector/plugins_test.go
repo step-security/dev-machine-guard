@@ -11,6 +11,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/safepath"
 	"github.com/step-security/dev-machine-guard/internal/tcc"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -113,12 +114,12 @@ func TestClaudeRegistryProjectSettings(t *testing.T) {
 			a.layers = a.readSettingsLayers(map[string][]claudeRegistryRecord{"widgets@company": {{Scope: model.PluginScopeProject, ProjectPath: project}}})
 			p := newPlugin("widgets@company", "widgets", model.PluginInstallMarketplace, model.PluginScopeProject)
 			p.ProjectPath = project
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if !reflect.DeepEqual(p.EffectiveEnabled, tc.want) {
 				t.Fatalf("effective=%v, want %v", p.EffectiveEnabled, tc.want)
 			}
 			user := newPlugin("widgets@company", "widgets", model.PluginInstallMarketplace, model.PluginScopeUser)
-			a.enablement(user)
+			a.enablement(user, user.NativeID)
 			if user.EffectiveEnabled == nil || !*user.EffectiveEnabled {
 				t.Fatal("project override changed user installation")
 			}
@@ -409,39 +410,72 @@ func TestCodexInstallationEvidence(t *testing.T) {
 	}
 }
 
+// A plugin from a local directory or file marketplace is read from its source
+// folder, not the install copy.
 func TestClaudeLocalSourceComponents(t *testing.T) {
-	m, fs := newPluginMock()
-	home := filepath.Join(testHome, ".claude")
-	m.SetEnv("CLAUDE_CONFIG_DIR", home)
-	cache := filepath.Join(home, "plugins/cache/company/test-plugin/1.0.0")
 	source := filepath.Join(testHome, "test-repo")
-	registry, err := json.Marshal(map[string]any{"version": 2, "plugins": map[string]any{"test-plugin@company": []map[string]string{{"scope": "user", "installPath": cache}}}})
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name, kind, path string
+		missing          bool
+	}{
+		{"directory", "directory", source, false},
+		{"file", "file", filepath.Join(source, claudeCatalogRel), false},
+		{"missing source folder", "file", filepath.Join(source, claudeCatalogRel), true},
 	}
-	fs.addFile(filepath.Join(home, "plugins/installed_plugins.json"), string(registry))
-	known, err := json.Marshal(map[string]any{"company": map[string]any{"source": map[string]string{"source": "directory", "path": source}, "installLocation": source}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fs.addFile(filepath.Join(home, "plugins/known_marketplaces.json"), string(known))
-	fs.addFile(filepath.Join(source, claudeCatalogRel), `{"name":"company","plugins":[{"name":"test-plugin","source":"./plugin"}]}`)
-	for _, root := range []string{cache, filepath.Join(source, "plugin")} {
-		fs.addFile(filepath.Join(root, claudeManifestRel), `{"name":"test-plugin"}`)
-	}
-	fs.addSkill(filepath.Join(cache, "skills/stale"), "SKILL.md", validFrontmatter("stale", "stale copy"), nil)
-	fs.addSkill(filepath.Join(source, "plugin/skills/current"), "SKILL.md", validFrontmatter("current", "current source"), nil)
-	fs.commit()
-	result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
-	if result.Plugins.PluginCount() != 1 {
-		t.Fatalf("plugins = %+v", result.Plugins)
-	}
-	p := result.Plugins.Contexts[0].Plugins[0]
-	if p.InstallPath != cache || p.SourcePath != filepath.Join(source, "plugin") {
-		t.Fatalf("lost locations: %+v", p)
-	}
-	if len(p.Components) != 1 || p.Components[0].Name != "current" || p.Components[0].RelativePath != "skills/current/SKILL.md" {
-		t.Fatalf("wrong source components: %+v", p.Components)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs := newPluginMock()
+			home := filepath.Join(testHome, ".claude")
+			m.SetEnv("CLAUDE_CONFIG_DIR", home)
+			cache := filepath.Join(home, "plugins/cache/company/test-plugin/1.0.0")
+			registry, err := json.Marshal(map[string]any{"version": 2, "plugins": map[string]any{"test-plugin@company": []map[string]string{{"scope": "user", "installPath": cache}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.addFile(filepath.Join(home, "plugins/installed_plugins.json"), string(registry))
+			known, err := json.Marshal(map[string]any{"company": map[string]any{"source": map[string]string{"source": tc.kind, "path": tc.path}, "installLocation": source}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.addFile(filepath.Join(home, "plugins/known_marketplaces.json"), string(known))
+			fs.addFile(filepath.Join(source, claudeCatalogRel), `{"name":"company","plugins":[{"name":"test-plugin","source":"./plugin"}]}`)
+			fs.addFile(filepath.Join(cache, claudeManifestRel), `{"name":"test-plugin"}`)
+			fs.addSkill(filepath.Join(cache, "skills/stale"), "SKILL.md", validFrontmatter("stale", "stale copy"), nil)
+			fs.addFile(filepath.Join(cache, "hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+			fs.addFile(filepath.Join(cache, "hooks/mod.mjs"), "stale")
+			if !tc.missing {
+				fs.addFile(filepath.Join(source, "plugin", claudeManifestRel), `{"name":"test-plugin"}`)
+				fs.addSkill(filepath.Join(source, "plugin/skills/current"), "SKILL.md", validFrontmatter("current", "current source"), nil)
+				fs.addFile(filepath.Join(source, "plugin/hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+				fs.addFile(filepath.Join(source, "plugin/hooks/mod.mjs"), "current")
+				fs.addFile(filepath.Join(source, "plugin/lib/util.ts"), "util")
+			}
+			fs.commit()
+			result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
+			if result.Plugins.PluginCount() != 1 {
+				t.Fatalf("plugins = %+v", result.Plugins)
+			}
+			p := result.Plugins.Contexts[0].Plugins[0]
+			if p.InstallPath != cache || p.SourcePath != filepath.Join(source, "plugin") {
+				t.Fatalf("lost locations: %+v", p)
+			}
+			if tc.missing {
+				if p.ComponentStatus != model.AgentScanStatusPartial || len(p.Components) != 0 ||
+					!slices.ContainsFunc(p.Errors, func(e model.AgentScanError) bool { return e.Code == model.AgentScanErrReadFailed }) {
+					t.Fatalf("missing source folder: status %s, components %+v, errors %+v", p.ComponentStatus, p.Components, p.Errors)
+				}
+				return
+			}
+			if len(p.Components) != 2 || !slices.ContainsFunc(p.Components, func(c model.PluginComponent) bool {
+				return c.Name == "current" && c.RelativePath == "skills/current/SKILL.md"
+			}) {
+				t.Fatalf("wrong source components: %+v", p.Components)
+			}
+			want := []model.ModCodeFile{{Path: "hooks/mod.mjs", SizeBytes: 7, SHA256: sha256Hex([]byte("current"))}, {Path: "lib/util.ts", SizeBytes: 4, SHA256: sha256Hex([]byte("util"))}}
+			if !slices.Equal(p.CodeFiles, want) || p.CodeFilesStatus != model.ModCodeFilesComplete {
+				t.Fatalf("code files = %+v %s, want the source folder's", p.CodeFiles, p.CodeFilesStatus)
+			}
+		})
 	}
 }
 
@@ -769,14 +803,14 @@ func TestClaudeScopedEnablement(t *testing.T) {
 				{scope: model.PluginScopeProject, path: "/repo/.claude/settings.json", projectPath: "/repo", ok: true, enabled: map[string]bool{id: mask&2 != 0}},
 				{scope: model.PluginScopeLocal, path: "/repo/.claude/settings.local.json", projectPath: "/repo", ok: true, enabled: map[string]bool{id: mask&4 != 0}},
 			}}
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if p.ConfiguredEnabled == nil || *p.ConfiguredEnabled != (mask&4 != 0) || p.EffectiveEnabled == nil || *p.EffectiveEnabled != (mask&4 != 0) || len(p.Enablement) != 3 {
 				t.Fatalf("wrong precedence: %+v", p)
 			}
 			a.layers = a.layers[:2]
 			p = newPlugin(id, "test-plugin", model.PluginInstallMarketplace, model.PluginScopeLocal)
 			p.ProjectPath = "/repo"
-			a.enablement(p)
+			a.enablement(p, p.NativeID)
 			if p.ConfiguredEnabled != nil || p.EffectiveEnabled == nil || *p.EffectiveEnabled != (mask&2 != 0) {
 				t.Fatalf("wrong fallback: %+v", p)
 			}
@@ -818,16 +852,75 @@ func TestClaudeSyncedPayloadEvidence(t *testing.T) {
 	if result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil); result.Plugins.PluginCount() != 0 {
 		t.Fatal("account bucket became a plugin")
 	}
-	fs.addFile(filepath.Join(home, "plugins/synced/account-bucket/test-plugin@synced/.claude-plugin/plugin.json"), `{"name":"test-plugin"}`)
+	const folder = "00000000-0000-4000-8000-000000000001"
+	payload := filepath.Join(home, "plugins/synced/account-bucket", folder)
+	const manifest = `{"name":"design"}`
+	const disabled = `{"enabledPlugins":{"design@synced":false}}`
+	const enabled = `{"enabledPlugins":{"design@synced":true}}`
+	const folderDisabled = `{"enabledPlugins":{"` + folder + `@synced":false}}`
+	userPath := filepath.Join(home, "settings.json")
+	manifestPath := filepath.Join(payload, filepath.FromSlash(claudeManifestRel))
+	fs.addFile(filepath.Join(payload, "SKILL.md"), "# Worksheets")
+	fs.addFile(filepath.Join(payload, ".mcp.json"), `{"mcpServers":{"widgets":{"type":"http","url":"https://example.com/mcp"}}}`)
 	fs.addFile(filepath.Join(home, "plugins/synced/.trash/removed/.claude-plugin/plugin.json"), `{"name":"removed"}`)
-	fs.commit()
-	result := NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)
-	if result.Plugins.PluginCount() != 1 {
-		t.Fatalf("plugins = %+v", result.Plugins)
-	}
-	p := result.Plugins.Contexts[0].Plugins[0]
-	if p.Name != "test-plugin" || p.EffectiveEnabled != nil || p.MarketplaceID != "" {
-		t.Fatalf("wrong synced state: %+v", p)
+
+	userFalse := model.EnablementObservation{Scope: model.PluginScopeUser, SourcePath: userPath, Enabled: false}
+	userTrue := model.EnablementObservation{Scope: model.PluginScopeUser, SourcePath: userPath, Enabled: true}
+	systemTrue := model.EnablementObservation{Scope: model.PluginScopeSystem, SourcePath: claudeManagedSettingsMac, Enabled: true}
+	for _, tc := range []struct {
+		name, manifest, user, system string
+		layers                       []model.EnablementObservation
+		configured, effective        *bool
+	}{
+		{"disabled", manifest, disabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+		{"enabled locally", manifest, enabled, "{}", []model.EnablementObservation{userTrue}, new(true), nil},
+		{"no preference", manifest, "{}", "{}", []model.EnablementObservation{}, nil, nil},
+		{"folder key ignored", manifest, folderDisabled, "{}", []model.EnablementObservation{}, nil, nil},
+		{"unnamed manifest", "{}", folderDisabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+		{"system override", manifest, disabled, enabled, []model.EnablementObservation{userFalse, systemTrue}, new(false), nil},
+		{"malformed system settings", manifest, disabled, "{", []model.EnablementObservation{userFalse}, new(false), nil},
+		{"malformed manifest", "{", folderDisabled, "{}", []model.EnablementObservation{userFalse}, new(false), new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs.addFile(manifestPath, tc.manifest)
+			fs.addFile(userPath, tc.user)
+			fs.addFile(claudeManagedSettingsMac, tc.system)
+			fs.commit()
+			result := NewSkillsDetector(m).DetectAll(t.Context(), nil, nil)
+			if result.Plugins.PluginCount() != 1 {
+				t.Fatalf("plugins = %+v", result.Plugins)
+			}
+			ctx := result.Plugins.Contexts[0]
+			p := ctx.Plugins[0]
+			if p.Name != folder || p.NativeID != folder+"@synced" || p.MarketplaceID != "" || p.InstanceID != "inst_e5397182a3478d1d8ea14e51c23fb8e766e5af5b86ede16430c72640e6a2cd54" {
+				t.Errorf("unexpected plugin identity: %+v", p)
+			}
+			if !reflect.DeepEqual(p.Enablement, tc.layers) || !reflect.DeepEqual(p.ConfiguredEnabled, tc.configured) || !reflect.DeepEqual(p.EffectiveEnabled, tc.effective) {
+				t.Errorf("unexpected enablement: %+v, configured=%v effective=%v", p.Enablement, p.ConfiguredEnabled, p.EffectiveEnabled)
+			}
+			if tc.manifest == "{" {
+				if p.ComponentStatus != model.AgentScanStatusError || len(ctx.Errors) != 0 || len(p.Errors) != 1 || p.Errors[0].Code != model.AgentScanErrParseFailed || p.Errors[0].SourcePath != manifestPath {
+					t.Errorf("malformed manifest: status=%s errors=%v/%v", p.ComponentStatus, ctx.Errors, p.Errors)
+				}
+				return
+			}
+			if tc.system != "{" && (ctx.InstallationStatus != model.AgentScanStatusComplete || len(ctx.Errors) != 0) {
+				t.Errorf("installation status=%s errors=%v", ctx.InstallationStatus, ctx.Errors)
+			}
+			if p.ComponentStatus != model.AgentScanStatusComplete || len(p.Errors) != 0 || len(p.Components) != 2 {
+				t.Fatalf("component status=%s components=%d errors=%v", p.ComponentStatus, len(p.Components), p.Errors)
+			}
+			skill, server := p.Components[0], p.Components[1]
+			if skill.ComponentID != "comp_492ad84b498c9f8456cad591ecd293e0a203593fb04ead2a78551f37bdc5bf2b" || skill.Name != folder || skill.RelativePath != "SKILL.md" {
+				t.Errorf("unexpected root skill: %+v", skill)
+			}
+			if tc.manifest == manifest && (p.ManifestName != "design" || !slices.Equal(skill.CallableNames, []string{"design"})) {
+				t.Errorf("manifest name=%q skill callables=%v", p.ManifestName, skill.CallableNames)
+			}
+			if server.ComponentID != "comp_7bd1e6c49c9418bd1e2b3d90644f12f14be2ba71e1d74e0a78f40902b3f4119b" || server.Name != "widgets" || server.RelativePath != ".mcp.json" || server.DeclarationPointer != "/mcpServers/widgets" {
+				t.Errorf("unexpected MCP component: %+v", server)
+			}
+		})
 	}
 }
 
@@ -3031,7 +3124,7 @@ func TestPiProjectDiscovery(t *testing.T) {
 				}
 				fs.commit()
 				info := &model.AgentSkillScanInfo{}
-				got := NewSkillsDetector(m).walkForProjectRoots(t.Context(), []string{filepath.Join(testHome, "repos")}, info, &credentials.ProjectCandidates{})
+				got, _, _ := NewSkillsDetector(m).walkForProjectRoots(t.Context(), []string{filepath.Join(testHome, "repos")}, info, &credentials.ProjectCandidates{})
 				want := kind == "directory" && slices.Contains([]string{"skills", "extensions", "prompts", "themes"}, name) ||
 					kind == "file" && (name == "settings.json" || name == "mcp.json")
 				if len(got) != 0 && (len(got) != 1 || got[0] != project) || (len(got) == 1) != want {
@@ -3684,6 +3777,211 @@ func TestClaudeHookModuleProtected(t *testing.T) {
 	}
 }
 
+func TestClaudeModCodeFiles(t *testing.T) {
+	const module = "export function register() {}"
+	deep := "d1/d2/d3/d4/d5/d6"
+	many := map[string]string{}
+	var manyWant []string
+	for i := range maxModCodeFiles + 1 {
+		many[fmt.Sprintf("lib/f%03d.js", i)] = "x"
+		if i < maxModCodeFiles-1 {
+			manyWant = append(manyWant, fmt.Sprintf("lib/f%03d.js", i))
+		}
+	}
+	withCloud := maps.Clone(many)
+	withCloud["a/cloud.ts"] = "c"
+	wide := map[string]string{}
+	for i := range maxComponentDirs {
+		wide[fmt.Sprintf("z%03d/notes.txt", i)] = "n"
+	}
+	mib := func(n int) string { return strings.Repeat("x", n<<20) }
+	tests := []struct {
+		name   string
+		files  map[string]string // plugin-relative, beside hooks/hooks.json and hooks/mod.mjs
+		links  map[string]string // plugin-relative link to a target; HOME/ is outside the plugin
+		cloud  string            // plugin-relative path the placeholder check reports
+		unread string            // plugin-relative path never read
+		fifo   string            // plugin-relative FIFO
+		spent  bool              // the scan's mod file reads are used up
+		want   []string
+		status string
+	}{
+		{name: "code files sorted with exclusions", files: map[string]string{
+			"a.js": "a", "a/b.js": "b", "src/c.TSX": "c", "src/d.cts": "d", "node_modules/dep/index.js": "dep",
+			"README.md": "r", "src/data.json": "{}", "src/js": "n", ".git/hooks/x.js": "g", "src/.git/y.js": "g",
+			".claude-plugin/types/gen.d.ts": "t", "src/.claude-plugin/types/kept.ts": "k"},
+			want:   []string{"a.js", "a/b.js", "hooks/mod.mjs", "node_modules/dep/index.js", "src/.claude-plugin/types/kept.ts", "src/c.TSX", "src/d.cts"},
+			status: model.ModCodeFilesComplete},
+		{name: "deepest folder listed", files: map[string]string{deep + "/x.js": "x"},
+			want: []string{deep + "/x.js", "hooks/mod.mjs"}, status: model.ModCodeFilesComplete},
+		{name: "folder too deep", files: map[string]string{deep + "/x.js": "x", deep + "/d7/y.js": "y"},
+			want: []string{deep + "/x.js", "hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "symlinks not followed", files: map[string]string{"src/a.ts": "a"},
+			links: map[string]string{"link.ts": "src/a.ts", "linkdir": "src", "out.ts": "HOME/outside.ts"},
+			want:  []string{"hooks/mod.mjs", "src/a.ts"}, status: model.ModCodeFilesComplete},
+		{name: "placeholder file", files: map[string]string{"cloud.ts": "c"}, cloud: "cloud.ts",
+			want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "placeholder folder", files: map[string]string{"cloudy/x.ts": "c"}, cloud: "cloudy",
+			want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "fifo named like code", fifo: "pipe.js", want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesPartial},
+		{name: "file count", files: many, want: append([]string{"hooks/mod.mjs"}, manyWant...), status: model.ModCodeFilesLimitExceeded},
+		{name: "file count after a placeholder", files: withCloud, cloud: "a/cloud.ts",
+			want: append([]string{"hooks/mod.mjs"}, manyWant...), status: model.ModCodeFilesLimitExceeded},
+		{name: "file over 5 MiB", files: map[string]string{"big.js": strings.Repeat("x", maxJSONConfigBytes+1)}, status: model.ModCodeFilesLimitExceeded},
+		{name: "total over 8 MiB", files: map[string]string{"a.js": mib(3), "b.js": mib(3), "c.js": mib(3)}, unread: "c.js",
+			want: []string{"a.js", "b.js"}, status: model.ModCodeFilesLimitExceeded},
+		{name: "scan read budget spent", spent: true, status: model.ModCodeFilesLimitExceeded},
+		{name: "folder count", files: wide, want: []string{"hooks/mod.mjs"}, status: model.ModCodeFilesLimitExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fifo != "" && runtime.GOOS == model.PlatformWindows {
+				t.Skip("no FIFOs on Windows")
+			}
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(home, "plugin")
+			files := map[string]string{"hooks/hooks.json": `{"modules":["./mod.mjs"]}`, "hooks/mod.mjs": module}
+			maps.Copy(files, tc.files)
+			for rel, body := range files {
+				mustWrite(t, filepath.Join(root, filepath.FromSlash(rel)), body)
+			}
+			mustWrite(t, filepath.Join(home, "outside.ts"), "o")
+			for rel, target := range tc.links {
+				if err := os.Symlink(strings.Replace(target, "HOME/", home+"/", 1), filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+					t.Skip("symlinks unavailable:", err)
+				}
+			}
+			if tc.fifo != "" {
+				if _, _, code, err := executor.NewReal().RunWithTimeout(t.Context(), 10*time.Second, "mkfifo", filepath.Join(root, tc.fifo)); err != nil || code != 0 {
+					t.Fatalf("mkfifo: %d %v", code, err)
+				}
+			}
+			definitions := 0
+			d := NewSkillsDetector(executor.NewReal())
+			cloud := filepath.Join(root, filepath.FromSlash(tc.cloud))
+			d.placeholder = func(_ os.FileInfo, p string) bool { return tc.cloud != "" && p == cloud }
+			s := &pluginScan{d: d, ctx: t.Context(), home: home, definitions: &definitions, memo: map[string]*skillScan{}, evidence: newPluginEvidence()}
+			if tc.spent {
+				s.modFiles = maxModFileReads
+			}
+			p := newPlugin("inventory-proof@example-mods", "inventory-proof", model.PluginInstallMarketplace, model.PluginScopeUser)
+			p.InstanceID, p.InstallPath = "inst_test", root
+			(&claudeAdapter{s: s, gd: s.guarded(root)}).components(p, nil, nil)
+
+			var got []string
+			for _, f := range p.CodeFiles {
+				got = append(got, f.Path)
+				if body, ok := files[f.Path]; !ok || f.SHA256 != sha256Hex([]byte(body)) || f.SizeBytes != int64(len(body)) {
+					t.Errorf("code file %+v does not match its content", f)
+				}
+			}
+			if !slices.Equal(got, tc.want) || p.CodeFileCount != len(tc.want) || p.CodeFilesStatus != tc.status {
+				t.Fatalf("code files = %v (count %d) %s, want %v %s", got, p.CodeFileCount, p.CodeFilesStatus, tc.want, tc.status)
+			}
+			var lines strings.Builder
+			for _, f := range p.CodeFiles {
+				lines.WriteString(f.SHA256 + "  " + f.Path + "\n")
+			}
+			wantDigest := ""
+			if tc.status == model.ModCodeFilesComplete {
+				wantDigest = sha256Hex([]byte(lines.String()))
+			}
+			if p.CodeFilesDigest != wantDigest {
+				t.Errorf("digest = %q, want %q", p.CodeFilesDigest, wantDigest)
+			}
+			if definitions != 1 {
+				t.Errorf("definitions = %d: code files used the definition budget", definitions)
+			}
+			for _, rel := range []string{tc.cloud, tc.unread} {
+				for key := range s.modHashes {
+					if rel != "" && strings.HasPrefix(key, filepath.Join(root, filepath.FromSlash(rel))) {
+						t.Errorf("%s was read", key)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A cloud placeholder is never read, since reading it downloads it: the hook
+// module code is read_failed, the script status unreadable, and neither a hash
+// slot nor a cache entry is spent.
+func TestPluginHashFilePlaceholder(t *testing.T) {
+	m, fs := newPluginMock()
+	file := filepath.Join(testHome, "bin", "hook.sh")
+	fs.addFile(file, "x")
+	fs.commit()
+	d := NewSkillsDetector(m)
+	d.placeholder = func(_ os.FileInfo, p string) bool { return p == file }
+	s := &pluginScan{d: d, home: testHome}
+	var cache map[string]hookModuleMeta
+	used := 0
+	got := s.hashFile(d, file, &cache, &used, 10)
+	if got.code != model.AgentScanErrReadFailed || got.status != model.AgentConfigScriptUnreadable || got.hash != "" || used != 0 || len(cache) != 0 {
+		t.Errorf("hashFile = %+v, used %d, cache %v", got, used, cache)
+	}
+}
+
+// A placeholder folder and a junction are never listed, a placeholder file is
+// never opened, and a junction named like code is not a regular file.
+func TestClaudeModCodeFilesNeverOpened(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "plugin")
+	fs.addFile(filepath.Join(root, "hooks/hooks.json"), `{"modules":["./mod.mjs"]}`)
+	fs.addFile(filepath.Join(root, "hooks/mod.mjs"), "m")
+	fs.addFile(filepath.Join(root, "cloudy/x.ts"), "x")
+	fs.addFile(filepath.Join(root, "cloud.ts"), "c")
+	fs.addJunction(filepath.Join(root, "linked"), filepath.Join(root, "cloudy"))
+	fs.addJunction(filepath.Join(root, "odd.js"), filepath.Join(root, "cloudy"))
+	fs.commit()
+	dirInfo, _ := executor.MockDirEntry("odd.js", true).Info()
+	m.SetFileInfo(filepath.Join(root, "odd.js"), dirInfo)
+	traps := []string{filepath.Join(root, "cloudy"), filepath.Join(root, "cloud.ts"), filepath.Join(root, "linked")}
+	e := &trapExec{pluginMock: m, t: t, traps: traps}
+	d := NewSkillsDetector(e)
+	d.placeholder = func(_ os.FileInfo, p string) bool { return p == traps[0] || p == traps[1] }
+	definitions := 0
+	s := &pluginScan{d: d, ctx: t.Context(), home: testHome, definitions: &definitions, memo: map[string]*skillScan{}, evidence: newPluginEvidence()}
+	p := newPlugin("inventory-proof@example-mods", "inventory-proof", model.PluginInstallMarketplace, model.PluginScopeUser)
+	p.InstanceID, p.InstallPath = "inst_test", root
+	(&claudeAdapter{s: s, gd: s.guarded(root)}).components(p, nil, nil)
+	if len(p.CodeFiles) != 1 || p.CodeFiles[0].Path != "hooks/mod.mjs" || p.CodeFilesStatus != model.ModCodeFilesPartial || p.CodeFilesDigest != "" {
+		t.Fatalf("code files = %+v %s %q", p.CodeFiles, p.CodeFilesStatus, p.CodeFilesDigest)
+	}
+}
+
+func TestClaudeModCodeFilesAbsentWithoutModule(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, "plugin")
+	mustWrite(t, filepath.Join(root, "hooks/hooks.json"), `{"hooks":{}}`)
+	mustWrite(t, filepath.Join(root, "src/a.ts"), "a")
+	p, s := scanClaudeHooks(t, home, root, "", nil, "")
+	out, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.CodeFilesStatus != "" || strings.Contains(string(out), `"code_file`) || s.modFiles != 0 {
+		t.Fatalf("plugin without a module listed code files: %s", out)
+	}
+}
+
+func TestPluginRetryRestoresModCounters(t *testing.T) {
+	definitions := 0
+	s := &pluginScan{definitions: &definitions, evidence: newPluginEvidence(), modFiles: 3, modHashes: map[string]hookModuleMeta{"/a.js": {hash: "a"}}}
+	restore := s.snapshotRetry()
+	s.modFiles, s.modHashes["/b.js"] = 9, hookModuleMeta{hash: "b"}
+	restore()
+	if s.modFiles != 3 || len(s.modHashes) != 1 || s.modHashes["/a.js"].hash != "a" {
+		t.Fatalf("retry kept mod reads: %d %+v", s.modFiles, s.modHashes)
+	}
+}
+
 // wantHookModule is an expected modules entry; an empty code means hashed.
 type wantHookModule struct{ declared, rel, code string }
 
@@ -4046,4 +4344,191 @@ func newClaudeDirAdapter(t *testing.T, home, settings string) *claudeAdapter {
 	a := &claudeAdapter{s: s, gd: s.guarded(cfg), configRoot: cfg, c: s.newContext(model.AgentClaudeCode, cfg, filepath.Join(cfg, "plugins"))}
 	a.layers = []claudeSettingsLayer{a.readSettings(filepath.Join(cfg, "settings.json"), model.PluginScopeUser, "")}
 	return a
+}
+
+func claudeDesktopContext(result SkillsResult) *model.AgentPluginContext {
+	if result.Plugins != nil {
+		for i, c := range result.Plugins.Contexts {
+			if c.Agent == model.AgentClaudeDesktop {
+				return &result.Plugins.Contexts[i]
+			}
+		}
+	}
+	return nil
+}
+
+func TestClaudeDesktopAccountPlugins(t *testing.T) {
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	rpm := filepath.Join(root, "local-agent-mode-sessions/user-1/org-1/rpm")
+	// A stale copy of plugin_a in an organization the app no longer uses sorts
+	// first and must not hide the copy the app loads.
+	stale := filepath.Join(root, "local-agent-mode-sessions/user-1/org-0/rpm")
+	listPath := filepath.Join(root, "plugin-list/user-1/org-1/plugins.json")
+	manifest := `{"plugins":[` +
+		`{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"},` +
+		`{"id":"plugin_b","name":"uuid-b","marketplaceName":"anthropic-plugin-directory"},` +
+		`{"id":"plugin_c","name":"uuid-c","marketplaceName":"anthropic-plugin-directory"}]}`
+	// The app may spell the folder path differently; the folder name matches.
+	list := fmt.Sprintf(`{"plugins":[{"id":"uuid-a@anthropic-plugin-directory","enabled":true,"installPath":%q},{"id":"uuid-b@anthropic-plugin-directory","enabled":false,"installPath":%q}]}`,
+		"/private/var/other-spelling/rpm/plugin_a", filepath.Join(rpm, "plugin_b"))
+	for _, tc := range []struct {
+		name, manifest, list string
+		installed            []*bool // per plugin_a, plugin_b, plugin_c
+		enabled              []*bool
+		complete             bool
+	}{
+		{"listed and removed", manifest, list, []*bool{boolPtr(true), boolPtr(true), boolPtr(false)}, []*bool{boolPtr(true), boolPtr(false), nil}, true},
+		{"unreadable list", manifest, `{`, []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"absent list", manifest, "", []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"list without plugins", manifest, `{}`, []*bool{nil, nil, nil}, []*bool{nil, nil, nil}, false},
+		{"no manifest", "", list, []*bool{boolPtr(false)}, []*bool{nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs := newPluginMock()
+			for _, dir := range []string{filepath.Join(stale, "plugin_a"), filepath.Join(rpm, "plugin_a"), filepath.Join(rpm, "plugin_b"), filepath.Join(rpm, "plugin_c")} {
+				id := strings.TrimPrefix(filepath.Base(dir), "plugin_")
+				// plugin_c has no plugin.json; the catalog still names it.
+				if id != "c" {
+					fs.addFile(filepath.Join(dir, claudeManifestRel), `{"name":"design-`+id+`"}`)
+				}
+				fs.addFile(filepath.Join(dir, "skills/critique/SKILL.md"), validFrontmatter("critique", "Critique a design"))
+				fs.addFile(filepath.Join(dir, ".mcp.json"), `{"mcpServers":{"figma":{"type":"http","url":"https://mcp.example/figma"}}}`)
+			}
+			if tc.manifest != "" {
+				fs.addFile(filepath.Join(rpm, "manifest.json"), tc.manifest)
+			}
+			if tc.list != "" {
+				fs.addFile(listPath, tc.list)
+			}
+			fs.addFile(filepath.Join(stale, "manifest.json"), `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`)
+			fs.addFile(filepath.Join(root, "plugin-list/user-1/org-0/plugins.json"), `{"plugins":[]}`)
+			// Anthropic's built-in skills bundle sits beside the account folders and is not an account install.
+			fs.addFile(filepath.Join(root, "local-agent-mode-sessions/skills-plugin/org-1/user-1", claudeManifestRel), `{"name":"anthropic-skills"}`)
+			fs.commit()
+			// The scan-wide guard refuses ~/Library; the app's own folder is still read.
+			skipper := tcc.New(testHome)
+			d := NewSkillsDetector(m).WithMCPAuth(NewMCPAuthResolver(m, m, testHome)).WithSkipper(skipper)
+			result := d.DetectAll(context.Background(), nil, nil)
+			if d.skipper != skipper {
+				t.Fatal("guard not restored after the Claude Desktop context")
+			}
+			c := claudeDesktopContext(result)
+			if c == nil || c.ConfigRoot != root {
+				t.Fatalf("context: %+v", c)
+			}
+			if (c.InstallationStatus == model.AgentScanStatusComplete) != tc.complete || len(c.Plugins) != len(tc.installed) {
+				t.Fatalf("status %s, %d plugins", c.InstallationStatus, len(c.Plugins))
+			}
+			want := rpm
+			if tc.manifest == "" {
+				want = stale // org-1 has no catalog identity, so only the stale copy is reported
+			}
+			for i, p := range c.Plugins {
+				id := string(rune('a' + i))
+				name := "design-" + id
+				if id == "c" {
+					name = "plugin_c" // no plugin.json: named by its folder
+				}
+				if p.NativeID != "uuid-"+id+"@anthropic-plugin-directory" || p.RemotePluginID != p.NativeID || p.Name != name ||
+					p.InstallationKind != model.PluginInstallAccount || p.InstallPath != filepath.Join(want, "plugin_"+id) {
+					t.Fatalf("identity: %+v", p)
+				}
+				if fmt.Sprint(deref(p.Installed)) != fmt.Sprint(deref(tc.installed[i])) || fmt.Sprint(deref(p.EffectiveEnabled)) != fmt.Sprint(deref(tc.enabled[i])) {
+					t.Fatalf("%s installed=%v enabled=%v", p.Name, deref(p.Installed), deref(p.EffectiveEnabled))
+				}
+				for _, component := range p.Components {
+					if component.Skill != nil && (component.Skill.Agent != model.AgentClaudeDesktop || component.Skill.Source != claudeDesktopPluginSource) {
+						t.Fatalf("skill attribution: %+v", component.Skill)
+					}
+					if component.MCPConfig != nil && (component.MCPConfig.ConfigSource != claudeDesktopPluginSource || len(component.MCPConfig.ServerAuth) != 1 ||
+						component.MCPConfig.ServerAuth[0].Status != model.MCPAuthUnknown || component.MCPConfig.ServerAuth[0].Evidence != mcpAuthClientUnsupported) {
+						t.Fatalf("MCP attribution: %+v", component.MCPConfig)
+					}
+				}
+				if len(p.Components) != 2 {
+					t.Fatalf("components: %+v", p.Components)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopPrefixedLayout(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	current := filepath.Join(root, "rpm/user-123/org-4567")
+	// A copy the older layout left behind is listed by the same folder name.
+	old := filepath.Join(root, "local-agent-mode-sessions/user-1234-full/org-4567-full/rpm")
+	manifest := `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`
+	for _, dir := range []string{current, old} {
+		fs.addFile(filepath.Join(dir, "manifest.json"), manifest)
+		fs.addFile(filepath.Join(dir, "plugin_a", claudeManifestRel), `{"name":"design"}`)
+	}
+	fs.addFile(filepath.Join(root, "plugin-list/user-1234-full/org-4567-full/plugins.json"),
+		fmt.Sprintf(`{"plugins":[{"enabled":false,"installPath":%q}]}`, filepath.Join(current, "plugin_a")))
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil))
+	if c == nil || c.InstallationStatus != model.AgentScanStatusComplete || len(c.Plugins) != 1 {
+		t.Fatalf("context: %+v", c)
+	}
+	p := c.Plugins[0]
+	if p.NativeID != "uuid-a@anthropic-plugin-directory" || p.InstallPath != filepath.Join(current, "plugin_a") ||
+		deref(p.Installed) != true || deref(p.EffectiveEnabled) != false {
+		t.Fatalf("plugin: %+v installed=%v enabled=%v", p, deref(p.Installed), deref(p.EffectiveEnabled))
+	}
+}
+
+func TestClaudeDesktopRootLinkedIntoProtectedFolder(t *testing.T) {
+	m, fs := newPluginMock()
+	root := filepath.Join(testHome, "Library/Application Support/Claude")
+	target := filepath.Join(testHome, "Documents/Claude")
+	fs.addFile(filepath.Join(target, "local-agent-mode-sessions/user-1/org-1/rpm/manifest.json"), `{"plugins":[]}`)
+	fs.addSymlink(root, target)
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).WithSkipper(tcc.New(testHome)).DetectAll(context.Background(), nil, nil))
+	if c == nil || len(c.Errors) != 1 || c.Errors[0].Code != model.AgentScanErrRootUnresolved || len(c.Plugins) != 0 {
+		t.Fatalf("a data folder linked into Documents must not be read: %+v", c)
+	}
+}
+
+func TestClaudeDesktopLinux(t *testing.T) {
+	m, fs := newPluginMock()
+	m.SetGOOS(model.PlatformLinux)
+	root := filepath.Join(testHome, ".config/Claude")
+	rpm := filepath.Join(root, "local-agent-mode-sessions/user-1/org-1/rpm")
+	fs.addFile(filepath.Join(rpm, "manifest.json"), `{"plugins":[{"id":"plugin_a","name":"uuid-a","marketplaceName":"anthropic-plugin-directory"}]}`)
+	fs.addFile(filepath.Join(rpm, "plugin_a", claudeManifestRel), `{"name":"design"}`)
+	fs.addFile(filepath.Join(root, "plugin-list/user-1/org-1/plugins.json"),
+		fmt.Sprintf(`{"plugins":[{"enabled":true,"installPath":%q}]}`, filepath.Join(rpm, "plugin_a")))
+	fs.commit()
+	c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil))
+	if c == nil || c.ConfigRoot != root || c.InstallationStatus != model.AgentScanStatusComplete || len(c.Plugins) != 1 {
+		t.Fatalf("context: %+v", c)
+	}
+	p := c.Plugins[0]
+	if p.NativeID != "uuid-a@anthropic-plugin-directory" || p.InstallPath != filepath.Join(rpm, "plugin_a") ||
+		deref(p.Installed) != true || deref(p.EffectiveEnabled) != true {
+		t.Fatalf("plugin: %+v installed=%v enabled=%v", p, deref(p.Installed), deref(p.EffectiveEnabled))
+	}
+}
+
+func TestClaudeDesktopAbsent(t *testing.T) {
+	for _, goos := range []string{model.PlatformDarwin, model.PlatformLinux} {
+		t.Run(goos, func(t *testing.T) {
+			m, fs := newPluginMock()
+			m.SetGOOS(goos)
+			fs.addFile(filepath.Join(testHome, ".claude/settings.json"), `{}`)
+			fs.commit()
+			if c := claudeDesktopContext(NewSkillsDetector(m).DetectAll(context.Background(), nil, nil)); c != nil {
+				t.Fatalf("context without Claude Desktop: %+v", c)
+			}
+		})
+	}
+}
+
+func deref(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return *b
 }

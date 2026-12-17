@@ -26,21 +26,21 @@ var jetbrainsProductDir = map[string]string{
 	"Fleet":        "fleet",
 }
 
-// jetbrainsAppBundlePaths maps ide_type to the bundled plugins path inside the .app.
+// jetbrainsAppBundlePaths maps ide_type to the system app bundle.
 var jetbrainsAppBundlePaths = map[string]string{
-	"intellij_idea":    "/Applications/IntelliJ IDEA.app/Contents/plugins",
-	"intellij_idea_ce": "/Applications/IntelliJ IDEA CE.app/Contents/plugins",
-	"pycharm":          "/Applications/PyCharm.app/Contents/plugins",
-	"pycharm_ce":       "/Applications/PyCharm CE.app/Contents/plugins",
-	"webstorm":         "/Applications/WebStorm.app/Contents/plugins",
-	"goland":           "/Applications/GoLand.app/Contents/plugins",
-	"rider":            "/Applications/Rider.app/Contents/plugins",
-	"phpstorm":         "/Applications/PhpStorm.app/Contents/plugins",
-	"rubymine":         "/Applications/RubyMine.app/Contents/plugins",
-	"clion":            "/Applications/CLion.app/Contents/plugins",
-	"datagrip":         "/Applications/DataGrip.app/Contents/plugins",
-	"fleet":            "/Applications/Fleet.app/Contents/plugins",
-	"android_studio":   "/Applications/Android Studio.app/Contents/plugins",
+	"intellij_idea":    "/Applications/IntelliJ IDEA.app",
+	"intellij_idea_ce": "/Applications/IntelliJ IDEA CE.app",
+	"pycharm":          "/Applications/PyCharm.app",
+	"pycharm_ce":       "/Applications/PyCharm CE.app",
+	"webstorm":         "/Applications/WebStorm.app",
+	"goland":           "/Applications/GoLand.app",
+	"rider":            "/Applications/Rider.app",
+	"phpstorm":         "/Applications/PhpStorm.app",
+	"rubymine":         "/Applications/RubyMine.app",
+	"clion":            "/Applications/CLion.app",
+	"datagrip":         "/Applications/DataGrip.app",
+	"fleet":            "/Applications/Fleet.app",
+	"android_studio":   "/Applications/Android Studio.app",
 }
 
 // DetectJetBrainsPlugins scans JetBrains and Android Studio plugin directories
@@ -51,10 +51,14 @@ func (d *ExtensionDetector) DetectJetBrainsPlugins() []model.Extension {
 	homeDir := getHomeDir(d.exec)
 	var results []model.Extension
 
-	// Bundled plugins: /Applications/<IDE>.app/Contents/plugins/
+	// Select the bundle before checking its contents so two installs cannot mix.
 	for ideType, bundlePath := range jetbrainsAppBundlePaths {
-		if d.exec.DirExists(bundlePath) {
-			plugins := d.collectJetBrainsPlugins(bundlePath, ideType)
+		if d.exec.GOOS() == model.PlatformDarwin && !d.exec.DirExists(bundlePath) {
+			bundlePath = filepath.Join(homeDir, bundlePath)
+		}
+		pluginsDir := filepath.Join(bundlePath, "Contents", "plugins")
+		if d.exec.DirExists(pluginsDir) {
+			plugins := d.collectJetBrainsPlugins(pluginsDir, ideType)
 			for i := range plugins {
 				plugins[i].Source = "bundled"
 			}

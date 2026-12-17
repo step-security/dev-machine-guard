@@ -3,11 +3,21 @@
 package tcc
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// dataless reports the SF_DATALESS flag the file provider sets on an evicted
+// iCloud or File Provider entry: its content, or a folder's listing, is
+// fetched on first access.
+func dataless(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Flags&unix.SF_DATALESS != 0
+}
 
 // protectedSuffixes are paths relative to the user's home directory that
 // macOS gates behind TCC permission prompts. Categories:

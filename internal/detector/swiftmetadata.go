@@ -538,11 +538,23 @@ func parseSwiftInfoPlist(data []byte) (string, error) {
 // remote "origin" url. Includes are not followed. ok is false for more than
 // one origin url.
 func parseSwiftGitConfig(data []byte) (bare bool, origin string, ok bool) {
-	if len(data) > maxSwiftGitConfigBytes {
+	bare, origins, ok := parseGitConfig(data)
+	if !ok || len(origins) > 1 {
 		return false, "", false
 	}
+	if len(origins) == 1 {
+		origin = origins[0]
+	}
+	return bare, origin, true
+}
+
+// parseGitConfig reads a git config's literal core.bare and every remote
+// "origin" url in file order. Includes and insteadOf are not applied.
+func parseGitConfig(data []byte) (bare bool, origins []string, ok bool) {
+	if len(data) > maxSwiftGitConfigBytes {
+		return false, nil, false
+	}
 	section, sub := "", ""
-	origins := 0
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 4096), maxSwiftGitConfigBytes)
 	for sc.Scan() {
@@ -553,7 +565,7 @@ func parseSwiftGitConfig(data []byte) (bare bool, origin string, ok bool) {
 		if line[0] == '[' {
 			end := strings.IndexByte(line, ']')
 			if end < 0 {
-				return false, "", false
+				return false, nil, false
 			}
 			header := strings.TrimSpace(line[1:end])
 			section, sub = strings.ToLower(header), ""
@@ -561,7 +573,7 @@ func parseSwiftGitConfig(data []byte) (bare bool, origin string, ok bool) {
 				section = strings.ToLower(name)
 				q := strings.TrimSpace(quoted)
 				if len(q) < 2 || q[0] != '"' || q[len(q)-1] != '"' {
-					return false, "", false
+					return false, nil, false
 				}
 				sub = strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(q[1 : len(q)-1])
 			}
@@ -573,21 +585,20 @@ func parseSwiftGitConfig(data []byte) (bare bool, origin string, ok bool) {
 		key = strings.ToLower(strings.TrimSpace(key))
 		value, valid := swiftGitValue(value)
 		if !valid {
-			return false, "", false
+			return false, nil, false
 		}
 		switch {
 		case section == "core" && sub == "" && key == "bare":
 			v := strings.ToLower(value)
 			bare = !hasValue || v == "true" || v == "yes" || v == "on" || v == "1"
 		case section == "remote" && sub == "origin" && key == "url":
-			origins++
-			origin = value
+			origins = append(origins, value)
 		}
 	}
-	if sc.Err() != nil || origins > 1 {
-		return false, "", false
+	if sc.Err() != nil {
+		return false, nil, false
 	}
-	return bare, origin, true
+	return bare, origins, true
 }
 
 // swiftGitValue unquotes a git config value and drops a trailing comment.

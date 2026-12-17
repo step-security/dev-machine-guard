@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/step-security/dev-machine-guard/internal/executor"
@@ -267,6 +268,57 @@ func TestScanDepthCapAndRevisit(t *testing.T) {
 	out := f.scan("linux", "", walkRoot{f.path("a"), 1, nil, 0}, walkRoot{f.path("a"), 4, nil, 0})
 	if len(out) != 1 {
 		t.Fatalf("deeper revisit missed node: %+v", out)
+	}
+}
+
+func TestUserApplicationsRoot(t *testing.T) {
+	f := newFixture(t)
+	home := f.path("home")
+	apps := filepath.Join(home, "Applications")
+	jdk := "home/Applications/Widgets.app/Contents/jbr/Contents/Home"
+	java := f.file(jdk+"/bin/java", "", true)
+	f.file(jdk+"/release", "JAVA_VERSION=\"25.0.1\"\n", false)
+
+	for _, tt := range []struct {
+		name, goos string
+		symlink    bool
+		want       bool
+	}{
+		{"darwin", "darwin", false, true},
+		{"darwin symlink", "darwin", true, false},
+		{"linux", "linux", false, false},
+		{"windows", "windows", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := executor.NewMock()
+			m.SetGOOS(tt.goos)
+			if tt.symlink {
+				m.SetReadlink(apps, f.path("elsewhere"))
+			}
+			roots := NewScanner(m, home).roots()
+			index := func(path string) int {
+				return slices.IndexFunc(roots, func(r walkRoot) bool { return r.path == path })
+			}
+			user := index(apps)
+			if (user >= 0) != tt.want {
+				t.Fatalf("user applications root index = %d, want present %v", user, tt.want)
+			}
+			if !tt.want {
+				return
+			}
+			system, generic := index("/Applications"), index(home)
+			if system < 0 || system >= user || user >= generic {
+				t.Fatalf("root order: system=%d user=%d home=%d", system, user, generic)
+			}
+			if r := roots[user]; r.depth != 7 || r.budget != appsBudget {
+				t.Fatalf("user applications root = %+v", r)
+			}
+			got := f.scan(tt.goos, home, roots[user], roots[generic])
+			if len(got) != 1 || got[0].ExecutablePath != java || got[0].Version != "25.0.1" ||
+				got[0].Scope != "user" || got[0].Source != "bundled" || got[0].BundledBy != "Widgets" {
+				t.Fatalf("bundled java = %+v", got)
+			}
+		})
 	}
 }
 
