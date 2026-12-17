@@ -1076,6 +1076,13 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			brewScanner := detector.NewBrewScanner(userExec, log)
 			brewScans = append(brewScans, brewScanner.FormulaeResult(brewFormulae, formulaeErr))
 			brewScans = append(brewScans, brewScanner.CasksResult(brewCasks, casksErr))
+			if formulaeErr != nil || casksErr != nil {
+				// A server removes every stored package that a sent scan omits,
+				// whatever the other scan says, so neither scan goes until both
+				// listings complete. The rich lists still go; without scans the
+				// server reconciles nothing.
+				brewScans = nil
+			}
 			log.Progress("  Raw scans: %d (synthesized)", len(brewScans))
 		} else {
 			log.Progress("  Homebrew not found")
@@ -1763,8 +1770,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 			NodePackagesScanMs:    nodeScanMs,
 			NodeGlobalPkgsCount:   len(globalPkgs),
 			NodeProjectsCount:     len(nodeProjects),
-			BrewFormulaeCount:     brewFormulaeCount(brewScans),
-			BrewCasksCount:        brewCasksCount(brewScans),
+			BrewFormulaeCount:     len(brewFormulae),
+			BrewCasksCount:        len(brewCasks),
 			PythonGlobalPkgsCount: len(pythonGlobalPkgs),
 			PythonProjectsCount:   len(pythonProjects),
 			SystemPackagesCount:   totalSystemPackagesCount(systemPackageScans),
@@ -1929,24 +1936,6 @@ func decodeBase64OrRaw(s string) []byte {
 		return []byte(s)
 	}
 	return decoded
-}
-
-func brewFormulaeCount(scans []model.BrewScanResult) int {
-	for _, s := range scans {
-		if s.ScanType == "formulae" {
-			return s.LineCount
-		}
-	}
-	return 0
-}
-
-func brewCasksCount(scans []model.BrewScanResult) int {
-	for _, s := range scans {
-		if s.ScanType == "casks" {
-			return s.LineCount
-		}
-	}
-	return 0
 }
 
 func runtimeScanCount(r *model.RuntimeScanResult) int {

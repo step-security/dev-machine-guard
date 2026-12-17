@@ -465,6 +465,7 @@ type BrewPackage struct {
 	InstallPath           string `json:"install_path,omitempty"`            // On-disk install path: <prefix>/Cellar/<name>/<version> (formulae) or <prefix>/Caskroom/<token> (casks)
 	InstallTimeUnix       int64  `json:"install_time_unix,omitempty"`       // Unix epoch when installed
 	InstalledAsDependency bool   `json:"installed_as_dependency,omitempty"` // true if pulled in by another package
+	InstalledOnRequest    *bool  `json:"installed_on_request,omitempty"`    // formulae: true if requested, false if installed as a dependency; absent when unknown
 	Deprecated            bool   `json:"deprecated,omitempty"`              // true if package is deprecated upstream
 	PouredFromBottle      bool   `json:"poured_from_bottle,omitempty"`      // true if installed from pre-built binary
 	AutoUpdates           bool   `json:"auto_updates,omitempty"`            // cask: app handles its own updates

@@ -324,10 +324,12 @@ Homebrew scanning detects installed formulae and casks with rich metadata. Enabl
 
 | Data           | Source                                          |
 |----------------|-------------------------------------------------|
-| Formulae       | `brew info --json=v2 --installed` (preferred), fallback to `INSTALL_RECEIPT.json` in Cellar |
+| Formulae       | Check the Cellar reported by `brew --cellar` for installed kegs, including formulae whose recipes no longer load. If the command fails, use the launcher prefix. Use `brew list --formula --versions` when the directory listing is incomplete. Read metadata from `brew info --json=v2 --installed` and the selected keg's `INSTALL_RECEIPT.json` as needed. |
 | Casks          | `brew info --json=v2 --installed` (preferred), fallback to `INSTALL_RECEIPT.json` in Caskroom |
 
-**Metadata per package:** name, version, tap (source), description, license, homepage, install time, installed-as-dependency flag, deprecated flag, poured-from-bottle flag, auto-updates (casks).
+**Metadata per package:** name, version, tap (source), description, license, homepage, install time, installed-as-dependency and installed-on-request flags (formulae), deprecated flag, poured-from-bottle flag, auto-updates (casks).
+
+Each formula is reported once, at its linked keg, else the keg its `opt` link names, else the newest keg Homebrew lists. If either listing is incomplete, enterprise telemetry sends no raw Homebrew scans for that run, so the server keeps the stored packages.
 
 ## Python Package Scanning (Optional)
 

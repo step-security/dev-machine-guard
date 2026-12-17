@@ -2,12 +2,22 @@ package detector
 
 import (
 	"context"
+	"io/fs"
+	"os"
 	"testing"
 
 	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
-func TestParseBrewInfoJSON_Formulae(t *testing.T) {
+// absentCellar reports every directory as missing, as the OS does when the
+// Homebrew Cellar does not exist.
+type absentCellar struct{ *executor.Mock }
+
+func (absentCellar) ReadDir(path string) ([]os.DirEntry, error) {
+	return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+}
+
+func TestBrewDetector_ListFormulaeRich_InfoFields(t *testing.T) {
 	jsonData := `{
 		"formulae": [
 			{
@@ -55,7 +65,14 @@ func TestParseBrewInfoJSON_Formulae(t *testing.T) {
 		"casks": []
 	}`
 
-	pkgs, err := parseBrewInfoJSON(jsonData, "formula")
+	mock := executor.NewMock()
+	mock.SetPath("brew", "/opt/homebrew/bin/brew")
+	mock.SetCommand(jsonData, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetDirEntries("/opt/homebrew/Cellar", []os.DirEntry{executor.MockDirEntry("curl", true), executor.MockDirEntry("openssl@3", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/curl", []os.DirEntry{executor.MockDirEntry("8.4.0", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/openssl@3", []os.DirEntry{executor.MockDirEntry("3.2.0", true)})
+
+	pkgs, err := NewBrewDetector(mock).ListFormulaeRich(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -92,10 +109,19 @@ func TestParseBrewInfoJSON_Formulae(t *testing.T) {
 	if !curl.PouredFromBottle {
 		t.Error("expected curl poured from bottle")
 	}
+	if curl.InstallPath != "/opt/homebrew/Cellar/curl/8.4.0" {
+		t.Errorf("expected curl install path in the launcher's Cellar, got %q", curl.InstallPath)
+	}
+	if curl.InstalledOnRequest == nil || !*curl.InstalledOnRequest {
+		t.Errorf("expected the legacy dependency bit false to mean installed on request, got %v", curl.InstalledOnRequest)
+	}
 
 	openssl := pkgs[1]
 	if !openssl.InstalledAsDependency {
 		t.Error("expected openssl installed as dependency")
+	}
+	if openssl.InstalledOnRequest == nil || *openssl.InstalledOnRequest {
+		t.Errorf("expected openssl not installed on request, got %v", openssl.InstalledOnRequest)
 	}
 }
 
@@ -130,7 +156,7 @@ func TestParseBrewInfoJSON_Casks(t *testing.T) {
 		]
 	}`
 
-	pkgs, err := parseBrewInfoJSON(jsonData, "cask")
+	pkgs, err := parseBrewInfoJSON(jsonData)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -158,7 +184,7 @@ func TestParseBrewInfoJSON_Casks(t *testing.T) {
 }
 
 func TestParseBrewInfoJSON_InvalidJSON(t *testing.T) {
-	_, err := parseBrewInfoJSON("not json", "formula")
+	_, err := parseBrewInfoJSON("not json")
 	if err == nil {
 		t.Error("expected error for invalid JSON")
 	}
@@ -166,7 +192,7 @@ func TestParseBrewInfoJSON_InvalidJSON(t *testing.T) {
 
 func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 	mock := executor.NewMock()
-	mock.SetPath("brew", "/opt/homebrew/bin/brew")
+	mock.SetPath("brew", "/usr/local/bin/brew")
 
 	jsonData := `{
 		"formulae": [
@@ -178,11 +204,27 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 				"homepage": "https://curl.se",
 				"deprecated": false,
 				"installed": [{"version": "8.4.0", "time": 1700000000, "installed_as_dependency": false, "poured_from_bottle": true}]
+			},
+			{
+				"name": "glib",
+				"tap": "homebrew/core",
+				"linked_keg": null,
+				"installed": [{"version": "2.88.3", "installed_on_request": false}, {"version": "2.90.2", "installed_on_request": true}]
 			}
 		],
 		"casks": []
 	}`
-	mock.SetCommand(jsonData, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetCommand(jsonData, "", 0, "/usr/local/bin/brew", "info", "--json=v2", "--installed", "--formula")
+	mock.SetCommand("/opt/homebrew/Cellar\n", "", 0, "/usr/local/bin/brew", "--cellar")
+	// terraform is installed but missing from brew info, as when its tap is untrusted.
+	mock.SetDirEntries("/opt/homebrew/Cellar", []os.DirEntry{
+		executor.MockDirEntry("curl", true), executor.MockDirEntry("glib", true), executor.MockDirEntry("terraform", true),
+	})
+	mock.SetDirEntries("/opt/homebrew/Cellar/curl", []os.DirEntry{executor.MockDirEntry("8.4.0", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/glib", []os.DirEntry{executor.MockDirEntry("2.88.3", true), executor.MockDirEntry("2.90.2", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/terraform", []os.DirEntry{executor.MockDirEntry("1.12.2", true)})
+	mock.SetSymlink("/opt/homebrew/opt/glib", "../Cellar/glib/2.88.3")
+	mock.SetFile("/opt/homebrew/Cellar/terraform/1.12.2/INSTALL_RECEIPT.json", []byte(`{"time": 1750000000, "installed_on_request": true, "source": {"tap": "hashicorp/tap"}}`))
 
 	det := NewBrewDetector(mock)
 	pkgs, err := det.ListFormulaeRich(context.Background())
@@ -190,8 +232,8 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(pkgs) != 1 {
-		t.Fatalf("expected 1 formula, got %d", len(pkgs))
+	if len(pkgs) != 3 {
+		t.Fatalf("expected curl, glib and terraform, got %+v", pkgs)
 	}
 	if pkgs[0].Name != "curl" {
 		t.Errorf("expected curl, got %s", pkgs[0].Name)
@@ -202,6 +244,12 @@ func TestBrewDetector_ListFormulaeRich_JSONPath(t *testing.T) {
 	if pkgs[0].License != "curl" {
 		t.Errorf("expected license curl, got %s", pkgs[0].License)
 	}
+	if glib := pkgs[1]; glib.Name != "glib" || glib.Version != "2.88.3" || !glib.InstalledAsDependency {
+		t.Errorf("expected glib at its opt-linked dependency keg, got %+v", glib)
+	}
+	if tf := pkgs[2]; tf.Name != "terraform" || tf.Version != "1.12.2" || tf.Tap != "hashicorp/tap" || tf.InstalledOnRequest == nil || !*tf.InstalledOnRequest {
+		t.Errorf("expected terraform recovered from the Cellar with its receipt, got %+v", tf)
+	}
 }
 
 func TestBrewDetector_ListFormulaeRich_FallbackToReceipts(t *testing.T) {
@@ -211,11 +259,10 @@ func TestBrewDetector_ListFormulaeRich_FallbackToReceipts(t *testing.T) {
 	// Make the JSON command fail so it falls back
 	mock.SetCommand("", "error", 1, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
 
-	// Basic list output for fallback
-	mock.SetCommand("curl 8.4.0\ngit 2.43.0\n", "", 0, "/opt/homebrew/bin/brew", "list", "--formula", "--versions")
-
 	// Set up Cellar directory and receipts
-	mock.SetDir("/opt/homebrew/Cellar")
+	mock.SetDirEntries("/opt/homebrew/Cellar", []os.DirEntry{executor.MockDirEntry("curl", true), executor.MockDirEntry("git", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/curl", []os.DirEntry{executor.MockDirEntry("8.4.0", true)})
+	mock.SetDirEntries("/opt/homebrew/Cellar/git", []os.DirEntry{executor.MockDirEntry("2.43.0", true)})
 	mock.SetFile("/opt/homebrew/Cellar/curl/8.4.0/INSTALL_RECEIPT.json", []byte(`{
 		"time": 1700000000,
 		"installed_as_dependency": false,
@@ -257,6 +304,9 @@ func TestBrewDetector_ListFormulaeRich_FallbackToReceipts(t *testing.T) {
 	if pkgs[1].PouredFromBottle {
 		t.Error("expected git not poured from bottle")
 	}
+	if pkgs[1].InstalledOnRequest == nil || *pkgs[1].InstalledOnRequest {
+		t.Errorf("expected the legacy dependency bit to mean git was not installed on request, got %v", pkgs[1].InstalledOnRequest)
+	}
 }
 
 func TestBrewDetector_ListFormulaeRich_FailedVersusEmpty(t *testing.T) {
@@ -274,8 +324,15 @@ func TestBrewDetector_ListFormulaeRich_FailedVersusEmpty(t *testing.T) {
 
 	// With nothing installed, brew list exits 1 when the Cellar directory is missing.
 	mock.SetCommand(`{"formulae": [], "casks": []}`, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
-	if pkgs, err := NewBrewDetector(mock).ListFormulaeRich(context.Background()); err != nil || pkgs != nil {
+	if pkgs, err := NewBrewDetector(absentCellar{mock}).ListFormulaeRich(context.Background()); err != nil || pkgs != nil {
 		t.Fatalf("no formulae installed: want no packages and no error, got %v, %v", pkgs, err)
+	}
+	// A missing formulae array is no evidence that nothing is installed.
+	for _, info := range []string{`{}`, `null`} {
+		mock.SetCommand(info, "", 0, "/opt/homebrew/bin/brew", "info", "--json=v2", "--installed", "--formula")
+		if _, err := NewBrewDetector(absentCellar{mock}).ListFormulaeRich(context.Background()); err == nil {
+			t.Fatalf("brew info %s with no Cellar and a failed list: want an error", info)
+		}
 	}
 }
 
