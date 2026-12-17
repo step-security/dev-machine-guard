@@ -176,8 +176,12 @@ func (d *AgentDetector) detectClaudeCowork(ctx context.Context, homeDir string) 
 			}
 		}
 		version = readPlistVersion(ctx, d.exec, filepath.Join(claudePath, "Contents", "Info.plist"))
-	default: // linux — Claude Desktop not yet available
-		return model.AITool{}, false
+	default: // linux, where Claude Desktop ships as the claude-desktop .deb
+		claudePath = "/usr/lib/claude-desktop"
+		if !d.exec.DirExists(claudePath) {
+			return model.AITool{}, false
+		}
+		version = versionmeta.DpkgPackageVersion(d.exec, "claude-desktop", claudePath)
 	}
 
 	if version == "unknown" {

@@ -376,7 +376,7 @@ See [SCAN_COVERAGE.md](SCAN_COVERAGE.md) for the full catalog of supported detec
 | AI Agents            | Claude Cowork, OpenClaw, ClawdBot, GPT-Engineer                                          |
 | AI Frameworks        | Ollama, LM Studio, LocalAI, Text Generation WebUI                                        |
 | MCP Server Configs   | Claude Desktop, Claude Code, Cursor, Windsurf, Devin, Kiro, Antigravity, Zed, Open Interpreter, Codex, OpenCode, GitHub Copilot, Pi |
-| Agent Plugins & Skills | Claude Code, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module and code file hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
+| Agent Plugins & Skills | Claude Code, Claude Desktop, Codex and GitHub Copilot (CLI, standalone app and VS Code) plugin installations, Claude Code mods with module and code file hashes, Pi packages and extensions, declared components, standalone Claude commands, and recorded skill-use counters |
 | AI Agent Configuration | Claude Code, Codex, GitHub Copilot, Cursor and Gemini CLI settings sources (managed, user, project): approval, permission, sandbox, command and traffic settings, rules files, and declared hooks with script hashes. Also includes Windsurf and Devin hooks. |
 | IDE Extensions       | VS Code, Cursor, Windsurf and Devin, Antigravity, Kiro, JetBrains, Eclipse, Xcode, Android Studio        |
 | Browser Extensions   | Google Chrome, Microsoft Edge, Mozilla Firefox                                           |
