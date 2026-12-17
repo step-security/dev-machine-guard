@@ -120,12 +120,21 @@ Test-Case 'a failed download fails' {
     Fails 'v0.1.0-win' 'downloading'
 }
 Test-Case 'the committed pin file parses' {
+    # The stand-in serves the committed tag (if any) as a published release, so
+    # this checks the committed file itself, pinned or not, without the network.
+    $committed = Join-Path $PSScriptRoot '..\firewall-version'
+    $pins = @(Get-Content -LiteralPath $committed | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
     $global:FwRelease = $null
+    if ($pins.Count -eq 1 -and $pins[0] -cmatch '^v(\d+\.\d+\.\d+)-win$') {
+        $global:FwRelease = @{ tag = $pins[0]; draft = $false; pre = $false; assets = @(Assets $Matches[1]) }
+    }
     $dir = Join-Path $script:Scratch 'committed'
     $out = Join-Path $dir 'out.txt'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $null = & $script:Under -OutDir (Join-Path $dir 'fw') -OutputFile $out 6>&1
     Assert ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE) "exit $LASTEXITCODE"
+    $found = (Get-Content $out | Where-Object { $_ -like 'found=*' }) -replace '^found=', ''
+    Assert ($found -eq $(if ($pins.Count) { 'true' } else { 'false' })) "found=$found with $($pins.Count) pin(s)"
 }
 
 Remove-Item -Recurse -Force $script:Scratch -ErrorAction SilentlyContinue
