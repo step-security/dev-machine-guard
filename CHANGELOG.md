@@ -9,8 +9,13 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-18
+
 ### Added
 
+- Scans now inventory Nix packages on Linux and macOS (#307) and detect Claude Code mods (#308).
+- Enterprise inventory covers AI tool and MCP credentials (#294), AI agent hooks and approval settings (#311), GitHub CLI token families and declared accounts (#320), and IDE security settings (#321).
+- Device policies can manage Maven settings for Java packages (#314).
 - Linux container lifecycle setup/start/stop commands and generated integration scripts, with optional workspace, repository and environment metadata reported per run.
 - **Short-lived containers keep the results of an interrupted scan.** Scans started by the container worker send the run's `start_id` with run-status and the upload, so the dashboard links each scan to its container run. When the lifecycle start response carries the `partial_uploads` capability, the first scan of each run sends checkpoint uploads of its finished sections (first after 20 s, then at most every 60 s, at most 4; `STEPSEC_CHECKPOINT_FIRST_AFTER`, `STEPSEC_CHECKPOINT_INTERVAL`, `STEPSEC_CHECKPOINT_MAX`), and `container stop`, or a SIGTERM or SIGINT the worker receives, uploads the finished sections within `STEPSEC_CONTAINER_FLUSH_BUDGET` (default 5 s, at most 15 s) before the stop is reported. The stop event carries its reason (`stop_command` or `signal:<NAME>`). Without the capability the agent behaves as before. See [docs/devcontainers/README.md](docs/devcontainers/README.md).
 - **Container worker resilience.** A failed state save no longer ends the container worker; it keeps heartbeating from memory and logs once per failure streak. Two containers running from the same copied state no longer share a device: after 3 rejected heartbeats that show another writer within 10 heartbeat intervals, one of them enrols as a new device and scans as soon as the backend accepts it.
@@ -23,7 +28,13 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Changed
 
+- Windows scans skip OneDrive folders and offline files (#309). Package scanners now handle protected folders and report skip reasons consistently (#322).
 - **MSI install, repair, upgrade and uninstall no longer kill the on-device firewall.** The MSI's `stop-for-msi` step and the agent's MSI uninstall leave processes under `%ProgramFiles%\StepSecurity\OnDeviceFirewall\` running (the uninstall removes the firewall through its own `uninstall` first). The step runs the previously installed MSI's helper, so a host is protected from the operation after its first MSI with this change.
+
+### Fixed
+
+- Yarn Berry npm aliases now report the resolved package (#315).
+- macOS scans now detect apps installed in `~/Applications` (#324).
 
 ## [1.19.1] - 2026-11-13
 
@@ -504,6 +515,7 @@ First open-source release. The scanning engine was previously an internal enterp
 - Execution log capture and base64 encoding
 - Instance locking to prevent concurrent runs
 
+[1.20.0]: https://github.com/step-security/dev-machine-guard/compare/v1.19.1...v1.20.0
 [1.19.1]: https://github.com/step-security/dev-machine-guard/compare/v1.19.0...v1.19.1
 [1.19.0]: https://github.com/step-security/dev-machine-guard/compare/v1.18.1...v1.19.0
 [1.18.1]: https://github.com/step-security/dev-machine-guard/compare/v1.18.0...v1.18.1
