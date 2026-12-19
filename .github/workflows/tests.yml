@@ -190,8 +190,10 @@ jobs:
       # One command per step: the default pwsh shell only fails a step on the
       # LAST native command's exit code, so a multi-line run would mask an
       # earlier failure.
+      # The subprocess-heavy matrix can exceed Go's default 10-minute timeout
+      # on Windows runners, even with the race-exit sleep disabled.
       - name: Test self-update fault injection + U0 kill matrix (selfupdate_faults tag)
-        run: go test -race -count=1 -tags selfupdate_faults,selfupdate_testkeys ./internal/faultinject/ ./internal/updatestate/ ./internal/selfupdate/ ./internal/authenticode/ ./internal/firewall/
+        run: go test -race -count=1 -timeout 30m -tags selfupdate_faults,selfupdate_testkeys ./internal/faultinject/ ./internal/updatestate/ ./internal/selfupdate/ ./internal/authenticode/ ./internal/firewall/
       - name: Test scan panic/hang run classification (selfupdate_faults tag)
         run: go test -race -count=1 -tags selfupdate_faults,selfupdate_testkeys -run 'Test(ScanPanicIsABadRun|ScanHangAfterStartedIsABadRun)' ./internal/telemetry/
       - name: Authenticode against test-signed binaries (verbose, shows skips)
