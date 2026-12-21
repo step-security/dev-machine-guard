@@ -411,10 +411,18 @@ func (c *PyPICoordinator) runClear(ctx context.Context, effective EffectivePolic
 	}
 	result := componentResult{name: component.name, state: StateCompliant}
 	if component.initErr != nil {
-		state, ok := ReadAppliedState(CategoryPackageConfig, component.ownershipTarget)
-		if ok && emptyOwnershipState(state) && component.hasManagedMarker != nil {
+		// A lane that recorded nothing, or only an empty legacy record, and has no
+		// managed marker on disk owns nothing, so there is nothing to clear. This is
+		// the normal state of a host that never received a PyPI policy: the backend
+		// sends a clear to every unassigned device, and on such a host no managed
+		// .netrc exists to derive the registry host from.
+		state, ok, stateErr := readAppliedStateChecked(CategoryPackageConfig, component.ownershipTarget)
+		if stateErr == nil && (!ok || emptyOwnershipState(state)) && component.hasManagedMarker != nil {
 			managed, err := component.hasManagedMarker()
 			if err == nil && !managed {
+				if !ok {
+					return result
+				}
 				if err := c.clearOwnershipState(CategoryPackageConfig, component.ownershipTarget); err == nil {
 					return result
 				}
