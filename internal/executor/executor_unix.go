@@ -157,6 +157,23 @@ func (r *Real) resolveUserShell(ctx context.Context, username string) string {
 	return shell
 }
 
+// sudoUnneeded reports whether root can run a command for username without
+// sudo: the target is root itself and sudo is not installed, as in a minimal
+// container image. Hosts that have sudo keep the sudo path, so the command
+// environment there does not change.
+func (r *Real) sudoUnneeded(username string) bool {
+	current, err := r.CurrentUser()
+	if err != nil || current == nil {
+		return false
+	}
+	_, lookErr := r.LookPath("sudo")
+	return targetIsCurrentWithoutSudo(current.Username, username, lookErr == nil)
+}
+
+func targetIsCurrentWithoutSudo(current, target string, sudoFound bool) bool {
+	return !sudoFound && current != "" && current == target
+}
+
 func (r *Real) RunAsUser(ctx context.Context, username, command string) (string, error) {
 	shell := r.resolveUserShell(ctx, username)
 	if shell == "" {
@@ -174,7 +191,7 @@ func (r *Real) RunAsUser(ctx context.Context, username, command string) (string,
 	var stdout, stderr string
 	var exitCode int
 	var err error
-	if r.IsRoot() {
+	if r.IsRoot() && !r.sudoUnneeded(username) {
 		// Running as root (MDM "Run Script" / LaunchDaemon): drop to the target
 		// user via sudo so the command runs in their environment. -H sets HOME so
 		// ~ in rcSource resolves to the target user's home.

@@ -175,3 +175,52 @@ func TestRunWithTimeoutEnvIsScoped(t *testing.T) {
 		t.Fatal("cancellation ignored")
 	}
 }
+
+func TestTargetIsCurrentWithoutSudo(t *testing.T) {
+	tests := []struct {
+		name      string
+		current   string
+		target    string
+		sudoFound bool
+		want      bool
+	}{
+		{"root targets itself, no sudo", "root", "root", false, true},
+		{"root targets itself, sudo installed", "root", "root", true, false},
+		{"root targets another user, no sudo", "root", "dev", false, false},
+		{"root targets another user, sudo installed", "root", "dev", true, false},
+		{"unknown current user", "", "", false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := targetIsCurrentWithoutSudo(tc.current, tc.target, tc.sudoFound); got != tc.want {
+				t.Fatalf("targetIsCurrentWithoutSudo(%q, %q, %v) = %v, want %v", tc.current, tc.target, tc.sudoFound, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunAsUser_RootWithoutSudoRunsDirectly covers a minimal container image:
+// the agent runs as root, the target user is root, and sudo is not installed.
+// It runs only in that environment (the Linux Docker test run).
+func TestRunAsUser_RootWithoutSudoRunsDirectly(t *testing.T) {
+	r := NewReal()
+	if !r.IsRoot() {
+		t.Skip("needs root")
+	}
+	if _, err := r.LookPath("sudo"); err == nil {
+		t.Skip("needs a host without sudo")
+	}
+	if _, err := r.LookPath("bash"); err != nil {
+		t.Skip("needs /bin/bash")
+	}
+	current, err := r.CurrentUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := r.RunAsUser(ctx, current.Username, "echo ok")
+	if err != nil || out != "ok" {
+		t.Fatalf("RunAsUser = %q, %v; want ok without sudo", out, err)
+	}
+}
