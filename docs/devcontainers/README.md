@@ -75,6 +75,8 @@ stepsecurity-dev-machine-guard container start
 - `--environment`: a display label: `docker`, `devcontainer`, `codespaces`, or `microvm`.
   Use `microvm` for MicroVM guests. As for the other values, the label does not
   configure startup or shutdown integration for that environment.
+  If the backend does not accept the label, the agent logs a warning and continues
+  without it; the label is still tried again at the next worker start.
 
 Omitting a flag keeps its configured value; passing an empty value clears it.
 Updates appear after the next DMG lifecycle start. Running setup does not interrupt

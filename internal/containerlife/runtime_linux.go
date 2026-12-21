@@ -43,7 +43,12 @@ type runtime struct {
 	cfg         config.ConfigFile
 	client      *http.Client
 	metadata    *model.ContainerMetadata
-	logMu       sync.Mutex
+	// dropEnvironment is set once the backend has refused a start because of
+	// its environment label: later starts in this process leave the label out.
+	// Not persisted, so the next worker start tries the label again. Only the
+	// worker goroutine touches it.
+	dropEnvironment bool
+	logMu           sync.Mutex
 	// idMu guards the scan identity (state.DeviceID, state.StartID,
 	// partialUploads and runStarted) between the worker loop, the only writer, and the scan
 	// goroutine. The loop reads them without the lock.
@@ -322,16 +327,69 @@ func (r *runtime) eventContext(ctx context.Context, kind string) error {
 	return r.send(ctx, kind, "")
 }
 
+// lifecycleStatusError is a lifecycle API answer with an error status.
+type lifecycleStatusError struct{ status int }
+
+func (e *lifecycleStatusError) Error() string {
+	return fmt.Sprintf("lifecycle API returned HTTP %d", e.status)
+}
+
+// startMetadata is the metadata a start carries. After the backend has refused
+// the environment label it is sent without it; nothing is sent when no other
+// field is left.
+func (r *runtime) startMetadata() *model.ContainerMetadata {
+	if r.metadata == nil || !r.dropEnvironment {
+		return r.metadata
+	}
+	m := *r.metadata
+	m.Environment = ""
+	if m == (model.ContainerMetadata{}) {
+		return nil
+	}
+	return &m
+}
+
 // send posts one lifecycle event. reason is sent only on a stop. A done ctx
 // ends the request in flight and any retry still to come.
+//
+// The environment label is only a display label and must not keep a device
+// from reporting. A start that carried it and got HTTP 400 is sent once more
+// without it, so a backend that does not know the value still takes the start.
+// The answer's text is not a contract, so the decision is the status and the
+// label alone. If the second start is refused too, the label was not the cause
+// and the failure is reported as for any other start.
 func (r *runtime) send(ctx context.Context, kind, reason string) error {
+	labelled := false
+	if kind == "start" {
+		m := r.startMetadata()
+		labelled = m != nil && m.Environment != ""
+	}
+	err := r.post(ctx, kind, reason)
+	var status *lifecycleStatusError
+	if !labelled || !errors.As(err, &status) || status.status != http.StatusBadRequest {
+		return err
+	}
+	environment := r.metadata.Environment
+	r.dropEnvironment = true
+	err = r.post(ctx, kind, reason)
+	if err != nil && r.state.Generation < 1 {
+		r.dropEnvironment = false
+		return err
+	}
+	// Accepted: any error left is the state save.
+	r.logError("container start: the backend did not accept the environment label %q (HTTP 400), continuing without it", environment)
+	return err
+}
+
+// post sends one lifecycle event with its retries.
+func (r *runtime) post(ctx context.Context, kind, reason string) error {
 	req := model.ContainerLifecycleEvent{DeviceID: r.state.DeviceID, Event: kind, Generation: r.state.Generation, Sequence: r.state.Sequence}
 	if kind == "stop" {
 		req.Reason = reason
 	}
 	if kind == "start" {
 		req.StartID = r.state.StartID
-		req.Metadata = r.metadata
+		req.Metadata = r.startMetadata()
 		req.Hostname, _ = os.Hostname()
 	}
 	b, err := json.Marshal(req)
@@ -358,7 +416,7 @@ func (r *runtime) send(ctx context.Context, kind, reason string) error {
 		e = json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&result)
 		_ = response.Body.Close()
 		if response.StatusCode >= 400 {
-			err = fmt.Errorf("lifecycle API returned HTTP %d", response.StatusCode)
+			err = &lifecycleStatusError{status: response.StatusCode}
 			if response.StatusCode < 500 {
 				return err
 			}

@@ -9,6 +9,10 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- A container start no longer fails when the backend does not accept the `--environment` label (for example `microvm` on an older backend). The agent sends the start once more without the label, logs one warning, and keeps the label for the next worker start.
+
 ## [1.20.0] - 2026-12-18
 
 ### Added
