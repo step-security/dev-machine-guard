@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -65,6 +66,7 @@ var (
 	// install metadata (*.dist-info/METADATA, *.egg-info/PKG-INFO) with no
 	// package-manager subprocess. Set use_legacy_python_scan=true in
 	// config.json (or --legacy-python-scan) to opt back into the pip path.
+	// Unix root scans always use disk metadata.
 	UseLegacyPythonScan = false
 )
 
@@ -295,11 +297,20 @@ func MachineInstallDir() string {
 	return machineConfigDir()
 }
 
-// userConfigDir returns ~/.stepsecurity — the per-user config location.
-// Used by community installs and by enterprise installs done via a
-// developer's own login (not via MSI/SCCM).
+// macRoot is a test seam for the launchd configuration policy.
+var macRoot = func() bool { return runtime.GOOS == "darwin" && isElevated() }
+
+// AgentHomeDir resolves configuration and state independently of the
+// inventory target. Old root plists set HOME to the console user's home.
+func AgentHomeDir() (string, error) {
+	if macRoot() {
+		return "/var/root", nil
+	}
+	return os.UserHomeDir()
+}
+
 func userConfigDir() string {
-	home, _ := os.UserHomeDir()
+	home, _ := AgentHomeDir()
 	return filepath.Join(home, ".stepsecurity")
 }
 
@@ -416,6 +427,39 @@ func fromInstallTree(path string) bool {
 	return dir != userConfigDir()
 }
 
+// readTrustedConfig checks and reads the same descriptor. Explicit and
+// default files can be partial, unlike install-tree discovery candidates.
+func readTrustedConfig(path string) ([]byte, error) {
+	if macRoot() {
+		if filepath.Clean(path) != path {
+			return nil, errors.New("non-canonical daemon configuration path")
+		}
+		if err := checkDaemonDir(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+	}
+	f, err := openNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || !installTreeFileTrusted(info) {
+		return nil, errors.New("untrusted configuration file")
+	}
+	if info.Size() > installTreeMaxConfigBytes {
+		return nil, errors.New("configuration too large")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, installTreeMaxConfigBytes+1))
+	if len(data) > installTreeMaxConfigBytes {
+		return nil, errors.New("configuration too large")
+	}
+	return data, err
+}
+
 // isAgentConfigFile reports whether path is a config.json this agent wrote
 // and returns the bytes it validated: a regular file opened without
 // following symlinks, checked on the open descriptor (so nothing can be
@@ -425,20 +469,8 @@ func fromInstallTree(path string) bool {
 // in other tools' config.json files, and a binary dropped into ~/bin or
 // /usr/local/bin must never adopt and later overwrite one of those.
 func isAgentConfigFile(path string) ([]byte, bool) {
-	f, err := openNoFollow(path)
+	data, err := readTrustedConfig(path)
 	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > installTreeMaxConfigBytes {
-		return nil, false
-	}
-	if !installTreeFileTrusted(info) {
-		return nil, false
-	}
-	data, err := io.ReadAll(io.LimitReader(f, installTreeMaxConfigBytes+1))
-	if err != nil || len(data) > installTreeMaxConfigBytes {
 		return nil, false
 	}
 	var probe struct {
@@ -506,7 +538,7 @@ const LegacyDirName = ".stepsecurity"
 // Distinct from ConfigFilePath / WriteConfigFilePath above: those follow
 // the machine-vs-user resolution that lets MSI-deployed installs share
 // config with a scheduled task running as a logged-in user. LegacyDir is
-// always per-user, regardless of elevation.
+// scoped to the account running the agent.
 func LegacyDir() string {
 	return userConfigDir()
 }
@@ -946,6 +978,15 @@ func readExisting() (*ConfigFile, error) {
 			return &ConfigFile{}, nil
 		}
 		data = d
+	} else if macRoot() {
+		var err error
+		data, err = readTrustedConfig(path)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && fileOverride == "" {
+				return &ConfigFile{}, nil
+			}
+			return nil, fmt.Errorf("%w: %s: %v", ErrConfigInvalid, path, err)
+		}
 	} else {
 		var err error
 		// #nosec G304 -- path is the agent's own config location, not user input.

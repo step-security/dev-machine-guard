@@ -113,7 +113,7 @@ func (r *Real) RunWithTimeoutEnvGraceful(ctx context.Context, timeout time.Durat
 }
 
 func (r *Real) IsRoot() bool {
-	return os.Getuid() == 0
+	return os.Geteuid() == 0
 }
 
 func (r *Real) DiskCapacityBytes(path string) uint64 {

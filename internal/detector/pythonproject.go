@@ -87,6 +87,12 @@ type venvCandidate struct {
 // so callers can distinguish "missing from disk" from "dropped by the cap"
 // when comparing against prior state.
 func (d *PythonProjectDetector) ListProjects(ctx context.Context, searchDirs []string, knownLastVerified map[string]time.Time) (projects []model.ProjectInfo, discovered []string) {
+	// Never run project code with Unix root privileges, even for callers
+	// that did not explicitly request a disk scan.
+	dist := d.dist
+	if dist == nil && ElevatedInventory(d.exec) {
+		dist = NewPythonDistDetector(d.exec).WithSkipper(d.skipper).WithLogger(d.log)
+	}
 	var candidates []venvCandidate
 	for _, dir := range searchDirs {
 		d.log.Progress("  Searching in: %s", dir)
@@ -111,11 +117,11 @@ func (d *PythonProjectDetector) ListProjects(ctx context.Context, searchDirs []s
 	for _, c := range candidates {
 		var pkgs []model.PackageDetail
 		switch {
-		case d.dist != nil:
+		case dist != nil:
 			// Disk mode: read install metadata from the venv's
 			// site-packages — works even for --without-pip venvs.
 			d.log.Progress("  Scanning: %s (%s)", c.path, c.pm)
-			pkgs = d.dist.ScanVenv(ctx, c.path)
+			pkgs = dist.ScanVenv(ctx, c.path)
 		case c.pipPath != "":
 			d.log.Progress("  Scanning: %s (%s)", c.path, c.pm)
 			pkgs = d.listVenvPackages(ctx, c.path, c.pipPath)

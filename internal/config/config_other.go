@@ -3,7 +3,10 @@
 package config
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -34,7 +37,7 @@ func preserveOwner(path string, prev os.FileInfo) {
 // openNoFollow opens path for reading without following a symlink at the
 // last component, so the file checked is the file read.
 func openNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) // #nosec G304 -- derived from the running binary's own location.
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- derived from the running binary's own location.
 }
 
 // installTreeLookupAllowed: a root run may read a config.json from its
@@ -50,7 +53,11 @@ func installTreeFileTrusted(info os.FileInfo) bool {
 	if !ok {
 		return false
 	}
-	return installTreeFileTrustedFor(os.Geteuid(), st.Uid, info.Mode().Perm())
+	euid := os.Geteuid()
+	if macRoot() {
+		euid = 0
+	}
+	return installTreeFileTrustedFor(euid, st.Uid, info.Mode().Perm())
 }
 
 func installTreeFileTrustedFor(euid int, ownerUID uint32, perm os.FileMode) bool {
@@ -58,4 +65,29 @@ func installTreeFileTrustedFor(euid int, ownerUID uint32, perm os.FileMode) bool
 		return true
 	}
 	return ownerUID == 0 && perm&0o022 == 0
+}
+
+// checkDaemonDir validates from the filesystem root down, so an
+// unprivileged user cannot replace a checked component. /var is a system
+// symlink on macOS. Reject other aliases and non-canonical paths.
+func checkDaemonDir(dir string) error {
+	untrusted := errors.New("untrusted daemon configuration directory")
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return untrusted
+	}
+	if strings.HasPrefix(dir, "/var/") {
+		dir = "/private" + dir
+	}
+	parent := "/"
+	for _, part := range strings.Split(strings.TrimPrefix(dir, "/"), "/") {
+		parent = filepath.Join(parent, part)
+		info, err := os.Lstat(parent)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || !installTreeFileTrusted(info) {
+			return untrusted
+		}
+	}
+	return nil
 }
