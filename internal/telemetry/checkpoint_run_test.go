@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/lock"
 	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/paths"
 	"github.com/step-security/dev-machine-guard/internal/progress"
 	"github.com/step-security/dev-machine-guard/internal/rungate"
 )
@@ -139,7 +141,9 @@ func runContainerScan(t *testing.T, startID, partialUploads, firstScan string) e
 	t.Setenv("HOME", dir)
 	t.Setenv("USERPROFILE", dir)
 	t.Setenv("STEPSECURITY_HOME", dir)
-	t.Setenv("STEPSEC_MAX_SCAN_DURATION", "30s")
+	if os.Getenv("STEPSEC_MAX_SCAN_DURATION") == "" {
+		t.Setenv("STEPSEC_MAX_SCAN_DURATION", "30s")
+	}
 	t.Setenv(model.EnvContainerStartID, startID)
 	t.Setenv(model.EnvContainerPartialUploads, partialUploads)
 	t.Setenv(model.EnvContainerFirstScan, firstScan)
@@ -393,5 +397,184 @@ func TestRun_CheckpointsSkipAPhaseThatHitItsBudget(t *testing.T) {
 	}
 	if _, ok := ups[len(ups)-1]["ide_extensions"]; !ok {
 		t.Error("final upload lost ide_extensions")
+	}
+}
+
+// partialFields are the keys only a partial upload carries.
+var partialFields = []string{"partial", "completed_sections", "partial_reason"}
+
+// A scan of a run whose backend accepts partial uploads, cut short by a phase
+// budget, sends its final upload as partial with reason scan_deadline: the
+// phase that hit its budget is not listed, the phases before and after it
+// that finished are, and the sequence continues the checkpoints'.
+func TestRun_TruncatedContainerScanFinalUploadIsPartial(t *testing.T) {
+	for _, tc := range []struct{ name, first string }{
+		{"first scan of the run", "1"},
+		{"later scan of the run", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastBackoff(t)
+			t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+			b := &uploadBackend{}
+			b.start(t)
+			if err := runContainerScan(t, testStartID, "1", tc.first); err != nil {
+				t.Fatal(err)
+			}
+			ups := b.uploads()
+			if len(ups) == 0 {
+				t.Fatal("no upload")
+			}
+			final := ups[len(ups)-1]
+			if got := string(final["partial"]); got != "true" {
+				t.Fatalf("final upload partial = %q, want true", got)
+			}
+			if got := string(final["partial_reason"]); got != `"`+partialReasonScanDeadline+`"` {
+				t.Errorf("final upload partial_reason = %s, want %q", got, partialReasonScanDeadline)
+			}
+			sections := sectionsOf(t, final)
+			if slices.Contains(sections, "extension_scan") {
+				t.Errorf("final upload lists extension_scan, which hit its budget: %v", sections)
+			}
+			for _, want := range []string{"ide_scan", "ai_tools_scan", "mcp_config_scan", "agent_plugins_scan", "go_scan", "swift_scan"} {
+				if !slices.Contains(sections, want) {
+					t.Errorf("final upload sections %v lack %s", sections, want)
+				}
+			}
+			seq, hasSeq := final["checkpoint_seq"]
+			if tc.first == "1" {
+				// Checkpoints 1..n-1, then the final.
+				if string(seq) != jsonInt(len(ups)) {
+					t.Errorf("final checkpoint_seq = %s, want %d", seq, len(ups))
+				}
+			} else if hasSeq {
+				t.Errorf("later scan's final upload carries checkpoint_seq %s", seq)
+			}
+		})
+	}
+}
+
+// A scan that was not cut short, or whose only overrun was a phase that fills
+// no section, uploads its final payload complete, as before.
+func TestRun_UntruncatedContainerScanFinalUploadIsComplete(t *testing.T) {
+	for _, tc := range []struct{ name, budgetEnv string }{
+		{"no overrun", ""},
+		{"header phase overrun", "STEPSEC_PHASE_BUDGET_SCHEDULER_INFO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastBackoff(t)
+			if tc.budgetEnv != "" {
+				t.Setenv(tc.budgetEnv, "1ns")
+			}
+			b := &uploadBackend{}
+			b.start(t)
+			if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+				t.Fatal(err)
+			}
+			ups := b.uploads()
+			final := ups[len(ups)-1]
+			for _, key := range partialFields {
+				if _, ok := final[key]; ok {
+					t.Errorf("final upload carries %s", key)
+				}
+			}
+		})
+	}
+}
+
+// Scans without the partial_uploads capability (host scans, containers of an
+// older backend) upload a truncated scan exactly as before: no partial field.
+func TestRun_TruncatedScanWithoutCapabilityIsUnchanged(t *testing.T) {
+	for _, tc := range []struct{ name, startID, partial string }{
+		{"host scan", "", ""},
+		{"container without the capability", testStartID, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastBackoff(t)
+			t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+			b := &uploadBackend{}
+			b.start(t)
+			if err := runContainerScan(t, tc.startID, tc.partial, "1"); err != nil {
+				t.Fatal(err)
+			}
+			ups := b.uploads()
+			if len(ups) != 1 {
+				t.Fatalf("got %d uploads, want 1", len(ups))
+			}
+			for _, key := range append(partialFields, "checkpoint_seq") {
+				if _, ok := ups[0][key]; ok {
+					t.Errorf("upload carries %s", key)
+				}
+			}
+			if _, ok := ups[0]["ide_extensions"]; !ok {
+				t.Error("upload lost ide_extensions")
+			}
+		})
+	}
+}
+
+// A later scan of the run uses the delta protocol. When it is cut short its
+// final upload is partial and leaves the delta sections out, so it must not
+// become the next delta scan's baseline: the state file is not written. The
+// same scan, not cut short, commits its baseline as before.
+func TestRun_TruncatedScanDoesNotCommitDeltaState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{"not cut short", false},
+		{"cut short", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastBackoff(t)
+			if tc.truncated {
+				t.Setenv("STEPSEC_PHASE_BUDGET_EXTENSION_SCAN", "1ns")
+			}
+			b := &uploadBackend{}
+			b.start(t)
+			if err := runContainerScan(t, testStartID, "1", ""); err != nil {
+				t.Fatal(err)
+			}
+			final := b.uploads()[len(b.uploads())-1]
+			if _, ok := final["payload_schema_version"]; !ok {
+				t.Fatal("later scan did not use the delta protocol")
+			}
+			_, err := os.Stat(paths.ScanStateFile())
+			committed := err == nil
+			if committed == tc.truncated {
+				t.Errorf("scan state committed = %v, want %v (stat: %v)", committed, !tc.truncated, err)
+			}
+		})
+	}
+}
+
+// The scan deadline passing after the last phase, while the npm, pip, pnpm,
+// bun and yarn config audits run, cuts those audits short though no phase was
+// interrupted: the final upload is partial and lists every phase.
+func TestRun_ScanDeadlineAfterLastPhaseMakesFinalUploadPartial(t *testing.T) {
+	withFastBackoff(t)
+	const deadline = 2 * time.Second
+	t.Setenv("STEPSEC_MAX_SCAN_DURATION", deadline.String())
+	prev := afterPhaseHook
+	t.Cleanup(func() { afterPhaseHook = prev })
+	afterPhaseHook = func(name string) {
+		if name == "swift_scan" {
+			time.Sleep(deadline + 100*time.Millisecond)
+		}
+	}
+	b := &uploadBackend{}
+	b.start(t)
+	if err := runContainerScan(t, testStartID, "1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ups := b.uploads()
+	final := ups[len(ups)-1]
+	if got := string(final["partial"]); got != "true" {
+		t.Fatalf("final upload partial = %q, want true", got)
+	}
+	sections := sectionsOf(t, final)
+	for _, want := range []string{"ide_scan", "extension_scan", "go_scan", "swift_scan"} {
+		if !slices.Contains(sections, want) {
+			t.Errorf("final upload sections %v lack %s", sections, want)
+		}
 	}
 }

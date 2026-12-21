@@ -372,3 +372,40 @@ func TestAgentSkillsSectionIsNotSharedWithTheScan(t *testing.T) {
 		t.Fatal("the recorded skills section shares the scan's array")
 	}
 }
+
+// markTruncated lists the collected sections with reason scan_deadline; a
+// nil checkpointer leaves the payload as it is.
+func TestMarkTruncated(t *testing.T) {
+	var p Payload
+	var nilCP *checkpointer
+	if nilCP.markTruncated(&p) || p.Partial || p.CompletedSections != nil || p.PartialReason != "" {
+		t.Fatalf("nil checkpointer changed the payload: %+v", p)
+	}
+	c := &checkpointer{sections: []string{"ide_scan", "ai_tools_scan"}}
+	if !c.markTruncated(&p) {
+		t.Fatal("markTruncated returned false")
+	}
+	if !p.Partial || p.PartialReason != partialReasonScanDeadline ||
+		!slices.Equal(p.CompletedSections, []string{"ide_scan", "ai_tools_scan"}) {
+		t.Fatalf("payload not marked as a truncated final upload: %+v", p)
+	}
+	c.sections[0] = "changed"
+	if p.CompletedSections[0] != "ide_scan" {
+		t.Error("completed_sections shares the checkpointer's slice")
+	}
+}
+
+// Only a phase that collects a section counts as cutting the scan short.
+func TestInterruptedSectionPhase(t *testing.T) {
+	tr := NewPhaseTracker()
+	for _, p := range phasesWithoutSection {
+		tr.markInterrupted(p)
+	}
+	if tr.interruptedSectionPhase() {
+		t.Error("a header phase counted as a cut-short section")
+	}
+	tr.markInterrupted("node_scan")
+	if !tr.interruptedSectionPhase() {
+		t.Error("node_scan did not count as a cut-short section")
+	}
+}

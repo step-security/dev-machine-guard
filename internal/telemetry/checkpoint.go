@@ -18,7 +18,10 @@ import (
 // early, at phase boundaries, holding every section finished so far. A
 // container killed without warning mid-scan then leaves the backend its last
 // checkpoint instead of nothing. The final upload follows as before, carrying
-// the next checkpoint_seq and no partial flag.
+// the next checkpoint_seq and no partial flag, unless a phase budget or the
+// scan deadline cut the scan short: it is then partial too, with reason
+// scan_deadline and only the sections collected (see markTruncated). That
+// holds for every scan of such a run, the later flush-only ones included.
 //
 // Checkpoints are full snapshots (payload_schema_version 0), never deltas.
 // The delta protocol is built around one upload per scan: buildDeltaSnapshot
@@ -60,6 +63,16 @@ const checkpointUploadBudget = 2 * time.Minute
 
 // partialReasonCheckpoint is partial_reason on a checkpoint upload.
 const partialReasonCheckpoint = "checkpoint"
+
+// partialReasonScanDeadline is partial_reason on the final upload of a scan
+// that a phase budget or the scan deadline cut short.
+const partialReasonScanDeadline = "scan_deadline"
+
+// phasesWithoutSection are scan phases that fill only the upload header
+// (device facts, scheduler, WSL launch). A budget overrun in one of them
+// leaves every payload section complete, so it does not make the final
+// upload partial.
+var phasesWithoutSection = []string{"scheduler_info", "device_info", "wsl_scan"}
 
 // checkpointsAllowed reports whether this scan may send checkpoints: a
 // container scan whose run has the partial_uploads capability, and the first
@@ -266,6 +279,25 @@ func (c *checkpointer) claimFinal() bool {
 		return false
 	}
 	c.closed = true
+	return true
+}
+
+// markTruncated marks p, the scan's final upload, partial with reason
+// scan_deadline, listing only the sections that were collected: the phases
+// that ran to their end and are not withheld. The backend then writes only
+// those sections and keeps what it stores for the others, instead of reading
+// a section cut short as a complete one (and its missing items as removed).
+// A nil checkpointer does nothing and returns false: the scan has no backend
+// that accepts partial uploads, and its final upload stays as before.
+func (c *checkpointer) markTruncated(p *Payload) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p.Partial = true
+	p.CompletedSections = slices.Clone(c.sections)
+	p.PartialReason = partialReasonScanDeadline
 	return true
 }
 

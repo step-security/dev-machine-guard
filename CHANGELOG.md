@@ -9,6 +9,10 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A container scan cut short by a deadline no longer reports the missing items as removed.** When a section exceeds its time budget or the scan exceeds `STEPSEC_MAX_SCAN_DURATION`, and the lifecycle start response carried the `partial_uploads` capability, the final upload is partial (`partial_reason` `scan_deadline`) and lists only the sections that finished, so the backend keeps its stored copy of the others. Such a scan does not save a delta baseline. Host scans, and scans that finish within their deadlines, upload as before.
+
 ## [1.20.0] - 2026-12-18
 
 ### Added

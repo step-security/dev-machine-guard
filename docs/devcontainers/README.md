@@ -164,6 +164,15 @@ in checkpoints. They appear only after a complete scan.
 If the container stops before the first checkpoint, the device has no inventory
 for that run.
 
+A scan can also stop a section early because the section exceeds its time
+budget, or because the scan exceeds its maximum duration
+(`STEPSEC_MAX_SCAN_DURATION`, default 60 minutes). When the backend supports
+partial uploads, the upload at the end of such a scan is also partial, with the
+reason `scan_deadline`. It lists only the sections that finished. The device
+keeps its earlier inventory for the other sections, so an item that the scan
+did not reach is not recorded as removed. This applies to every scan of the
+container run.
+
 ### Change the checkpoint and stop timing
 
 Set these variables in the environment of `container start`. Values are
