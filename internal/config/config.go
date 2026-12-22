@@ -985,7 +985,7 @@ func readExisting() (*ConfigFile, error) {
 			if errors.Is(err, fs.ErrNotExist) && fileOverride == "" {
 				return &ConfigFile{}, nil
 			}
-			return nil, fmt.Errorf("%w: %s: %v", ErrConfigInvalid, path, err)
+			return &ConfigFile{}, fmt.Errorf("%w: %s: %v", ErrConfigInvalid, path, err)
 		}
 	} else {
 		var err error

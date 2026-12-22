@@ -3,8 +3,11 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +45,15 @@ func TestDaemonConfigScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	SetFileOverride(link)
-	if _, err := readExisting(); err == nil {
-		t.Error("followed configuration symlink")
+	cfg, err := readExisting()
+	if !errors.Is(err, ErrConfigInvalid) {
+		t.Fatalf("expected rejected daemon config, got %v", err)
+	}
+	if !reflect.DeepEqual(cfg, &ConfigFile{}) {
+		t.Error("rejected daemon config must return a non-nil empty config")
+	}
+	out := captureStdout(t, func() { ShowConfigure("", "") })
+	if !strings.Contains(out, "Warning: "+ErrConfigInvalid.Error()) || strings.Contains(out, "https://user.invalid") {
+		t.Error("configure show must warn without displaying rejected settings")
 	}
 }
