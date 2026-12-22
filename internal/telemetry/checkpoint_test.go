@@ -395,6 +395,17 @@ func TestMarkTruncated(t *testing.T) {
 	}
 }
 
+func TestMarkTruncatedOmitsInterruptedAgentConfig(t *testing.T) {
+	tr := NewPhaseTracker()
+	tr.markInterrupted("agent_config_scan")
+	c := &checkpointer{interrupted: tr.wasInterrupted}
+	p := Payload{AgentConfig: &model.AgentConfigScan{}}
+	c.markTruncated(&p)
+	if slices.Contains(p.CompletedSections, "agent_config_scan") {
+		t.Error("interrupted agent configuration listed as complete")
+	}
+}
+
 // Only a phase that collects a section counts as cutting the scan short.
 func TestInterruptedSectionPhase(t *testing.T) {
 	tr := NewPhaseTracker()

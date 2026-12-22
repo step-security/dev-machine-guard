@@ -1861,7 +1861,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	ingest, uploadErr := uploadToS3(phaseCtx, log, payload, executionID, tracker, capture)
 	// A failed upload is ingestUnknown: the payload may have landed before
 	// the notify failed.
-	recordNix(log, deviceID, dev.SerialNumber, nixReported, nixPresent, ingest)
+	// A partial upload cannot acknowledge a Nix change when the backend
+	// keeps its previous system-package inventory.
+	if !partialFinal || slices.Contains(payload.CompletedSections, "syspkg_scan") {
+		recordNix(log, deviceID, dev.SerialNumber, nixReported, nixPresent, ingest)
+	}
 	if uploadErr != nil {
 		endPhase(phaseCtx, phaseCancel, tracker, log, "telemetry_upload")
 		// Force-attach a final tail capturing the upload-failure output before
