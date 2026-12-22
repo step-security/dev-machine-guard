@@ -89,3 +89,6 @@ func installTreeLookupAllowed() bool { return !isElevated() }
 // installTreeFileTrusted: an unelevated user reading a file it can already
 // read gains nothing it did not have; ACLs are the control on Windows.
 func installTreeFileTrusted(os.FileInfo) bool { return true }
+
+// The macOS daemon policy is never selected on Windows.
+func checkDaemonDir(string) error { return os.ErrPermission }

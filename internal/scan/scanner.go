@@ -270,7 +270,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 
 		log.StepStart("Listing Python packages")
 		start = time.Now()
-		if config.UseLegacyPythonScan {
+		legacyPython := config.UseLegacyPythonScan && !detector.ElevatedInventory(exec)
+		if legacyPython {
 			pythonPackages = pyDetector.ListPackages(ctx)
 		} else {
 			pythonPackages = detector.NewPythonDistDetector(exec).WithSkipper(tccSkipper).WithLogger(log).ScanGlobalPackages(ctx)
@@ -280,7 +281,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		log.StepStart("Scanning Python projects")
 		start = time.Now()
 		pyProjectDetector := detector.NewPythonProjectDetector(exec).WithSkipper(tccSkipper).WithLogger(log)
-		if !config.UseLegacyPythonScan {
+		if !legacyPython {
 			pyProjectDetector = pyProjectDetector.WithDiskScan(
 				detector.NewPythonDistDetector(exec).WithSkipper(tccSkipper).WithLogger(log))
 		}

@@ -156,7 +156,7 @@ func expandHome(s string) string {
 	if !strings.HasPrefix(s, "$HOME") && !strings.HasPrefix(s, "~") {
 		return s
 	}
-	home, err := os.UserHomeDir()
+	home, err := config.AgentHomeDir()
 	if err != nil || home == "" {
 		return s
 	}

@@ -1128,7 +1128,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		// "scanning uv") into the phase tracker so heartbeats surface where
 		// inside the python phase a slow pip3 list is stuck.
 		pyScanner.ProgressHook = func(detail string) { tracker.UpdateDetail(detail) }
-		if config.UseLegacyPythonScan {
+		legacyPython := config.UseLegacyPythonScan && !detector.ElevatedInventory(exec)
+		if legacyPython {
 			pythonGlobalPkgs = pyScanner.ScanGlobalPackages(phaseCtx)
 		} else {
 			pythonGlobalPkgs = pyScanner.ScanGlobalPackagesFromDisk(phaseCtx, tccSkipper)
@@ -1137,7 +1138,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 
 		log.Progress("Searching for Python projects...")
 		pyProjectDetector := detector.NewPythonProjectDetector(exec).WithSkipper(tccSkipper).WithLogger(log)
-		if !config.UseLegacyPythonScan {
+		if !legacyPython {
 			pyProjectDetector = pyProjectDetector.WithDiskScan(
 				detector.NewPythonDistDetector(exec).WithSkipper(tccSkipper).WithLogger(log))
 		}
