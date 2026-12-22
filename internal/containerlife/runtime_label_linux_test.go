@@ -229,8 +229,12 @@ func TestReenrollDoesNotResendDroppedEnvironmentLabel(t *testing.T) {
 	r := labelRuntime(t, b, fullMetadata)
 	w := startWorker(t, r)
 	waitFor(t, "a start under a new device", func() bool {
+		original, ok := b.original.Load().(string)
+		if !ok {
+			return false
+		}
 		for _, e := range b.starts() {
-			if e.DeviceID != b.original.Load().(string) {
+			if e.DeviceID != original {
 				return true
 			}
 		}
