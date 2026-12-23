@@ -265,6 +265,8 @@ Configuration (~/.stepsecurity/config.json):
   Log Level:               error
 ```
 
+On macOS, root runs use `/var/root/.stepsecurity` for configuration and default state, including when an old LaunchDaemon specifies another home. [Provision a root daemon before upgrading](docs/launchd-troubleshooting.md#upgrading-a-root-launchdaemon). On macOS and Linux, root inventory uses Python metadata even in legacy mode and skips IDE command-line version probes.
+
 Configuration is saved to `~/.stepsecurity/config.json` with `0600` permissions (owner read/write only). When that file is absent, the agent also looks for a `config.json` beside its binary, or one level up when the binary sits in a `bin` directory, so a system-wide install under a custom directory carries its configuration with it.
 
 To label a device for the dashboard, add `"device_tag": "avd-pool-eu"` to the

@@ -326,6 +326,9 @@ func TestPyPICoordinator_ClearUsesAppliedHostAndRetriesCredentialFailure(t *test
 func TestPyPICoordinator_ClearWithoutTrustedHostStillClearsClientLanes(t *testing.T) {
 	fixture := newCoordinatorFixture()
 	fixture.pip.present, fixture.uv.present = true, true
+	// A managed credential marker the host cannot be derived from is a real
+	// failure: the clear stays incomplete and is reported.
+	fixture.credential.present = true
 	clear := EffectivePolicy{Category: CategoryPackageConfig, Target: TargetPyPI, Clear: true}
 	coordinator, _, _ := newTestCoordinator(t, clear, fixture)
 	if err := ClearAppliedState(CategoryPackageConfig, PyPICredentialOwnershipTarget); err != nil {
@@ -338,6 +341,50 @@ func TestPyPICoordinator_ClearWithoutTrustedHostStillClearsClientLanes(t *testin
 	}
 	if got := strings.Join(fixture.events, ","); got != "pip:clear,uv:clear" {
 		t.Fatalf("events = %q, want client clears despite missing credential host", got)
+	}
+}
+
+// A host that never received a PyPI policy has no credential state and no
+// managed .netrc. The backend still sends it a clear, and that clear must
+// succeed quietly: there is nothing to remove.
+func TestPyPICoordinator_ClearOnHostThatNeverHadPolicyIsQuiet(t *testing.T) {
+	fixture := newCoordinatorFixture()
+	clear := EffectivePolicy{Category: CategoryPackageConfig, Target: TargetPyPI, Clear: true}
+	coordinator, _, reporter := newTestCoordinator(t, clear, fixture)
+	if err := ClearAppliedState(CategoryPackageConfig, PyPICredentialOwnershipTarget); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := coordinator.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile error = %v, want nil on a host with nothing to clear", err)
+	}
+	if got := strings.Join(fixture.events, ","); got != "pip:clear,uv:clear" {
+		t.Fatalf("events = %q, want only the client clears", got)
+	}
+	if len(reporter.reports) != 0 {
+		t.Fatalf("reports = %d, want 0 for a clear", len(reporter.reports))
+	}
+	if _, ok := ReadAppliedState(CategoryPackageConfig, PyPICredentialOwnershipTarget); ok {
+		t.Fatal("quiet clear created credential state")
+	}
+}
+
+// Recorded credential ownership with no derivable host must still fail: the
+// agent wrote a credential before and cannot prove what to remove.
+func TestPyPICoordinator_ClearWithRecordedCredentialButNoHostFails(t *testing.T) {
+	fixture := newCoordinatorFixture()
+	clear := EffectivePolicy{Category: CategoryPackageConfig, Target: TargetPyPI, Clear: true}
+	coordinator, _, _ := newTestCoordinator(t, clear, fixture)
+	if err := WriteAppliedState(CategoryPackageConfig, PyPICredentialOwnershipTarget, AppliedTargetState{AppliedHash: "sha256:H"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := coordinator.Reconcile(context.Background())
+	if err == nil {
+		t.Fatal("Reconcile error = nil, want incomplete credential clear")
+	}
+	if _, ok := ReadAppliedState(CategoryPackageConfig, PyPICredentialOwnershipTarget); !ok {
+		t.Fatal("recorded credential ownership was dropped")
 	}
 }
 

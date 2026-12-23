@@ -62,6 +62,8 @@ func (d *PythonPMDetector) DetectManagers(ctx context.Context) []model.PkgManage
 		// layouts carry the version in the install path.
 		if v := versionmeta.FromBinary(ctx, d.exec, path); v != "" {
 			version = v
+		} else if ElevatedInventory(d.exec) {
+			d.log.Debug("skipping elevated Python version probe for %s", path)
 		} else if safe, reason := execguard.SafeToExec(ctx, d.exec, path); !safe {
 			d.log.Warn("skipping %s version probe: %s", path, reason)
 		} else {
