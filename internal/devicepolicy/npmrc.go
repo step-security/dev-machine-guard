@@ -132,7 +132,9 @@ const (
 // Windows session, or root with no resolvable GUI user), which the reconciler
 // reports as policy_not_applied, not write_failed.
 var (
-	ErrTargetUnusable  = errors.New("npmrc: target unusable")
+	// The sentinel is shared by every package-config writer (.npmrc, .netrc,
+	// pip, uv, Go, Maven), so its text names no single file.
+	ErrTargetUnusable  = errors.New("devicepolicy: target unusable")
 	ErrNoTargetUser    = errors.New("npmrc: no enforceable target user")
 	ErrAbsoluteSymlink = fmt.Errorf("npmrc: .npmrc is an absolute symlink: %w", ErrTargetUnusable)
 	ErrSymlinkLoop     = fmt.Errorf("npmrc: .npmrc symlink chain too deep: %w", ErrTargetUnusable)

@@ -59,6 +59,34 @@ clean up a leftover — but current tooling won't create it.
 | Logs    | `~/.stepsecurity/agent.log`, `agent.error.log`        | `/var/log/stepsecurity/agent.log`, `agent.error.log`  |
 | `sudo`  | no                                                    | yes (use the `system` domain)                         |
 
+### Upgrading a root LaunchDaemon
+
+The standard loader and per-user LaunchAgents keep using the developer's
+configuration. For a manual root installation, provision the daemon **before**
+upgrading. A job that relied solely on a developer's configuration can stop
+reporting after this change.
+
+1. Check the system job with `sudo launchctl print system/com.stepsecurity.agent`.
+   Inspect its binary path and ensure only administrators can replace the binary.
+2. Provision fresh, administrator-approved settings in
+   `/var/root/.stepsecurity/config.json` (root-owned directory mode 0700 and
+   file mode 0600). Never import the developer's configuration automatically.
+   The default state directory is `/var/root/.stepsecurity`. Keep custom
+   state paths under administrator control.
+3. Check `sudo <binary> configure show` locally. Confirm the configuration path
+   and expected tenant. The agent also checks the ownership and write permissions
+   of every directory in a custom config path, including an explicit `--config`.
+   Use an absolute path without symlinks. The system `/var` alias is supported.
+4. Reinstall the system job from the protected binary and confirm its plist
+   sets `HOME` to `/var/root`. Verify a fresh upload for the expected device.
+   Old plists that still name a developer's home no longer direct the agent
+   to that user's preferences.
+
+Unix root scans read Python package metadata even when legacy mode is requested.
+For IDEs without readable version metadata, expect an installed entry with
+version `unknown`. Neither check requires running the project's package manager
+or the IDE command as root.
+
 Loader-managed (MDM, auto-updates) vs binary-managed (manual `install`) — tell
 them apart by what the plist runs:
 
