@@ -100,7 +100,8 @@ type Payload struct {
 
 	// Container run fields. All are omitted on a host scan, so its payload is
 	// unchanged. StartID links the upload to the container worker's run.
-	// Partial marks a checkpoint upload; CompletedSections (scan phase names
+	// Partial marks a checkpoint upload, or the final upload of a scan cut
+	// short by a deadline; CompletedSections (scan phase names
 	// that finished) and PartialReason ("checkpoint", "signal:<NAME>",
 	// "stop_command" or "scan_deadline") are read only when Partial is true.
 	// CheckpointSeq starts at 1 and grows per upload within one execution.
@@ -1782,12 +1783,28 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		},
 	}
 
+	// A scan cut short by a phase budget or the scan deadline still uploads
+	// what it has. When the run's backend accepts partial uploads (cp is not
+	// nil), the upload says so: partial, with only the sections that were
+	// collected, so the backend keeps its stored copy of the others. Any
+	// other scan uploads exactly as before.
+	partialFinal := false
+	if ctx.Err() != nil || tracker.interruptedSectionPhase() {
+		partialFinal = cp.markTruncated(payload)
+		if partialFinal {
+			log.Warn("scan was cut short: uploading %d completed section(s) as a partial upload (%s)",
+				len(payload.CompletedSections), partialReasonScanDeadline)
+		}
+	}
+
 	// A legacy upload may replace the backend inventory that old delta refs
 	// point at. Invalidate that baseline BEFORE uploading, including failed or
 	// ambiguous uploads; the next delta run must establish a fresh baseline.
 	// A file Invalidate can't touch is unwritable, and state.Load refuses
-	// those, so this upload need not be withheld.
-	if snap == nil {
+	// those, so this upload need not be withheld. A partial final upload
+	// invalidates it too: it never carries the delta sections (see withhold),
+	// so it is no baseline for the next delta scan.
+	if snap == nil || partialFinal {
 		if err := state.Invalidate(paths.ScanStateFile()); err != nil {
 			log.Warn("scan-state: could not invalidate before full upload (%v) — proceeding", err)
 		}
@@ -1845,7 +1862,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	ingest, uploadErr := uploadToS3(phaseCtx, log, payload, executionID, tracker, capture)
 	// A failed upload is ingestUnknown: the payload may have landed before
 	// the notify failed.
-	recordNix(log, deviceID, dev.SerialNumber, nixReported, nixPresent, ingest)
+	// A partial upload cannot acknowledge a Nix change when the backend
+	// keeps its previous system-package inventory.
+	if !partialFinal || slices.Contains(payload.CompletedSections, "syspkg_scan") {
+		recordNix(log, deviceID, dev.SerialNumber, nixReported, nixPresent, ingest)
+	}
 	if uploadErr != nil {
 		endPhase(phaseCtx, phaseCancel, tracker, log, "telemetry_upload")
 		// Force-attach a final tail capturing the upload-failure output before
@@ -1862,7 +1883,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 		// with what the backend actually holds, so the next run re-sends the same
 		// refs rather than claiming an upload the backend discarded.
 		log.Warn("scan-state: backend rejected the payload — not advancing scan state")
-	} else if snap != nil {
+	} else if snap != nil && !partialFinal {
 		if err := commitDeltaSnapshot(scanState, snap, scanStatePath, executionID, buildinfo.Version); err != nil {
 			log.Warn("scan-state: save failed (%v) — next run will full-sync", err)
 		} else {

@@ -208,6 +208,17 @@ func (t *PhaseTracker) wasInterrupted(phase string) bool {
 	return slices.Contains(t.interrupted, phase)
 }
 
+// interruptedSectionPhase reports whether any phase that collects a payload
+// section ended with its context cancelled or past its deadline. Phases that
+// only fill the upload header (phasesWithoutSection) do not count.
+func (t *PhaseTracker) interruptedSectionPhase() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.ContainsFunc(t.interrupted, func(p string) bool {
+		return !slices.Contains(phasesWithoutSection, p)
+	})
+}
+
 // UpdateDetail sets a free-form sub-progress string for the current
 // phase ("project 12 of 47", "scanning pip3", ...). No-op when no phase
 // is in flight — keeps call sites tidy when a scanner reports progress
