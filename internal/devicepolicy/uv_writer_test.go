@@ -465,9 +465,26 @@ func TestParseUVShowSettings_RealFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, registry := parseUVShowSettings(string(fixture), "https://registry.stepsecurity.io/python/simple")
-	if status != "match" || registry != "https://registry.stepsecurity.io/python/simple" {
-		t.Fatalf("parseUVShowSettings = %q, %q", status, registry)
+	const registry = "https://registry.stepsecurity.io/python/simple"
+	locations := string(fixture)
+	options := strings.Replace(locations, "index_locations:", "index_options:", 1)
+	for _, tc := range []struct {
+		name, input, wantStatus, wantRegistry string
+	}{
+		{"locations", locations, "match", registry},
+		{"options", options, "match", registry},
+		{"missing", "", "unknown", ""},
+		{"unrecognized", strings.Replace(locations, "index_locations:", "other:", 1), "unknown", ""},
+		{"duplicate locations", locations + "\nindex_locations: IndexLocations {}", "unknown", ""},
+		{"duplicate options", options + "\nindex_options: IndexLocations {}", "unknown", ""},
+		{"mixed", locations + "\nindex_options: IndexLocations {}", "unknown", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, got := parseUVShowSettings(tc.input, registry)
+			if status != tc.wantStatus || got != tc.wantRegistry {
+				t.Errorf("parseUVShowSettings = %q, %q, want %q, %q", status, got, tc.wantStatus, tc.wantRegistry)
+			}
+		})
 	}
 }
 
