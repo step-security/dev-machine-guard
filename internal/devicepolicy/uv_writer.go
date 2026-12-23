@@ -906,11 +906,15 @@ func (w *UVWriter) probeDirectory(ctx context.Context) (string, func(), error) {
 
 var uvDebugGivenPattern = regexp.MustCompile(`(?s)given:\s*Some\(\s*("(\\.|[^"\\])*")`)
 
+// Newer uv releases print this field as index_options.
+var uvIndexLocationsPattern = regexp.MustCompile(`index_(?:locations|options): IndexLocations \{`)
+
 func parseUVShowSettings(stdout, registryURL string) (status, registry string) {
-	if strings.Count(stdout, "index_locations: IndexLocations {") != 1 {
+	markers := uvIndexLocationsPattern.FindAllString(stdout, 2)
+	if len(markers) != 1 {
 		return "unknown", ""
 	}
-	locations, ok := uvDebugBlock(stdout, "index_locations: IndexLocations {", '{', '}')
+	locations, ok := uvDebugBlock(stdout, markers[0], '{', '}')
 	if !ok {
 		return "unknown", ""
 	}
