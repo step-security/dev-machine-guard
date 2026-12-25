@@ -68,6 +68,22 @@ func (l Level) String() string {
 type Logger struct {
 	level   Level
 	spinner *spinner
+	hook    func(StepEvent)
+}
+
+// StepEvent is one step transition or warning, delivered to a hooked Logger.
+type StepEvent struct {
+	Kind    string // "start", "done", "skip", "warn", "found"
+	Label   string // step label (start), message (skip reason, warning) or what was counted (found)
+	Elapsed time.Duration
+	Count   int  // found only
+	Min     bool // found only: the step stopped early, so Count is a lower bound
+}
+
+// NewHooked returns a Logger that writes nothing to stderr and reports step
+// transitions and warnings to hook instead. For callers that own the terminal.
+func NewHooked(hook func(StepEvent)) *Logger {
+	return &Logger{level: levelOff, hook: hook}
 }
 
 // NewLogger creates a Logger that emits messages at or below the given level.
@@ -97,6 +113,10 @@ func (l *Logger) Progress(format string, args ...any) {
 
 // Warn prints a warning to stderr when level >= warn.
 func (l *Logger) Warn(format string, args ...any) {
+	if l.hook != nil {
+		l.hook(StepEvent{Kind: "warn", Label: fmt.Sprintf(format, args...)})
+		return
+	}
 	if l.level < LevelWarn {
 		return
 	}
@@ -126,6 +146,10 @@ func (l *Logger) Debug(format string, args ...any) {
 
 // StepStart begins a labeled progress step with a spinner.
 func (l *Logger) StepStart(label string) {
+	if l.hook != nil {
+		l.hook(StepEvent{Kind: "start", Label: label})
+		return
+	}
 	if l.level < LevelInfo {
 		return
 	}
@@ -135,6 +159,10 @@ func (l *Logger) StepStart(label string) {
 
 // StepDone completes the current step, showing elapsed time.
 func (l *Logger) StepDone(elapsed time.Duration) {
+	if l.hook != nil {
+		l.hook(StepEvent{Kind: "done", Elapsed: elapsed})
+		return
+	}
 	if l.level < LevelInfo || l.spinner == nil {
 		return
 	}
@@ -142,8 +170,21 @@ func (l *Logger) StepDone(elapsed time.Duration) {
 	l.spinner = nil
 }
 
+// Found reports how many of one thing a step found. Only a hooked Logger uses
+// it; the other output is unchanged. A later call for the same thing replaces
+// the earlier count.
+func (l *Logger) Found(what string, count int, atLeast bool) {
+	if l.hook != nil {
+		l.hook(StepEvent{Kind: "found", Label: what, Count: count, Min: atLeast})
+	}
+}
+
 // StepSkip marks the current step as skipped.
 func (l *Logger) StepSkip(reason string) {
+	if l.hook != nil {
+		l.hook(StepEvent{Kind: "skip", Label: reason})
+		return
+	}
 	if l.level < LevelInfo || l.spinner == nil {
 		return
 	}

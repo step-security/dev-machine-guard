@@ -1,0 +1,255 @@
+package communitytui
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/step-security/dev-machine-guard/internal/detector/rules"
+	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/output"
+)
+
+// APIEnv is the address of the StepSecurity API, set by the install script.
+// Without it the scan works, and nothing can be sent.
+const APIEnv = "DMG_COMMUNITY_API"
+
+var errSessionGone = errors.New("session expired")
+
+// Status of a scan on the server that the terminal acts on.
+const (
+	statusClaimed   = "claimed" // a person signed in and connected this machine
+	statusCancelled = "cancelled"
+)
+
+type sessionState struct {
+	Status  string `json:"status"`
+	Account string `json:"account"`
+}
+
+// client talks to the API. The secret stays in this process: the browser gets
+// the id only, so a link that someone else sees cannot send or read a scan.
+type client struct {
+	api    string
+	id     string
+	secret string
+	code   string // shown here and in the browser, to compare
+	page   string
+	http   *http.Client
+	demo   *demoAPI // set in demo mode only: nothing goes over the network
+}
+
+// clientFromEnv returns nil when no API is configured, or when it is neither
+// StepSecurity nor this machine.
+func clientFromEnv() *client {
+	api := strings.TrimRight(os.Getenv(APIEnv), "/")
+	if !trustedURL(api, ".stepsecurity.io") {
+		return nil
+	}
+	return &client{api: api, http: &http.Client{Timeout: 15 * time.Second}}
+}
+
+// trustedURL accepts https on a host below suffix, and http on this machine for tests.
+func trustedURL(raw, suffix string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	if u.Scheme == "https" {
+		return strings.HasSuffix(strings.ToLower(u.Hostname()), suffix) && u.Port() == ""
+	}
+	ip := net.ParseIP(u.Hostname())
+	return u.Scheme == "http" && ip != nil && ip.IsLoopback()
+}
+
+func (c *client) do(method, path string, in, out any) error {
+	if c.demo != nil {
+		return c.demo.do(method, path, out)
+	}
+	body := []byte("{}")
+	if in != nil {
+		var err error
+		if body, err = json.Marshal(in); err != nil {
+			return err
+		}
+	}
+	req, err := http.NewRequest(method, c.api+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.secret != "" {
+		req.Header.Set("X-Scan-Secret", c.secret)
+	}
+	return c.send(c.http, req, out)
+}
+
+func (c *client) send(with *http.Client, req *http.Request, out any) error {
+	resp, err := with.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
+		return errSessionGone
+	case resp.StatusCode >= 300:
+		var e struct{ Error string }
+		_ = json.Unmarshal(data, &e)
+		return fmt.Errorf("%s (HTTP %d)", e.Error, resp.StatusCode)
+	}
+	if out != nil {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+// fileRules gets the rules of the suspicious file check. It sends nothing about
+// this machine. Without rules the check does not run, and the report says so.
+func (c *client) fileRules(context.Context) rules.RuleSet {
+	var rs rules.RuleSet
+	if c == nil || c.demo != nil {
+		return rs
+	}
+	if c.do(http.MethodGet, "/v1/device-scans/rules", nil, &rs) != nil || rs.Prepare() != nil {
+		return rules.RuleSet{}
+	}
+	return rs
+}
+
+// create starts the hand-off to the browser. It sends the name and platform of
+// this machine, so the person can see in the browser which machine is waiting.
+func (c *client) create(host, platform string) error {
+	var s struct {
+		ID, Secret, Code string
+		PageURL          string `json:"page_url"`
+	}
+	c.secret = ""
+	if err := c.do(http.MethodPost, "/v1/device-scans", map[string]string{"host": host, "platform": platform}, &s); err != nil {
+		return err
+	}
+	if !trustedURL(s.PageURL, ".stepsecurity.io") && c.demo == nil {
+		return errors.New("the server sent an unexpected page address")
+	}
+	c.id, c.secret, c.code, c.page = s.ID, s.Secret, plain(s.Code), s.PageURL
+	return nil
+}
+
+func (c *client) state() (sessionState, error) {
+	var s sessionState
+	err := c.do(http.MethodGet, "/v1/device-scans/"+c.id, nil, &s)
+	return s, err
+}
+
+// cancel tells the server that this scan will not come. Best effort.
+func (c *client) cancel() {
+	if c != nil && c.id != "" {
+		_ = c.do(http.MethodDelete, "/v1/device-scans/"+c.id, nil, nil)
+	}
+}
+
+// upload sends the scan. It is reached only after the person chose to send it
+// to the account that this terminal showed. A repeat is harmless.
+func (c *client) upload(res *model.ScanResult) error {
+	path := "/v1/device-scans/" + c.id
+	if c.demo != nil {
+		return c.demo.do(http.MethodPost, path+"/complete", nil)
+	}
+	scan, err := packScan(res)
+	if err != nil {
+		return err
+	}
+	var to struct {
+		UploadURL   string `json:"upload_url"`
+		ContentType string `json:"content_type"`
+	}
+	if err := c.do(http.MethodPost, path+"/upload-url", map[string]int{"size": len(scan)}, &to); err != nil {
+		return err
+	}
+	if !trustedURL(to.UploadURL, ".amazonaws.com") {
+		return errors.New("the server sent an unexpected upload address")
+	}
+	req, err := http.NewRequest(http.MethodPut, to.UploadURL, bytes.NewReader(scan))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", to.ContentType)
+	slow := &http.Client{Timeout: 5 * time.Minute}
+	if err := c.send(slow, req, nil); err != nil {
+		if errors.Is(err, errSessionGone) {
+			return errors.New("the upload address did not work") // about the address, not the session
+		}
+		return err
+	}
+	return c.do(http.MethodPost, path+"/complete", nil, nil)
+}
+
+// packScan is the scan as it is sent: gzipped, without the serial number and
+// account details of this machine, which the report does not use.
+func packScan(res *model.ScanResult) ([]byte, error) {
+	out := *res
+	out.Device = model.Device{Hostname: res.Device.Hostname, Platform: res.Device.Platform, OSVersion: res.Device.OSVersion}
+	if cs := res.CredentialScan; cs != nil {
+		c := *cs
+		c.Findings = append([]model.CredentialFinding(nil), cs.Findings...)
+		for i := range c.Findings {
+			c.Findings[i].FolderClosed = folderClosed(c.Findings[i])
+		}
+		out.CredentialScan = &c
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if err := errors.Join(output.JSON(zw, &out), zw.Close()); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// folderClosed reports whether a folder above a login file is closed to other
+// accounts. Then nobody else can read the file, whatever its own mode says.
+func folderClosed(f model.CredentialFinding) bool {
+	path := f.ResolvedLocation
+	if path == "" {
+		path = f.Location
+	}
+	if rest, ok := strings.CutPrefix(path, "$HOME"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		path = home + rest
+	}
+	if f.Mode == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm()&0o011 == 0 {
+			return true
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
+}
+
+// maskAccount shortens an email for display: "alice@example.com" -> "a…@example.com".
+func maskAccount(a string) string {
+	at := strings.LastIndex(a, "@")
+	if at <= 0 {
+		return a
+	}
+	r := []rune(a[:at])
+	return string(r[:1]) + "…" + a[at:]
+}

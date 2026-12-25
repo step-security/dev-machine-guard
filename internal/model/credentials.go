@@ -159,6 +159,9 @@ type CredentialFinding struct {
 	// Octal POSIX bits ("0600"). Omitted on Windows, where Go synthesizes Perm()
 	// from the read-only attribute regardless of the real ACL.
 	Mode string `json:"mode,omitempty"`
+	// FolderClosed is set by the interactive scan only: a folder above the file
+	// is closed to other accounts, so nobody else can read the file.
+	FolderClosed bool `json:"folder_closed,omitempty"`
 
 	// Windows only: the file's own DACL carries an allow-read entry for a broad
 	// trustee. Named for what is observed, not a conclusion it cannot reach —
