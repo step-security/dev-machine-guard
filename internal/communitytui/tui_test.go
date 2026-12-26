@@ -46,6 +46,8 @@ func TestEveryScreenFits(t *testing.T) {
 // Down visits every entry, one press each, and Space reaches every row of it.
 func TestEverythingIsReachable(t *testing.T) {
 	m := browsing("1", minWidth, minHeight)
+	m.res.Summary.AgentSkillsCount = len(m.res.AgentSkills)
+	m.sum = summarize(m.res)
 	for i, c := range m.sum.Categories {
 		if m.cur != i {
 			t.Fatalf("at entry %d, want %d", m.cur, i)
