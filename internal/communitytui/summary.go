@@ -115,8 +115,10 @@ func summarize(r *model.ScanResult) summary {
 			all[6].Rows = append(all[6].Rows, row{Name: displayName(t.Runtime), Notes: []string{version(t.Version), plain(from)}})
 		}
 	}
-	for i := range all[4:7] {
-		all[4+i].Rows = foldCopies(all[4+i].Rows)
+	for i := range all {
+		if l := all[i].Label; l == labelSkills || l == labelPlugins || l == labelRuntimes {
+			all[i].Rows = foldCopies(all[i].Rows)
+		}
 	}
 	for _, c := range all {
 		if c.N > 0 {

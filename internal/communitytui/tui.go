@@ -441,11 +441,11 @@ func openBrowser(url string) {
 	var cmd *osexec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = osexec.Command("open", url)
+		cmd = osexec.Command("open", url) // #nosec G204 -- fixed program, address checked by trustedURL
 	case "windows":
-		cmd = osexec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		cmd = osexec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed program, address checked by trustedURL
 	default:
-		cmd = osexec.Command("xdg-open", url)
+		cmd = osexec.Command("xdg-open", url) // #nosec G204 -- fixed program, address checked by trustedURL
 	}
 	winproc.HideWindow(cmd)
 	_ = cmd.Start()

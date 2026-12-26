@@ -90,6 +90,34 @@ func TestUpload(t *testing.T) {
 	}
 }
 
+// The address check would mean nothing if a redirect could lead elsewhere.
+func TestNoRedirects(t *testing.T) {
+	reached := false
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	defer other.Close()
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	away := http.RedirectHandler(other.URL, http.StatusTemporaryRedirect)
+	mux.Handle("/v1/device-scans/moved", away)
+	mux.Handle("/put", away)
+	mux.HandleFunc("/v1/device-scans/scan1/upload-url", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"upload_url":"`+srv.URL+`/put","content_type":"application/gzip"}`)
+	})
+	mux.HandleFunc("/v1/device-scans/scan1/complete", func(http.ResponseWriter, *http.Request) {})
+
+	t.Setenv(APIEnv, srv.URL)
+	c := clientFromEnv()
+	c.id, c.secret = "moved", "secret"
+	if _, err := c.state(); err == nil || reached {
+		t.Errorf("the API client followed a redirect: err %v, reached %v", err, reached)
+	}
+	c.id = "scan1"
+	if err := c.upload(demoResult()); err == nil || reached {
+		t.Errorf("the upload followed a redirect: err %v, reached %v", err, reached)
+	}
+}
+
 func TestFolderClosed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no POSIX modes")

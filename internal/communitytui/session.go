@@ -57,7 +57,13 @@ func clientFromEnv() *client {
 	if !trustedURL(api, ".stepsecurity.io") {
 		return nil
 	}
-	return &client{api: api, http: &http.Client{Timeout: 15 * time.Second}}
+	return &client{api: api, http: httpClient(15 * time.Second)}
+}
+
+// httpClient does not follow redirects: every address is checked before use,
+// and a redirect would lead past that check. A redirect is then an error.
+func httpClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // trustedURL accepts https on a host below suffix, and http on this machine for tests.
@@ -96,7 +102,7 @@ func (c *client) do(method, path string, in, out any) error {
 }
 
 func (c *client) send(with *http.Client, req *http.Request, out any) error {
-	resp, err := with.Do(req)
+	resp, err := with.Do(req) // #nosec G704 -- trustedURL limits the host, and redirects are not followed
 	if err != nil {
 		return err
 	}
@@ -186,7 +192,7 @@ func (c *client) upload(res *model.ScanResult) error {
 		return err
 	}
 	req.Header.Set("Content-Type", to.ContentType)
-	slow := &http.Client{Timeout: 5 * time.Minute}
+	slow := httpClient(5 * time.Minute)
 	if err := c.send(slow, req, nil); err != nil {
 		if errors.Is(err, errSessionGone) {
 			return errors.New("the upload address did not work") // about the address, not the session
