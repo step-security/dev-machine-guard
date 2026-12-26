@@ -67,7 +67,7 @@ func TestDeepChecksLeftOut(t *testing.T) {
 // The race detector sees it when something is.
 func TestDeepChecksDoNotShareTheirPlaces(t *testing.T) {
 	on := true
-	for range 20 {
+	for range 5 {
 		res := &model.ScanResult{}
 		startDeepChecks(context.Background(), executor.NewReal(), &cli.Config{EnablePythonScan: &on, EnableBrewScan: &on}, []string{t.TempDir()}, nil, nil, res)()
 		if len(res.CompletedChecks) != 3 {

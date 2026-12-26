@@ -13,6 +13,7 @@ import (
 
 func browsing(mode string, w, h int) *tui {
 	r := demoResult()
+	r.AgentSkills = r.AgentSkills[:60] // enough to page through; all 911 make the tests slow
 	return &tui{api: demoClient(mode), width: w, height: h, phase: phBrowse, res: r, whole: true, sum: summarize(r)}
 }
 
