@@ -2,9 +2,9 @@
 // inventory of what the scan found, and one way into the full report.
 //
 // The scan result stays on this machine unless the person chooses "Sign in and
-// open report", signs in in the browser, and then confirms here that the account
-// is theirs. The scan is uploaded once, after that. With no API configured,
-// nothing can be uploaded at all.
+// open report", signs in in the browser, and types the code that only this
+// terminal shows. The scan is uploaded once, after that. With no API
+// configured, nothing can be uploaded at all.
 package communitytui
 
 import (
@@ -34,9 +34,8 @@ const (
 	phReport               // what the full report gives and what is sent; the choice
 	phOpen                 // consent given: creating a session
 	phWait                 // waiting for sign-in in the browser
-	phConfirm              // someone signed in: is it the person at this terminal?
-	phFinish               // confirmed, but the scan is still running
-	phSend                 // confirmed: uploading
+	phFinish               // connected, but the scan is still running
+	phSend                 // connected: uploading
 	phDone                 // the report is ready
 	phProblem              // something failed; m.problem says what
 )
@@ -234,11 +233,10 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case errors.Is(msg.err, errSessionGone) || msg.state.Status == statusCancelled:
 			return m.fail("Sign-in did not finish",
-				m.notSent("The sign-in page timed out or was closed. Try again to open a new one."), m.openReport)
+				m.notSent("The sign-in page timed out, was closed, or got too many wrong codes. Try again to get a new code."), m.openReport)
 		case msg.err == nil && msg.state.Status == statusClaimed:
 			m.account = maskAccount(plain(msg.state.Account))
-			m.enter(phConfirm)
-			return m, nil
+			return m.upload()
 		case msg.err == nil && msg.state.Refused == refusedOff:
 			api := m.api // the browser page is waiting too
 			next, _ := m.fail("Your company has not turned this on",
@@ -301,7 +299,7 @@ func (m *tui) key(key string) (tea.Model, tea.Cmd) {
 		if key == "esc" {
 			return m, tea.Quit
 		}
-	case phReport, phConfirm, phProblem, phDone:
+	case phReport, phProblem, phDone:
 		switch key {
 		case "left", "right", "up", "down", "tab", "shift+tab":
 			m.choice = 1 - m.choice
@@ -313,8 +311,6 @@ func (m *tui) key(key string) (tea.Model, tea.Cmd) {
 				return m.back()
 			case m.phase == phReport:
 				return m.openReport()
-			case m.phase == phConfirm:
-				return m.upload()
 			case m.phase == phProblem:
 				return m.problem.retry()
 			}
@@ -353,7 +349,7 @@ func (m *tui) back() (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	m.attempt++
-	cancelled := m.phase == phWait || m.phase == phConfirm || m.phase == phFinish
+	cancelled := m.phase == phWait || m.phase == phFinish
 	m.enter(phBrowse)
 	if m.sent != sentNo {
 		return m, nil
@@ -383,7 +379,7 @@ func (m *tui) notSent(text string) string {
 }
 
 // openReport handles "Sign in and open report": the consent to upload this scan
-// once the person has signed in and confirmed the account here.
+// once the person has signed in and typed the code of this terminal.
 func (m *tui) openReport() (tea.Model, tea.Cmd) {
 	if m.api == nil {
 		return m.fail("The full report is not available here",
@@ -401,7 +397,7 @@ func (m *tui) openReport() (tea.Model, tea.Cmd) {
 }
 
 // upload sends the scan. It is reached only after "Sign in and open report" was
-// chosen here, the person signed in, and they confirmed the account here.
+// chosen here, and someone signed in and typed the code that this screen shows.
 // It never sends part of a scan: a report with gaps would look better than the
 // machine is. While the scan runs, it waits, and is called again at the end.
 func (m *tui) upload() (tea.Model, tea.Cmd) {

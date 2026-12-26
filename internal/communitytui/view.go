@@ -16,11 +16,12 @@ const (
 )
 
 var (
-	brand  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"}).Bold(true)
-	dim    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "241", Dark: "247"})
-	good   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "28", Dark: "42"})
-	bold   = lipgloss.NewStyle().Bold(true)
-	button = lipgloss.NewStyle().Background(lipgloss.Color("#7037F5")).Foreground(lipgloss.Color("231")).Bold(true)
+	brand   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"}).Bold(true)
+	dim     = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "241", Dark: "247"})
+	good    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "28", Dark: "42"})
+	bold    = lipgloss.NewStyle().Bold(true)
+	codeBox = bold.Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"}).Padding(0, 3)
+	button  = lipgloss.NewStyle().Background(lipgloss.Color("#7037F5")).Foreground(lipgloss.Color("231")).Bold(true)
 )
 
 var frames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -301,7 +302,7 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		bullet("Recommendations: what to fix first, step by step, also for your AI agent")
 		bullet("Your security score, and how it improves")
 		out = append(out, "", bold.Render("What is sent"))
-		add("After you sign in, this scan goes to your private report: device details, what was found, and file locations. The serial number is used to recognize this machine.")
+		add("After you sign in and type a code, this scan goes to your private report: device details, what was found, and file locations. The serial number is used to recognize this machine.")
 		if m.customer != "" {
 			add("Your company manages this machine, so sign in with your work account.")
 		}
@@ -314,10 +315,10 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		help = hint("Esc", "cancel")
 
 	case phWait:
-		title("Sign in to see your report")
-		add("Continue in your browser. If it did not open, go to:")
+		title("Type this code in your browser")
+		out = append(out, strings.Split(codeBox.Render(m.api.code), "\n")...)
+		add("Sign in first. If the page did not open, go to:")
 		out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
-		add("Check that the page shows this code: " + bold.Render(m.api.code))
 		switch {
 		case m.refused == refusedAccount:
 			out = append(out, "")
@@ -325,18 +326,13 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		case m.customer != "":
 			add("Use your work account.")
 		}
-		out = append(out, "", spin+" Waiting for you to sign in and connect", "")
+		out = append(out, "", spin+" Waiting for the code", "")
 		if m.sent == sentNo {
 			add("Your scan is not sent yet. Esc cancels.")
 		} else {
 			add("Esc cancels.")
 		}
 		help = hint("Enter", "open the page again") + "   " + hint("Esc", "cancel")
-
-	case phConfirm:
-		title("Signed in as " + m.account)
-		add("Your scan goes to this account only. If it is not yours, choose Cancel.")
-		choose("Send my scan", "Cancel")
 
 	case phFinish:
 		title("Almost there")
@@ -346,15 +342,16 @@ func (m *tui) panelView(w int) (out []string, help string) {
 
 	case phSend:
 		title("Sending your scan")
-		out = append(out, spin+" This takes a few seconds")
+		out = append(out, spin+" This takes a few seconds", "")
+		add("Keep this window open until it is done.")
 		help = hint("Esc", "quit")
 
 	case phDone:
-		title("✓ Your scan was sent")
-		add("Your report opens in your browser, signed in as " + m.account + ".")
+		title("✓ Your report is in your browser")
+		add("You can close this now. Only " + m.account + " can see the report.")
 		out = append(out, "")
 		out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
-		choose("Finish", "Back to results")
+		choose("Close", "Back to results")
 
 	case phProblem:
 		title(m.problem.title)

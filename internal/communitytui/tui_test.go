@@ -163,11 +163,6 @@ func TestSignInBeforeTheScanEnds(t *testing.T) {
 	m.openReport()
 	m.Update(readyMsg{m.attempt, m.api, nil})
 	m.Update(pollMsg{m.attempt, sessionState{Status: statusClaimed, Account: "alice"}, nil})
-	if m.phase != phConfirm || m.sent != sentNo || !strings.Contains(m.View(), "Signed in as alice") {
-		t.Fatal("the terminal must ask before it sends to the account that signed in")
-	}
-	m.entered = time.Time{}
-	m.key("enter")
 	if m.phase != phFinish || m.sent != sentNo {
 		t.Fatal("part of a scan was sent")
 	}
@@ -223,14 +218,26 @@ func TestReportBoxIsStraight(t *testing.T) {
 	}
 }
 
-// A sign-in by someone else ends here: Cancel sends nothing.
-func TestWrongAccount(t *testing.T) {
-	m := browsing("1", 80, 24)
-	m.phase, m.account = phConfirm, "mallory"
-	m.key("right")
-	m.key("enter")
-	if m.phase != phBrowse || m.sent != sentNo {
-		t.Fatal("Cancel must send nothing")
+// Whoever types the code gets the scan, so the code must be on the screen while
+// the terminal waits, and only the answer to that code may start the upload.
+func TestCode(t *testing.T) {
+	m := browsing("1", minWidth, minHeight)
+	m.openReport()
+	m.Update(readyMsg{m.attempt, m.api, nil})
+	if view := m.View(); !strings.Contains(view, m.api.code) || !strings.Contains(view, "Type this code") {
+		t.Fatalf("the code is not shown:\n%s", view)
+	}
+	m.Update(pollMsg{m.attempt, sessionState{Status: "created"}, nil})
+	if m.phase != phWait || m.sent != sentNo {
+		t.Fatal("sent before anyone typed the code")
+	}
+	m.Update(pollMsg{m.attempt, sessionState{Status: statusClaimed, Account: "alice"}, nil})
+	if m.phase != phSend {
+		t.Fatal("the scan must be sent without another question")
+	}
+	m.Update(uploadedMsg{nil})
+	if view := m.View(); m.phase != phDone || !strings.Contains(view, "You can close this now.") {
+		t.Fatalf("does not say that it is done:\n%s", view)
 	}
 }
 
@@ -258,9 +265,10 @@ func TestManagedMachine(t *testing.T) {
 	}
 	shows("does not belong to the company")
 	m.Update(pollMsg{m.attempt, sessionState{Status: statusClaimed, Account: "alice"}, nil})
-	if m.phase != phConfirm {
+	if m.phase != phSend || m.account != "alice" {
 		t.Fatal("the right account was not accepted")
 	}
+	m.sent = sentNo
 
 	m.openReport()
 	m.Update(readyMsg{m.attempt, m.api, nil})

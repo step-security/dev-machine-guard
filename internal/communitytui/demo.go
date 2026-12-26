@@ -49,8 +49,8 @@ func demoCollect(mode string, log *progress.Logger, early func(*model.ScanResult
 	return demoResult(), nil
 }
 
-// demoAPI stands in for the dashboard: sign-in succeeds three seconds after
-// the session is created.
+// demoAPI stands in for the dashboard: the person signs in and types the
+// code three seconds after the session is created.
 type demoAPI struct {
 	mode    string
 	created time.Time

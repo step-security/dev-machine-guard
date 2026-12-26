@@ -70,7 +70,7 @@ type client struct {
 	api    string
 	id     string
 	secret string
-	code   string // shown here and in the browser, to compare
+	code   string // shown here only; the person types it in the browser
 	page   string
 	http   *http.Client
 	demo   *demoAPI // set in demo mode only: nothing goes over the network
@@ -193,7 +193,7 @@ func (c *client) cancel() {
 }
 
 // upload sends the scan. It is reached only after the person chose to send it
-// to the account that this terminal showed. A repeat is harmless.
+// and typed the code that this terminal showed. A repeat is harmless.
 func (c *client) upload(res *model.ScanResult) error {
 	path := "/v1/device-scans/" + c.id
 	if c.demo != nil {
