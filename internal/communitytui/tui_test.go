@@ -241,6 +241,58 @@ func TestCode(t *testing.T) {
 	}
 }
 
+// Esc while the server still makes the session: it must not stay open there.
+func TestCancelWhileOpening(t *testing.T) {
+	m := browsing("1", 80, 24)
+	m.openReport()
+	first := m.attempt
+	m.key("esc")
+	if m.phase != phBrowse || !strings.Contains(m.View(), "Your scan was not sent.") {
+		t.Fatal("Esc must go back")
+	}
+	if _, cmd := m.Update(readyMsg{first, m.api, nil}); cmd == nil || m.phase != phBrowse {
+		t.Error("the late session was not cancelled")
+	}
+	if _, cmd := m.Update(readyMsg{first, m.api, errors.New("offline")}); cmd != nil {
+		t.Error("there is no session to cancel")
+	}
+}
+
+// C copies exactly the code. A late answer must not mark the next code as copied.
+func TestCopyCode(t *testing.T) {
+	if copyCommand() == nil {
+		t.Skip("no clipboard program on this system")
+	}
+	old := copyText
+	defer func() { copyText = old }()
+	var got string
+	var fails error
+	copyText = func(s string) error { got = s; return fails }
+
+	m := browsing("1", minWidth, minHeight)
+	m.openReport()
+	m.Update(readyMsg{m.attempt, m.api, nil})
+	_, cmd := m.key("c")
+	done := cmd()
+	m.Update(done)
+	if got != m.api.code || m.phase != phWait || !strings.Contains(m.View(), "✓ Copied") {
+		t.Fatalf("copied %q:\n%s", got, m.View())
+	}
+
+	m.openReport()
+	m.Update(readyMsg{m.attempt, m.api, nil})
+	m.Update(done)
+	if strings.Contains(m.View(), "✓ Copied") {
+		t.Error("a new code shows as copied")
+	}
+	fails = errors.New("no clipboard")
+	_, cmd = m.key("C")
+	m.Update(cmd())
+	if view := m.View(); strings.Contains(view, "✓ Copied") || !strings.Contains(view, "could not be copied") {
+		t.Errorf("does not say that copying failed:\n%s", view)
+	}
+}
+
 // On a managed machine the terminal says which account to use, explains a
 // refusal, and still accepts the right account after a wrong one.
 func TestManagedMachine(t *testing.T) {

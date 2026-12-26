@@ -316,7 +316,14 @@ func (m *tui) panelView(w int) (out []string, help string) {
 
 	case phWait:
 		title("Type this code in your browser")
-		out = append(out, strings.Split(codeBox.Render(m.api.code), "\n")...)
+		box := strings.Split(codeBox.Render(m.api.code), "\n")
+		switch {
+		case m.copied:
+			box[1] += "  " + good.Render("✓ Copied")
+		case copyCommand() != nil:
+			box[1] += "  " + button.Render(" C ") + " Copy"
+		}
+		out = append(out, box...)
 		add("Sign in first. If the page did not open, go to:")
 		out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
 		switch {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,12 @@ import (
 
 // The saved report: the results as one Markdown file that a person or an AI
 // agent can read. There is one file, in the home folder, and each save replaces it.
+const (
+	labelNPM    = "npm packages and Node.js projects"
+	labelBrew   = "Homebrew packages"
+	labelPython = "Python packages and projects"
+)
+
 const reportName = "stepsecurity-report.md"
 
 // collect scans this machine. early gets the results as soon as everything on
@@ -31,13 +38,13 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 	var gaps []string
 	off := func(b *bool) bool { return b == nil || !*b }
 	if off(cfg.EnableNPMScan) {
-		gaps = append(gaps, "npm packages and Node.js projects (add --enable-npm-scan)")
+		gaps = append(gaps, labelNPM+" (add --enable-npm-scan)")
 	}
 	if off(cfg.EnableBrewScan) {
-		gaps = append(gaps, "Homebrew packages (add --enable-brew-scan)")
+		gaps = append(gaps, labelBrew+" (add --enable-brew-scan)")
 	}
 	if off(cfg.EnablePythonScan) {
-		gaps = append(gaps, "Python packages and projects (add --enable-python-scan)")
+		gaps = append(gaps, labelPython+" (add --enable-python-scan)")
 	}
 	log := progress.NewHooked(func(e progress.StepEvent) {
 		if e.Kind == "warn" && strings.Contains(e.Label, "TCC: skipping") && strings.Contains(e.Label, "protected dirs") {
@@ -153,6 +160,17 @@ func markdown(res *model.ScanResult, gaps []string) string {
 			b.WriteString("\n## " + title + "\n\n- " + strings.Join(items, "\n- ") + "\n")
 		}
 	}
+	// The package checks end after the first results. This file does not list
+	// what they found, so it says that they ran.
+	var ran []string
+	for check, label := range map[string]string{model.CheckNPM: labelNPM, model.CheckHomebrew: labelBrew, model.CheckPython: labelPython} {
+		if slices.Contains(res.CompletedChecks, check) {
+			ran = append(ran, label)
+			gaps = slices.DeleteFunc(slices.Clone(gaps), func(g string) bool { return strings.HasPrefix(g, label) })
+		}
+	}
+	slices.Sort(ran)
+	list("Scanned, but listed only in the full report", ran)
 	list("Not scanned", gaps)
 	var early []string
 	for _, c := range s.Categories {

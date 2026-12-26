@@ -9,11 +9,13 @@ package communitytui
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	osexec "os/exec"
 	"runtime"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -71,6 +73,10 @@ type (
 		err     error
 	}
 	uploadedMsg struct{ err error }
+	copiedMsg   struct { // the code is on the clipboard, or err says why not
+		attempt int
+		err     error
+	}
 )
 
 // problem is a failure in plain words, with what to do next.
@@ -102,6 +108,7 @@ type tui struct {
 
 	attempt int // sign-in attempt; answers to a cancelled one are ignored
 	sent    sent
+	copied  bool // the code on the screen was copied
 	account string
 	flash   string
 	problem problem
@@ -180,7 +187,7 @@ func (m *tui) poll() tea.Cmd {
 }
 
 func (m *tui) enter(p phase) {
-	m.phase, m.choice, m.flash, m.entered = p, 0, "", time.Now()
+	m.phase, m.choice, m.flash, m.copied, m.entered = p, 0, "", false, time.Now()
 }
 
 func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -215,6 +222,9 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case readyMsg:
 		if m.phase != phOpen || msg.attempt != m.attempt {
+			if msg.err == nil { // cancelled while the server made it
+				return m, func() tea.Msg { msg.api.cancel(); return nil }
+			}
 			return m, nil
 		}
 		if msg.err != nil {
@@ -246,6 +256,14 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refused = msg.state.Refused
 		}
 		return m, m.poll() // not signed in yet, or the page is reloading
+
+	case copiedMsg:
+		if m.phase != phWait || msg.attempt != m.attempt {
+			return m, nil
+		}
+		if m.copied = msg.err == nil; !m.copied {
+			m.flash = "The code could not be copied."
+		}
 
 	case uploadedMsg:
 		if msg.err != nil {
@@ -288,6 +306,11 @@ func (m *tui) key(key string) (tea.Model, tea.Cmd) {
 		switch key {
 		case "enter":
 			openBrowser(m.api.page)
+		case "c", "C":
+			if copyCommand() != nil {
+				code, attempt := m.api.code, m.attempt
+				return m, func() tea.Msg { return copiedMsg{attempt, copyText(code)} }
+			}
 		case "esc":
 			return m.back()
 		}
@@ -349,9 +372,14 @@ func (m *tui) back() (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	m.attempt++
+	opening := m.phase == phOpen
 	cancelled := m.phase == phWait || m.phase == phFinish
 	m.enter(phBrowse)
 	if m.sent != sentNo {
+		return m, nil
+	}
+	if opening {
+		m.flash = "Your scan was not sent." // readyMsg tells the server
 		return m, nil
 	}
 	m.flash = "Nothing was sent."
@@ -446,6 +474,28 @@ func (m *tui) scanning() int {
 	return 0
 }
 
+// copyCommand is the program that puts its input on the clipboard, or nil where
+// no such program comes with the system.
+func copyCommand() []string {
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{"/usr/bin/pbcopy"}
+	case "windows":
+		return []string{"clip"}
+	}
+	return nil
+}
+
+var copyText = func(text string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := copyCommand()
+	cmd := osexec.CommandContext(ctx, c[0], c[1:]...) // #nosec G204 -- one of two fixed programs
+	cmd.Stdin = strings.NewReader(text)
+	winproc.HideWindow(cmd)
+	return cmd.Run()
+}
+
 func openBrowser(url string) {
 	if demoMode() != "" {
 		return
@@ -460,5 +510,7 @@ func openBrowser(url string) {
 		cmd = osexec.Command("xdg-open", url) // #nosec G204 -- fixed program, address checked by trustedURL
 	}
 	winproc.HideWindow(cmd)
-	_ = cmd.Start()
+	if cmd.Start() == nil {
+		go func() { _ = cmd.Wait() }() // or it stays as a finished process until we quit
+	}
 }

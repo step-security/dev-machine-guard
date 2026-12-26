@@ -11,7 +11,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Added
 
-- **Interactive scan: `stepsecurity-dev-machine-guard tui`.** It scans this machine and shows the inventory in the terminal. `S` saves it as a Markdown file in the home folder. A script, an AI agent or `--non-interactive` gets the saved file without the screens. The scan stays on the machine by default. When the scan was started by the StepSecurity install command, a person can sign in, confirm the account and send it to get a private report. On a machine that a company manages, the report needs a work account and the company must turn on employee reports. The other commands and their output do not change.
+- **Interactive scan: `stepsecurity-dev-machine-guard tui`.** It scans this machine and shows the inventory in the terminal. `S` saves it as a Markdown file in the home folder. A script, an AI agent or `--non-interactive` gets the saved file without the screens. The scan stays on the machine by default. When the scan was started by the StepSecurity install command, a person can sign in and type the code from the terminal to send it and get a private report. On a machine that a company manages, the report needs a work account and the company must turn on employee reports. The other commands and their output do not change.
 
 ### Fixed
 

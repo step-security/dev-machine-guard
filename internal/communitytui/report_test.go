@@ -56,3 +56,17 @@ func TestSaveReport(t *testing.T) {
 		}
 	}
 }
+
+// After the package checks ran, the saved file must not say that they did not.
+func TestSavedReportAfterTheWholeScan(t *testing.T) {
+	gaps := []string{labelNPM + " (add --enable-npm-scan)", labelBrew + " (add --enable-brew-scan)"}
+	r := demoResult()
+	if text := markdown(r, gaps); !strings.Contains(text, "## Not scanned\n\n- "+labelNPM) || strings.Contains(text, "## Scanned, but") {
+		t.Errorf("before the checks end:\n%s", text)
+	}
+	r.CompletedChecks = []string{model.CheckNPM}
+	text := markdown(r, gaps)
+	if !strings.Contains(text, "listed only in the full report\n\n- "+labelNPM+"\n") || !strings.Contains(text, "## Not scanned\n\n- "+labelBrew) {
+		t.Errorf("after the npm check:\n%s", text)
+	}
+}

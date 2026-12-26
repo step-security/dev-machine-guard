@@ -62,3 +62,19 @@ func TestDeepChecksLeftOut(t *testing.T) {
 		t.Errorf("checks were reported as done: %v %+v", res.CompletedChecks, res.RuleScan)
 	}
 }
+
+// Checks start while later ones still add their place, so nothing may be shared.
+// The race detector sees it when something is.
+func TestDeepChecksDoNotShareTheirPlaces(t *testing.T) {
+	on := true
+	for range 20 {
+		res := &model.ScanResult{}
+		startDeepChecks(context.Background(), executor.NewReal(), &cli.Config{EnablePythonScan: &on, EnableBrewScan: &on}, []string{t.TempDir()}, nil, nil, res)()
+		if len(res.CompletedChecks) != 3 {
+			t.Fatalf("completed: %v", res.CompletedChecks)
+		}
+		if res.NodeProjects == nil {
+			t.Fatal("no projects must be an empty list, not null in JSON")
+		}
+	}
+}

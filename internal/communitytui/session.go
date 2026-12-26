@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/detector/rules"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/output"
+	"github.com/step-security/dev-machine-guard/internal/winproc"
 )
 
 // APIEnv is the address of the StepSecurity API, set by the install script.
@@ -267,13 +270,28 @@ func folderClosed(f model.CredentialFinding) bool {
 		return false
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm()&0o011 == 0 {
+		if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm()&0o011 == 0 && !aclAllows(dir) {
 			return true
 		}
 		if dir == filepath.Dir(dir) {
 			return false
 		}
 	}
+}
+
+// aclAllows reports whether a macOS access list lets someone in whom the mode
+// keeps out, or whether that is unknown. Most home folders have a list that only
+// denies. Elsewhere the mode already covers access lists.
+func aclAllows(dir string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := osexec.CommandContext(ctx, "/bin/ls", "-lLde", dir) // #nosec G204 -- fixed program, absolute path as its one operand
+	winproc.HideWindow(cmd)
+	out, err := cmd.Output()
+	return err != nil || strings.Contains(string(out), " allow ")
 }
 
 // maskAccount shortens an email for display: "alice@example.com" -> "a…@example.com".

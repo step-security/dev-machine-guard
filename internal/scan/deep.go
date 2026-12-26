@@ -36,32 +36,33 @@ func startDeepChecks(ctx context.Context, exec executor.Executor, cfg *cli.Confi
 	fileRules func(context.Context) rules.RuleSet, result *model.ScanResult) (wait func()) {
 	quiet := progress.NewNoop() // the checks overlap, so their steps cannot be shown in order
 	var wg sync.WaitGroup
-	store := make([]func(), 0, 4) // a check writes to its place, so this must not move
+	var store []*func() // each check writes only to its own place
 	check := func(name string, flag *bool, run func() func()) {
 		if flag != nil {
 			if *flag {
-				store = append(store, func() { result.CompletedChecks = append(result.CompletedChecks, name) })
+				done := func() { result.CompletedChecks = append(result.CompletedChecks, name) }
+				store = append(store, &done)
 			}
 			return
 		}
-		i := len(store)
-		store = append(store, nil)
+		place := new(func())
+		store = append(store, place)
 		wg.Go(func() {
 			save := run()
-			store[i] = func() { save(); result.CompletedChecks = append(result.CompletedChecks, name) }
+			*place = func() { save(); result.CompletedChecks = append(result.CompletedChecks, name) }
 		})
 	}
 	check(model.CheckNPM, cfg.EnableNPMScan, func() func() {
 		dist := detector.NewNodeDistDetector(exec).WithSkipper(skip).WithLogger(quiet)
 		projects := detector.NewNodeProjectDetector(exec).WithSkipper(skip).WithDiskScan(dist).ListProjects(dirs)
-		return func() { result.NodeProjects, result.Summary.NodeProjectsCount = projects, len(projects) }
+		return func() { result.NodeProjects, result.Summary.NodeProjectsCount = orEmpty(projects), len(projects) }
 	})
 	check(model.CheckPython, cfg.EnablePythonScan, func() func() {
 		dist := detector.NewPythonDistDetector(exec).WithSkipper(skip).WithLogger(quiet)
 		global := dist.ScanGlobalPackages(ctx)
 		projects, _ := detector.NewPythonProjectDetector(exec).WithSkipper(skip).WithLogger(quiet).WithDiskScan(dist).ListProjects(ctx, dirs, nil)
 		return func() {
-			result.PythonPackages, result.PythonProjects, result.Summary.PythonProjectsCount = global, projects, len(projects)
+			result.PythonPackages, result.PythonProjects, result.Summary.PythonProjectsCount = orEmpty(global), orEmpty(projects), len(projects)
 		}
 	})
 	check(model.CheckHomebrew, cfg.EnableBrewScan, func() func() {
@@ -72,7 +73,7 @@ func startDeepChecks(ctx context.Context, exec executor.Executor, cfg *cli.Confi
 		formulae, _ := brew.ListFormulaeRich(ctx)
 		casks, _ := brew.ListCasksRich(ctx)
 		return func() {
-			result.BrewFormulae, result.BrewCasks = formulae, casks
+			result.BrewFormulae, result.BrewCasks = orEmpty(formulae), orEmpty(casks)
 			result.Summary.BrewFormulaeCount, result.Summary.BrewCasksCount = len(formulae), len(casks)
 		}
 	})
@@ -110,8 +111,16 @@ func startDeepChecks(ctx context.Context, exec executor.Executor, cfg *cli.Confi
 	return func() {
 		wg.Wait()
 		for _, save := range store {
-			save()
+			(*save)()
 		}
 		result.NodeGlobalPackages, result.RuleScan = global, files
 	}
+}
+
+// orEmpty keeps "nothing found" an empty list in JSON, not null.
+func orEmpty[T any](list []T) []T {
+	if list == nil {
+		return []T{}
+	}
+	return list
 }
