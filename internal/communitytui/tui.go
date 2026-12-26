@@ -15,6 +15,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -125,12 +126,7 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	// `curl ... | sh` leaves stdin on the pipe; read keys from the terminal.
 	if !term.IsTerminal(os.Stdin.Fd()) {
-		tty, err := os.Open("/dev/tty")
-		if err != nil {
-			return fmt.Errorf("the interactive scan needs a terminal for input: %w", err)
-		}
-		defer func() { _ = tty.Close() }()
-		opts = append(opts, tea.WithInput(tty))
+		opts = append(opts, tea.WithInputTTY())
 	}
 
 	m := &tui{api: clientFromEnv(), customer: managedBy()}
@@ -207,6 +203,9 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case firstLookMsg:
 		m.res, m.gaps, m.sum = msg.res, msg.gaps, summarize(msg.res)
 		m.enter(phBrowse)
+		if slices.ContainsFunc(m.gaps, unexpectedGap) {
+			m.flash = "Not everything was scanned. S saves the details."
+		}
 
 	case scanDoneMsg:
 		if msg.err != nil {

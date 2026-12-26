@@ -47,8 +47,8 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 		gaps = append(gaps, labelPython+" (add --enable-python-scan)")
 	}
 	log := progress.NewHooked(func(e progress.StepEvent) {
-		if e.Kind == "warn" && strings.Contains(e.Label, "TCC: skipping") && strings.Contains(e.Label, "protected dirs") {
-			gaps = append(gaps, "Protected macOS folders, such as Documents and Downloads (add --include-tcc-protected)")
+		if gap := gapOf(e); gap != "" {
+			gaps = append(gaps, gap)
 		}
 		hook(e)
 	})
@@ -61,7 +61,44 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 	if demo := demoMode(); demo != "" {
 		return demoCollect(demo, log, first)
 	}
-	return scan.CollectInStages(exec, log, cfg, scan.Stages{Early: first, FileRules: fileRules})
+	res, err := scan.CollectInStages(exec, log, cfg, scan.Stages{Early: first, FileRules: fileRules})
+	if err == nil && res.CredentialScan != nil {
+		home := executor.ResolveHome(exec) // as the login file check does, also under sudo
+		for i := range res.CredentialScan.Findings {
+			f := &res.CredentialScan.Findings[i]
+			f.FolderClosed = folderClosed(*f, home)
+		}
+	}
+	return res, err
+}
+
+const (
+	gapFolder  = "A folder given with --search-dirs: "
+	gapPlugins = labelPlugins + ", because of an error"
+)
+
+// gapOf turns a warning into what the scan left out, or "" when the warning is
+// about something else, such as a version that could not be read.
+func gapOf(e progress.StepEvent) string {
+	if e.Kind != "warn" {
+		return ""
+	}
+	switch what, _, _ := strings.Cut(e.Label, " \u2014 "); {
+	case strings.HasPrefix(what, "macOS TCC: skipping") && strings.Contains(what, "protected dirs"):
+		return "Protected macOS folders, such as Documents and Downloads (add --include-tcc-protected)"
+	case strings.HasPrefix(what, "macOS TCC: skipping") && strings.Contains(what, "network volume"):
+		return "Network volumes (add --include-network-volumes)"
+	case strings.HasPrefix(what, "search directory "):
+		return gapFolder + code(strings.TrimPrefix(what, "search directory "))
+	case strings.HasPrefix(what, "agent plugins scan failed"):
+		return gapPlugins
+	}
+	return ""
+}
+
+// unexpectedGap is a gap that the person did not choose and would not expect.
+func unexpectedGap(gap string) bool {
+	return gap == gapPlugins || strings.HasPrefix(gap, gapFolder)
 }
 
 // runPlain is the scan without the app. It asks nothing and sends nothing.

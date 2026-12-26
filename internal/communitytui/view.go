@@ -2,6 +2,7 @@ package communitytui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -47,7 +48,7 @@ func (m *tui) View() string {
 		body, help = m.browseView(w, h-2)
 	default:
 		body, help = m.panelView(w - 4)
-		body = indent(body, 2)
+		body = indent(squeeze(body, h-2), 2)
 	}
 	if m.flash != "" {
 		// The keys come back with the next key press when there is no room for both.
@@ -371,6 +372,19 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		}
 	}
 	return out, help
+}
+
+// squeeze drops empty lines from the top until the text fits in h lines, so that
+// a small window does not cut off the buttons.
+func squeeze(lines []string, h int) []string {
+	for len(lines) > h {
+		i := slices.Index(lines, "")
+		if i < 0 {
+			break
+		}
+		lines = slices.Delete(lines, i, i+1)
+	}
+	return lines
 }
 
 // button marks the chosen button with an arrow too, so it does not rest on colour.

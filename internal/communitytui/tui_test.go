@@ -241,6 +241,21 @@ func TestCode(t *testing.T) {
 	}
 }
 
+// The choice must be on the screen wherever Enter makes it, also in the smallest window.
+func TestChoicesAreVisible(t *testing.T) {
+	for p, want := range map[phase][]string{phReport: {"What is sent", "recognize this machine.", "Sign in and open report", "Not now"}, phDone: {"Close", "Back to results"}, phProblem: {"Try again", "Back to results"}} {
+		m := browsing("managed", minWidth, minHeight)
+		m.customer, m.phase, m.account = "example", p, "a…@example.com"
+		m.problem = problem{title: "Your company has not turned this on", text: strings.Repeat("words ", 25)}
+		view := strings.Join(strings.Fields(ansi.Strip(m.View())), " ")
+		for _, w := range want {
+			if !strings.Contains(view, w) {
+				t.Errorf("phase %d does not show %q:\n%s", p, w, m.View())
+			}
+		}
+	}
+}
+
 // Esc while the server still makes the session: it must not stay open there.
 func TestCancelWhileOpening(t *testing.T) {
 	m := browsing("1", 80, 24)

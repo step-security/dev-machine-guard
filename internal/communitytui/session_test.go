@@ -151,17 +151,17 @@ func TestFolderClosed(t *testing.T) {
 		t.Skip("no POSIX modes")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("HOME", "/var/empty") // under sudo it is another person's
 	for dir, mode := range map[string]os.FileMode{"open": 0o755, "closed": 0o700} {
 		if err := os.Mkdir(filepath.Join(home, dir), mode); err != nil {
 			t.Fatal(err)
 		}
 	}
 	f := model.CredentialFinding{Location: "$HOME/closed/config.json", Mode: "0644"}
-	if !folderClosed(f) {
+	if !folderClosed(f, home) {
 		t.Error("a closed folder protects its files")
 	}
-	if folderClosed(model.CredentialFinding{Location: "$VOLUME/x/config.json", Mode: "0644"}) {
+	if folderClosed(model.CredentialFinding{Location: "$VOLUME/x/config.json", Mode: "0644"}, home) {
 		t.Error("an unknown place is not known to be closed")
 	}
 }

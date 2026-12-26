@@ -2,13 +2,17 @@ package communitytui
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/step-security/dev-machine-guard/internal/cli"
+	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/progress"
+	"github.com/step-security/dev-machine-guard/internal/scan"
 )
 
 func TestMarkdown(t *testing.T) {
@@ -68,5 +72,32 @@ func TestSavedReportAfterTheWholeScan(t *testing.T) {
 	text := markdown(r, gaps)
 	if !strings.Contains(text, "listed only in the full report\n\n- "+labelNPM+"\n") || !strings.Contains(text, "## Not scanned\n\n- "+labelBrew) {
 		t.Errorf("after the npm check:\n%s", text)
+	}
+}
+
+// What the scan had to skip is said on the screen and in the saved file.
+func TestSkippedFolders(t *testing.T) {
+	warn := func(s string) string { return gapOf(progress.StepEvent{Kind: "warn", Label: s}) }
+	missing := filepath.Join(t.TempDir(), "missing")
+	log := []string{}
+	_, err := scan.CollectInStages(executor.NewMock(), progress.NewHooked(func(e progress.StepEvent) {
+		if g := gapOf(e); g != "" {
+			log = append(log, g)
+		}
+	}), &cli.Config{SearchDirs: []string{missing}}, scan.Stages{Early: func(*model.ScanResult) bool { return false }})
+	if err != nil || !slices.ContainsFunc(log, func(g string) bool { return strings.Contains(g, missing) }) {
+		t.Fatalf("the skipped folder is not named: %v %v", log, err)
+	}
+	if g := warn("skipping /opt/x version probe: not owned by you"); g != "" {
+		t.Errorf("not a gap: %q", g)
+	}
+	m := &tui{api: demoClient("1"), width: 80, height: 24}
+	m.Update(firstLookMsg{demoResult(), log})
+	if !strings.Contains(m.View(), "Not everything was scanned.") || !strings.Contains(markdown(demoResult(), log), missing) {
+		t.Error("the person does not learn that a folder was skipped")
+	}
+	m.Update(firstLookMsg{demoResult(), []string{warn("macOS TCC: skipping 3 protected dirs (Documents)")}})
+	if strings.Contains(m.View(), "Not everything was scanned.") {
+		t.Error("folders that are always left out need no notice")
 	}
 }

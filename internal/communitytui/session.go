@@ -236,14 +236,6 @@ func (c *client) upload(res *model.ScanResult) error {
 func packScan(res *model.ScanResult) ([]byte, error) {
 	out := *res
 	out.Device = model.Device{Hostname: res.Device.Hostname, Platform: res.Device.Platform, OSVersion: res.Device.OSVersion}
-	if cs := res.CredentialScan; cs != nil {
-		c := *cs
-		c.Findings = append([]model.CredentialFinding(nil), cs.Findings...)
-		for i := range c.Findings {
-			c.Findings[i].FolderClosed = folderClosed(c.Findings[i])
-		}
-		out.CredentialScan = &c
-	}
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	if err := errors.Join(output.JSON(zw, &out), zw.Close()); err != nil {
@@ -253,17 +245,13 @@ func packScan(res *model.ScanResult) ([]byte, error) {
 }
 
 // folderClosed reports whether a folder above a login file is closed to other
-// accounts. Then nobody else can read the file, whatever its own mode says.
-func folderClosed(f model.CredentialFinding) bool {
+// accounts. home is what $HOME stands for in the finding. Then nobody else can read the file, whatever its own mode says.
+func folderClosed(f model.CredentialFinding, home string) bool {
 	path := f.ResolvedLocation
 	if path == "" {
 		path = f.Location
 	}
 	if rest, ok := strings.CutPrefix(path, "$HOME"); ok {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false
-		}
 		path = home + rest
 	}
 	if f.Mode == "" || !filepath.IsAbs(path) {
