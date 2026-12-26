@@ -21,6 +21,8 @@ import (
 //	offline     the dashboard cannot be reached
 //	expired     the sign-in expires
 //	uploadfail  sign-in works, the upload fails
+//	managed     a company manages the machine; the first account is refused
+//	reportsoff  a company manages the machine and has reports turned off
 const DemoEnv = "DMG_TUI_DEMO"
 
 func demoMode() string { return os.Getenv(DemoEnv) }
@@ -79,8 +81,13 @@ func (d *demoAPI) do(method, path string, out any) error {
 	if time.Since(d.created) < 3*time.Second {
 		return json.Unmarshal([]byte(`{"status":"created"}`), out)
 	}
-	if d.mode == "expired" {
+	switch {
+	case d.mode == "expired":
 		return errSessionGone
+	case d.mode == "reportsoff":
+		return json.Unmarshal([]byte(`{"status":"created","refused":"employee_reports_off"}`), out)
+	case d.mode == "managed" && time.Since(d.created) < 8*time.Second:
+		return json.Unmarshal([]byte(`{"status":"created","refused":"work_account_needed"}`), out)
 	}
 	return json.Unmarshal([]byte(`{"status":"claimed","account":"alice@example.com"}`), out)
 }

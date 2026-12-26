@@ -244,6 +244,9 @@ func (m *tui) reportBox(w int) []string {
 	if w >= 74 {
 		b = "It checks for known attacks (IoCs) and gives you recommendations."
 	}
+	if m.customer != "" {
+		a = "Sign in with your work account."
+	}
 	if m.sent == sentYes {
 		title, cta, a, b = "Your full report is ready", " Enter: show link ", "It is open in your browser.", ""
 	}
@@ -298,7 +301,10 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		bullet("Recommendations: what to fix first, step by step, also for your AI agent")
 		bullet("Your security score, and how it improves")
 		out = append(out, "", bold.Render("What is sent"))
-		add("After you sign in, this scan goes to your private StepSecurity dashboard: device details, what was found, and file locations.")
+		add("After you sign in, this scan goes to your private report: device details, what was found, and file locations. The serial number is used to recognize this machine.")
+		if m.customer != "" {
+			add("Your company manages this machine, so sign in with your work account.")
+		}
 		choose("Sign in and open report", "Not now")
 		out = append(out, "", dim.Render(`"Not now" sends nothing.`))
 
@@ -312,9 +318,16 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		add("Continue in your browser. If it did not open, go to:")
 		out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
 		add("Check that the page shows this code: " + bold.Render(m.api.code))
+		switch {
+		case m.refused == refusedAccount:
+			out = append(out, "")
+			add(bold.Render("That account does not belong to the company that manages this machine.") + " Sign out in the browser, then use your work account.")
+		case m.customer != "":
+			add("Use your work account.")
+		}
 		out = append(out, "", spin+" Waiting for you to sign in and connect", "")
 		if m.sent == sentNo {
-			add("Nothing is sent yet. Esc cancels.")
+			add("Your scan is not sent yet. Esc cancels.")
 		} else {
 			add("Esc cancels.")
 		}

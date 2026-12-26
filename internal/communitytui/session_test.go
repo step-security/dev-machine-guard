@@ -42,7 +42,10 @@ func TestUpload(t *testing.T) {
 		mux.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
-	mux.HandleFunc("POST /v1/device-scans", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /v1/device-scans", func(w http.ResponseWriter, r *http.Request) {
+		if in, _ := io.ReadAll(r.Body); string(in) != `{"host":"alice-laptop","platform":"darwin","customer_id":"example","device_id":"SERIAL"}` {
+			t.Errorf("start sent %s", in)
+		}
 		_, _ = io.WriteString(w, `{"id":"scan1","secret":"secret","code":"ABC-DEF","page_url":"`+srv.URL+`/me/device?scan=scan1"}`)
 	})
 	mux.HandleFunc("POST /v1/device-scans/scan1/upload-url", func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +71,7 @@ func TestUpload(t *testing.T) {
 
 	t.Setenv(APIEnv, srv.URL)
 	c := clientFromEnv()
-	if err := c.create("alice-laptop", "darwin"); err != nil {
+	if err := c.create(machine{Host: "alice-laptop", Platform: "darwin", Customer: "example", DeviceID: "SERIAL"}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(c.page, "secret") || c.code != "ABC-DEF" {

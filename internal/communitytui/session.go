@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/detector/rules"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/output"
@@ -33,9 +34,34 @@ const (
 	statusCancelled = "cancelled"
 )
 
+// Why the server did not accept a sign-in for a machine that a company manages.
+const (
+	refusedAccount = "work_account_needed"
+	refusedOff     = "employee_reports_off"
+)
+
+// machine is what the server learns before anyone signs in. Customer and
+// DeviceID make it ask for a work account when a company manages this machine.
+type machine struct {
+	Host     string `json:"host"`
+	Platform string `json:"platform"`
+	Customer string `json:"customer_id,omitempty"`
+	DeviceID string `json:"device_id,omitempty"`
+}
+
+// managedBy is the customer id of the agent on this machine, or "". The agent
+// API key is never used here.
+func managedBy() string {
+	if strings.Contains(config.CustomerID, "{{") {
+		return ""
+	}
+	return strings.TrimSpace(config.CustomerID)
+}
+
 type sessionState struct {
 	Status  string `json:"status"`
 	Account string `json:"account"`
+	Refused string `json:"refused"`
 }
 
 // client talks to the API. The secret stays in this process: the browser gets
@@ -135,15 +161,15 @@ func (c *client) fileRules(context.Context) rules.RuleSet {
 	return rs
 }
 
-// create starts the hand-off to the browser. It sends the name and platform of
-// this machine, so the person can see in the browser which machine is waiting.
-func (c *client) create(host, platform string) error {
+// create starts the hand-off to the browser. The person sees the name and
+// platform there, to know which machine is waiting.
+func (c *client) create(on machine) error {
 	var s struct {
 		ID, Secret, Code string
 		PageURL          string `json:"page_url"`
 	}
 	c.secret = ""
-	if err := c.do(http.MethodPost, "/v1/device-scans", map[string]string{"host": host, "platform": platform}, &s); err != nil {
+	if err := c.do(http.MethodPost, "/v1/device-scans", on, &s); err != nil {
 		return err
 	}
 	if !trustedURL(s.PageURL, ".stepsecurity.io") && c.demo == nil {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
@@ -18,10 +19,13 @@ func browsing(mode string, w, h int) *tui {
 // Every screen must fit the window exactly, or the terminal scrolls and breaks.
 func TestEveryScreenFits(t *testing.T) {
 	for _, size := range [][2]int{{56, 20}, {60, 24}, {80, 24}, {120, 40}, {30, 8}, {5, 2}} {
-		for _, mode := range []string{"1", "offline"} {
+		for _, mode := range []string{"1", "offline", "managed"} {
 			for p := phScan; p <= phProblem; p++ {
 				m := browsing(mode, size[0], size[1])
 				m.phase, m.account = p, "a…@example.com"
+				if mode == "managed" {
+					m.customer, m.refused = "example", refusedAccount
+				}
 				m.problem = problem{title: "Your report may not be ready", text: strings.Repeat("words ", 25)}
 				lines := strings.Split(m.View(), "\n")
 				if len(lines) > size[1] || !m.tooSmall() && len(lines) != size[1] {
@@ -227,5 +231,57 @@ func TestWrongAccount(t *testing.T) {
 	m.key("enter")
 	if m.phase != phBrowse || m.sent != sentNo {
 		t.Fatal("Cancel must send nothing")
+	}
+}
+
+// On a managed machine the terminal says which account to use, explains a
+// refusal, and still accepts the right account after a wrong one.
+func TestManagedMachine(t *testing.T) {
+	m := browsing("managed", 80, 24)
+	shows := func(want string) {
+		t.Helper()
+		if text := strings.Join(strings.Fields(ansi.Strip(m.View())), " "); !strings.Contains(text, want) {
+			t.Errorf("does not show %q:\n%s", want, text)
+		}
+	}
+	shows("Sign in for your full report")
+	m.customer = "example"
+	shows("Sign in with your work account.")
+	m.enter(phReport)
+	shows("Your company manages this machine")
+	m.openReport()
+	m.Update(readyMsg{m.attempt, m.api, nil})
+	shows("Use your work account.")
+	m.Update(pollMsg{m.attempt, sessionState{Status: "created", Refused: refusedAccount}, nil})
+	if m.phase != phWait {
+		t.Fatal("a wrong account must not end the sign-in")
+	}
+	shows("does not belong to the company")
+	m.Update(pollMsg{m.attempt, sessionState{Status: statusClaimed, Account: "alice"}, nil})
+	if m.phase != phConfirm {
+		t.Fatal("the right account was not accepted")
+	}
+
+	m.openReport()
+	m.Update(readyMsg{m.attempt, m.api, nil})
+	if m.refused != "" {
+		t.Error("a new sign-in keeps the old refusal")
+	}
+	m.Update(pollMsg{m.attempt, sessionState{Status: "created", Refused: refusedOff}, nil})
+	if m.phase != phProblem {
+		t.Fatal("still waiting for a report the company has turned off")
+	}
+	shows("Your company has not turned this on")
+	shows("Your scan was not sent.")
+}
+
+func TestManagedBy(t *testing.T) {
+	old := config.CustomerID
+	defer func() { config.CustomerID = old }()
+	for in, want := range map[string]string{"{{CUSTOMER_ID}}": "", "": "", "example": "example"} {
+		config.CustomerID = in
+		if got := managedBy(); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
 	}
 }

@@ -8,6 +8,7 @@
 package communitytui
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -80,8 +81,10 @@ type problem struct {
 }
 
 type tui struct {
-	collect func() (*model.ScanResult, error)
-	api     *client
+	collect  func() (*model.ScanResult, error)
+	api      *client
+	customer string // of the agent on this machine, "" when nobody manages it
+	refused  string // why the last sign-in was not accepted
 
 	width, height int
 	frame         int
@@ -124,9 +127,12 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 		opts = append(opts, tea.WithInput(tty))
 	}
 
-	m := &tui{api: clientFromEnv()}
+	m := &tui{api: clientFromEnv(), customer: managedBy()}
 	if demo := demoMode(); demo != "" {
-		m.api = demoClient(demo)
+		m.api, m.customer = demoClient(demo), ""
+		if demo == "managed" || demo == "reportsoff" {
+			m.customer = "example"
+		}
 	}
 	p := tea.NewProgram(m, opts...)
 	m.collect = func() (*model.ScanResult, error) {
@@ -233,6 +239,13 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.account = maskAccount(plain(msg.state.Account))
 			m.enter(phConfirm)
 			return m, nil
+		case msg.err == nil && msg.state.Refused == refusedOff:
+			api := m.api // the browser page is waiting too
+			next, _ := m.fail("Your company has not turned this on",
+				m.notSent("A StepSecurity admin at your company can turn on employee reports. You can keep looking through your results here."), m.openReport)
+			return next, func() tea.Msg { api.cancel(); return nil }
+		case msg.err == nil:
+			m.refused = msg.state.Refused
 		}
 		return m, m.poll() // not signed in yet, or the page is reloading
 
@@ -349,7 +362,8 @@ func (m *tui) back() (tea.Model, tea.Cmd) {
 	if !cancelled {
 		return m, nil
 	}
-	api := m.api // the browser page is waiting too: tell it to stop
+	m.flash = "Your scan was not sent." // the server knows which machine asked
+	api := m.api                        // the browser page is waiting too: tell it to stop
 	return m, func() tea.Msg { api.cancel(); return nil }
 }
 
@@ -360,10 +374,10 @@ func (m *tui) fail(title, text string, retry func() (tea.Model, tea.Cmd)) (tea.M
 	return m, nil
 }
 
-// notSent starts an error text with "Nothing was sent." only while that is true.
+// notSent starts an error text with "Your scan was not sent." only while that is true.
 func (m *tui) notSent(text string) string {
 	if m.sent == sentNo {
-		return "Nothing was sent. " + text
+		return "Your scan was not sent. " + text
 	}
 	return text
 }
@@ -377,10 +391,12 @@ func (m *tui) openReport() (tea.Model, tea.Cmd) {
 	}
 	m.attempt++
 	attempt, api := m.attempt, *m.api
-	host, platform := m.res.Device.Hostname, m.res.Device.Platform
+	d := m.res.Device
+	on := machine{Host: d.Hostname, Platform: d.Platform, Customer: m.customer, DeviceID: cmp.Or(d.DeviceID, d.SerialNumber)}
+	m.refused = ""
 	m.enter(phOpen)
 	return m, func() tea.Msg {
-		return readyMsg{attempt, &api, api.create(host, platform)}
+		return readyMsg{attempt, &api, api.create(on)}
 	}
 }
 
