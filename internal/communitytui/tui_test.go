@@ -24,6 +24,7 @@ func TestEveryScreenFits(t *testing.T) {
 			for p := phScan; p <= phProblem; p++ {
 				m := browsing(mode, size[0], size[1])
 				m.phase, m.account = p, "a…@example.com"
+				m.api.linked = mode == "1"
 				if mode == "managed" {
 					m.customer, m.refused = "example", refusedAccount
 				}

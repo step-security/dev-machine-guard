@@ -50,6 +50,9 @@ type machine struct {
 	Platform string `json:"platform"`
 	Customer string `json:"customer_id,omitempty"`
 	DeviceID string `json:"device_id,omitempty"`
+
+	Page       string `json:"page,omitempty"` // see webPage
+	PageSecret string `json:"page_secret,omitempty"`
 }
 
 // managedBy is the customer id of the agent on this machine, or "". The agent
@@ -75,6 +78,8 @@ type client struct {
 	secret string
 	code   string // shown here only; the person types it in the browser
 	page   string
+	web    *webPage // the page the command came from, or nil
+	linked bool     // that page knows about this hand-off, so no new one opens
 	http   *http.Client
 	demo   *demoAPI // set in demo mode only: nothing goes over the network
 }
@@ -86,7 +91,7 @@ func clientFromEnv() *client {
 	if !trustedURL(api, ".stepsecurity.io") {
 		return nil
 	}
-	return &client{api: api, http: httpClient(15 * time.Second)}
+	return &client{api: api, web: webPageFromEnv(), http: httpClient(15 * time.Second)}
 }
 
 // httpClient does not follow redirects: every address is checked before use,
@@ -170,15 +175,21 @@ func (c *client) create(on machine) error {
 	var s struct {
 		ID, Secret, Code string
 		PageURL          string `json:"page_url"`
+		Linked           bool   `json:"linked"`
 	}
 	c.secret = ""
+	if c.web != nil {
+		c.web.mu.Lock() // a report on its way must not replace the code step
+		defer c.web.mu.Unlock()
+		on.Page, on.PageSecret = c.web.id, c.web.secret
+	}
 	if err := c.do(http.MethodPost, "/v1/device-scans", on, &s); err != nil {
 		return err
 	}
 	if !trustedURL(s.PageURL, ".stepsecurity.io") && c.demo == nil {
 		return errors.New("the server sent an unexpected page address")
 	}
-	c.id, c.secret, c.code, c.page = s.ID, s.Secret, plain(s.Code), s.PageURL
+	c.id, c.secret, c.code, c.page, c.linked = s.ID, s.Secret, plain(s.Code), s.PageURL, s.Linked
 	return nil
 }
 
@@ -228,7 +239,17 @@ func (c *client) upload(res *model.ScanResult) error {
 		}
 		return err
 	}
-	return c.do(http.MethodPost, path+"/complete", nil, nil)
+	var done struct {
+		PageURL string `json:"page_url"`
+	}
+	var unread *json.SyntaxError // the scan has arrived; only the address is missing
+	if err := c.do(http.MethodPost, path+"/complete", nil, &done); err != nil && !errors.As(err, &unread) {
+		return err
+	}
+	if trustedURL(done.PageURL, ".stepsecurity.io") {
+		c.page = done.PageURL // the report, not the page that asked for the code
+	}
+	return nil
 }
 
 // packScan is the scan as it is sent: gzipped, without the serial number and

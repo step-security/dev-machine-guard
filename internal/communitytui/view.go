@@ -311,7 +311,11 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		out = append(out, "", dim.Render(`"Not now" sends nothing.`))
 
 	case phOpen:
-		title("Opening your browser")
+		if m.api.web != nil {
+			title("Getting your code")
+		} else {
+			title("Opening your browser")
+		}
 		out = append(out, spin+" One moment")
 		help = hint("Esc", "cancel")
 
@@ -325,8 +329,14 @@ func (m *tui) panelView(w int) (out []string, help string) {
 			box[1] += "  " + button.Render(" C ") + " Copy"
 		}
 		out = append(out, box...)
-		add("Sign in first. If the page did not open, go to:")
-		out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
+		open := "open the page again"
+		if m.api.linked {
+			add("Go back to the page where you copied the command. It is waiting for this code. If you closed it, press Enter.")
+			open = "open the page"
+		} else {
+			add("Sign in first. If the page did not open, go to:")
+			out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
+		}
 		switch {
 		case m.refused == refusedAccount:
 			out = append(out, "")
@@ -340,7 +350,7 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		} else {
 			add("Esc cancels.")
 		}
-		help = hint("Enter", "open the page again") + "   " + hint("Esc", "cancel")
+		help = hint("Enter", open) + "   " + hint("Esc", "cancel")
 
 	case phFinish:
 		title("Almost there")

@@ -149,25 +149,32 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 	if m.sent == sentYes {
 		fmt.Println("Your full report: " + m.api.page)
 	}
-	if m.res == nil && m.phase == phProblem {
-		return errScanFailed
-	}
 	if m.sent == sentNo {
 		m.api.cancel()
+		m.api.report(stepStopped)
+	}
+	if m.res == nil && m.phase == phProblem {
+		return errScanFailed
 	}
 	return nil
 }
 
 func (m *tui) Init() tea.Cmd { return tea.Batch(m.scan(), tick()) }
 
+// report tells the web page, if there is one, how far this is.
+func (m *tui) report(step string) tea.Cmd {
+	api := m.api
+	return func() tea.Msg { api.report(step); return nil }
+}
+
 func (m *tui) scan() tea.Cmd {
 	m.enter(phScan)
 	m.found, m.whole = map[string]found{}, false
 	collect := m.collect
-	return func() tea.Msg {
+	return tea.Batch(m.report(stepScanning), func() tea.Msg {
 		res, err := collect()
 		return scanDoneMsg{res, err}
-	}
+	})
 }
 
 func tick() tea.Cmd {
@@ -206,6 +213,7 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if slices.ContainsFunc(m.gaps, unexpectedGap) {
 			m.flash = "Not everything was scanned. S saves the details."
 		}
+		return m, m.report(stepResults)
 
 	case scanDoneMsg:
 		if msg.err != nil {
@@ -231,7 +239,9 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notSent("Check your internet connection, then try again."), m.openReport)
 		}
 		m.api = msg.api
-		openBrowser(m.api.page)
+		if !m.api.linked {
+			openBrowser(m.api.page)
+		}
 		m.enter(phWait)
 		return m, m.poll()
 

@@ -104,6 +104,7 @@ func unexpectedGap(gap string) bool {
 // runPlain is the scan without the app. It asks nothing and sends nothing.
 func runPlain(exec executor.Executor, cfg *cli.Config) error {
 	fmt.Fprintln(os.Stderr, "Scanning this machine. This can take a minute.")
+	defer clientFromEnv().report(stepStopped) // nobody is here to type a code
 	var gaps []string
 	res, err := collect(exec, cfg, func(progress.StepEvent) {}, nil, func(_ *model.ScanResult, g []string) bool {
 		gaps = g
