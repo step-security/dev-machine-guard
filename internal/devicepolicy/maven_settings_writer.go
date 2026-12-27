@@ -103,7 +103,7 @@ func (w *MavenSettingsWriter) lock() (release func(), err error) {
 	if err != nil {
 		return nil, fmt.Errorf("maven settings: open lock: %w", err)
 	}
-	unlock, err := waitForStateLock(f, w.lockFile.Location())
+	unlock, err := waitForStateLock(f, w.lockFile.Location(), stateLockWait)
 	if err != nil {
 		return nil, fmt.Errorf("maven settings: %w", err)
 	}

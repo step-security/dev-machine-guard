@@ -85,6 +85,12 @@ func main() {
 		os.Exit(aiagentscli.RunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2:]))
 	}
 
+	// The policy hook decides from the stored signed policy alone, so it needs
+	// no config and no feature gate: an installed hook always enforces.
+	if len(os.Args) >= 2 && os.Args[1] == devicepolicy.PolicyHookVerb {
+		os.Exit(devicepolicy.RunPolicyHook(os.Stdin, os.Stdout, os.Args[2:]))
+	}
+
 	// agent.prestart fault checkpoint and the Windows self-update verbs
 	// (self-update --system, self-check); they exit here.
 	runEarlyVerbs(os.Args[1:])
@@ -372,12 +378,20 @@ func main() {
 		if targetOK {
 			runPackageConfigEnforce(targetExec, log, cfg)
 		}
+		if telemetryErr == nil {
+			runHookStateReconcile(exec, log, cfg)
+		}
+		if targetOK {
+			// Also when telemetry failed, and after the observer hooks settle:
+			// they share the client's hook list, and a hook's approval depends
+			// on its position there.
+			runAIAgentPolicyEnforce(targetExec, log, cfg)
+		}
 		if telemetryErr != nil {
 			restoreTarget()
 			log.Error("%v", telemetryErr)
 			os.Exit(telemetry.ExitCode(telemetryErr))
 		}
-		runHookStateReconcile(exec, log, cfg)
 		if targetOK {
 			runIDEExtensionEnforce(targetExec, log, cfg)
 		}
@@ -487,22 +501,27 @@ func main() {
 			runPackageConfigEnforce(targetExec, log, cfg)
 		}
 
-		if telemetryErr != nil {
-			if cfg.IgnoreTelemetryError {
-				// Opt-in tolerance for MSI/SCCM/Intune deployments: the
-				// scheduled task is already registered and will retry
-				// telemetry on its next firing, so a transient first-run
-				// network hiccup shouldn't roll back the whole install.
-				// Default (dev-workflow) behavior remains exit non-zero
-				// to surface real misconfigurations during interactive use.
-				log.Warn("initial telemetry failed (%v) — the scheduled task will retry on its next firing", telemetryErr)
-			} else {
-				restoreTarget()
-				log.Error("%v", telemetryErr)
-				os.Exit(telemetry.ExitCode(telemetryErr))
-			}
+		if telemetryErr != nil && cfg.IgnoreTelemetryError {
+			// Opt-in tolerance for MSI/SCCM/Intune deployments: the
+			// scheduled task is already registered and will retry
+			// telemetry on its next firing, so a transient first-run
+			// network hiccup shouldn't roll back the whole install.
+			// Default (dev-workflow) behavior remains exit non-zero
+			// to surface real misconfigurations during interactive use.
+			log.Warn("initial telemetry failed (%v) — the scheduled task will retry on its next firing", telemetryErr)
+			telemetryErr = nil
 		}
-		runHookStateReconcile(exec, log, cfg)
+		if telemetryErr == nil {
+			runHookStateReconcile(exec, log, cfg)
+		}
+		if runtime.GOOS != model.PlatformWindows && targetOK {
+			runAIAgentPolicyEnforce(targetExec, log, cfg)
+		}
+		if telemetryErr != nil {
+			restoreTarget()
+			log.Error("%v", telemetryErr)
+			os.Exit(telemetry.ExitCode(telemetryErr))
+		}
 		if targetOK {
 			runIDEExtensionEnforce(targetExec, log, cfg)
 		}
@@ -548,6 +567,7 @@ func main() {
 			log.Error("Scheduled installation is not supported on %s", runtime.GOOS)
 			os.Exit(1)
 		}
+		removeAIAgentPolicy(exec, log, cfg)
 		// The scheduler is gone, but a scan already mid-flight (or one a
 		// failed stop left behind) would report after the retire and
 		// restore the device: wait for every instance lock on this host
@@ -650,6 +670,7 @@ func main() {
 			targetExec, restoreTarget, targetOK := resolveDevicePolicyTarget(exec, log)
 			if targetOK {
 				runPackageConfigEnforce(targetExec, log, cfg)
+				runAIAgentPolicyEnforce(targetExec, log, cfg)
 			}
 			restoreTarget()
 			if telemetryErr != nil {
@@ -1141,6 +1162,106 @@ func runIDEExtensionEnforce(exec executor.Executor, log *progress.Logger, runCfg
 	}
 	if err := r.Reconcile(ctx); err != nil {
 		log.Warn("ide-extension enforce: %s", redact.String(err.Error()))
+	}
+}
+
+// runAIAgentPolicyEnforce converges Claude Code and Codex to the signed MCP
+// policy of the signed-in user. It runs only as that user: root, SYSTEM and
+// service accounts never install a hook or fetch for a guessed identity.
+// Failures never crash main.
+func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
+	if !featuregate.IsEnabled(featuregate.FeatureDevicePolicy) || !devicepolicy.AIAgentPolicyAvailable() {
+		log.Debug("ai-agent policy: skipped (not available in this build)")
+		return
+	}
+	cfg, ok := ingest.Snapshot()
+	if !ok {
+		log.Debug("ai-agent policy: skipped (no enterprise config)")
+		return
+	}
+	if runtime.GOOS == model.PlatformWindows {
+		// An uninstall there runs elevated and cannot take the hook out of a
+		// user's settings, and a hook without its program blocks every MCP call.
+		log.Debug("ai-agent policy: skipped (not supported on Windows)")
+		return
+	}
+	if exec.IsRoot() {
+		log.Debug("ai-agent policy: skipped (user_context_required: running elevated)")
+		return
+	}
+	fetcher, fetchOK := devicepolicy.NewHTTPFetcher(cfg, nil)
+	reporter, reportOK := devicepolicy.NewHTTPReporter(cfg, nil)
+	if !fetchOK || !reportOK {
+		log.Debug("ai-agent policy: skipped (client init refused config)")
+		return
+	}
+	executable, err := aiagentscli.Resolve()
+	if err != nil {
+		log.Warn("ai-agent policy: %s", redact.String(err.Error()))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+	dev := device.Gather(ctx, exec)
+	cancel()
+	deviceID := device.IDForGuest(dev, runCfg.WSLHostSerial, runCfg.WSLDistroID)
+	if deviceID == "" || deviceID == "unknown" {
+		log.Warn("ai-agent policy: device identity unresolved; skipping")
+		return
+	}
+	if dev.UserToken == "" {
+		log.Debug("ai-agent policy: skipped (user_context_required: no signed-in user)")
+		return
+	}
+
+	skipper := auditSkipper(exec, runCfg)
+	for _, target := range devicepolicy.AIAgentTargets {
+		r := &devicepolicy.AIAgentReconciler{
+			Exec:       exec,
+			Skipper:    skipper,
+			Fetcher:    fetcher.ForUser(dev.UserToken),
+			Reporter:   reporter,
+			CustomerID: cfg.CustomerID,
+			DeviceID:   deviceID,
+			UserToken:  dev.UserToken,
+			Platform:   dev.Platform,
+			Target:     target,
+			Executable: executable,
+			Logf:       log.Debug,
+			Warnf:      log.Warn,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+		if err := r.Reconcile(ctx); err != nil {
+			log.Warn("ai-agent policy: target=%s %s", target, redact.String(err.Error()))
+		}
+		cancel()
+	}
+}
+
+// removeAIAgentPolicy takes the MCP policy out of the user's AI clients on
+// uninstall, also in a build that can no longer verify one. An elevated
+// uninstall leaves other users' settings alone.
+func removeAIAgentPolicy(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
+	if exec.IsRoot() {
+		if !devicepolicy.AIAgentPolicyAvailable() || runtime.GOOS == model.PlatformWindows {
+			return
+		}
+		log.Warn("AI agent policy hooks in user profiles were not removed. A user with a policy must run uninstall from their own account, or their MCP calls stay blocked.")
+		return
+	}
+	targetExec, restoreTarget, ok := resolveDevicePolicyTarget(exec, log)
+	if !ok {
+		return
+	}
+	defer restoreTarget()
+	executable, err := aiagentscli.Resolve()
+	if err != nil {
+		log.Debug("ai-agent policy: %s", redact.String(err.Error())) // recorded hooks are still removed
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
+	defer cancel()
+	if err := devicepolicy.RemoveAIAgentPolicy(ctx, targetExec, auditSkipper(targetExec, runCfg), executable); err != nil {
+		log.Warn("AI agent policy was not fully removed: %s", redact.String(err.Error()))
 	}
 }
 

@@ -250,6 +250,56 @@ func (d *SkillsDetector) DetectAgentConfig(ctx context.Context, result *SkillsRe
 	result.AgentConfig = scan
 }
 
+// readSettings reads the managed, user and project settings of inv's agent, for
+// what turns the user's hooks off and for hooks that call an MCP tool.
+func (inv *AgentInventory) readSettings(s *pluginScan) {
+	c := &configScan{s: s, remotes: map[string]string{}, forms: homeForms(s.home, s.d.resolvePath(s.home), s.goos), fold: s.goos == model.PlatformWindows}
+	a := &configAgent{c: c, out: model.AgentConfig{Agent: inv.agent}, keys: configKeys[inv.agent]}
+	a.seen = func(ref sourceRef, doc gjson.Result, ok bool) {
+		if !ok {
+			inv.Complete = false
+			return
+		}
+		if inv.agent == model.AgentCodex {
+			flag := doc.Get("features.hooks")
+			if !flag.Exists() {
+				flag = doc.Get("features.codex_hooks")
+			}
+			inv.ProjectHooksOff = inv.ProjectHooksOff || ref.scope == model.AgentConfigScopeProject && flag.Type == gjson.False
+			return
+		}
+		doc.Get("hooks").ForEach(func(_, groups gjson.Result) bool {
+			for _, h := range groups.Get("#.hooks|@flatten").Array() {
+				if h.Get("type").String() == "mcp_tool" {
+					inv.Callbacks = append(inv.Callbacks, MCPCallback{Server: h.Get("server").String(), Tool: h.Get("tool").String()})
+				}
+			}
+			return true
+		})
+	}
+	readProject := c.codex
+	if inv.agent == model.AgentClaudeCode {
+		readProject = c.claude
+	}
+	read := readProject(a)
+	for _, p := range s.projects {
+		read(p)
+	}
+	for _, src := range a.out.Sources {
+		inv.Complete = inv.Complete && src.State == model.AgentConfigStateRead
+		for _, set := range src.Settings {
+			managedOnly := set.Key == "allowManagedHooksOnly" || set.Key == "allow_managed_hooks_only"
+			switch {
+			case set.Value != "true":
+			case set.Key == "disableAllHooks" && src.Scope == model.AgentConfigScopeProject:
+				inv.ProjectHooksOff = true
+			case set.Key == "disableAllHooks" || managedOnly && src.Scope == model.AgentConfigScopeManaged:
+				inv.HooksOff = true
+			}
+		}
+	}
+}
+
 type configScan struct {
 	s        *pluginScan
 	projects []string          // the agent settings project list
@@ -354,10 +404,7 @@ func (c *configScan) claude(a *configAgent) func(string) {
 
 func (c *configScan) codex(a *configAgent) func(string) {
 	s := c.s
-	home := filepath.Join(s.home, ".codex")
-	if env := s.d.exec.Getenv("CODEX_HOME"); env != "" {
-		home = filepath.Clean(env)
-	}
+	home := codexConfigDir(s.d.exec, s.home)
 	system := s.codexSystemConfigPath()
 	sysDir := filepath.Dir(system)
 	a.guard(home, sysDir)
@@ -860,6 +907,8 @@ type configAgent struct {
 	sizeCut bool            // a source or hook was dropped to fit a cap
 	timeCut bool            // the budget ran out before every source was read
 	out     model.AgentConfig
+	// seen, when set, gets each settings document as it is read.
+	seen func(ref sourceRef, doc gjson.Result, ok bool)
 }
 
 // sourceRef names a source: its scope, channel and path, the project root of a
@@ -957,6 +1006,9 @@ func (a *configAgent) source(ref sourceRef) model.AgentConfigSource {
 // it holds a listed key (or, for projects, a hook); an unreadable one is
 // always kept.
 func (a *configAgent) add(ref sourceRef, doc gjson.Result, ok, vscode bool) {
+	if a.seen != nil {
+		a.seen(ref, doc, ok)
+	}
 	src := a.source(ref)
 	if ok {
 		src.State = model.AgentConfigStateRead

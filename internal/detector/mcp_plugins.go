@@ -1,10 +1,20 @@
 package detector
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/step-security/dev-machine-guard/internal/executor"
+	"github.com/step-security/dev-machine-guard/internal/model"
+	"github.com/step-security/dev-machine-guard/internal/tcc"
 )
 
 // mcpPluginManifest describes one agent's plugin-package layout: the manifest
@@ -83,4 +93,187 @@ func isInstalledPluginPath(pluginRoot string) bool {
 	}
 	sep := string(filepath.Separator)
 	return strings.Contains(p, sep+"plugins"+sep+"cache"+sep)
+}
+
+// MCPRegistration is one MCP server an agent is set up to load.
+type MCPRegistration struct {
+	Name string // the name the agent matches its own settings against
+	// Plugin is the Codex settings key of the plugin that bundles the server.
+	Plugin string
+	// UserConfig means the user's own Codex config holds the whole server.
+	UserConfig bool
+}
+
+// MCPCallback is an MCP tool that a Claude Code hook calls by itself.
+type MCPCallback struct {
+	Server, Tool string
+}
+
+// AgentInventory is what one pass over an agent's own files found.
+type AgentInventory struct {
+	Servers   []MCPRegistration
+	Callbacks []MCPCallback
+	// Complete is false when any source could not be read, so a missing name
+	// proves nothing.
+	Complete bool
+	// HooksOff means an administrator or the user turned the user's hooks off.
+	// ProjectHooksOff means a known project does so for its own sessions. The
+	// Codex feature flag in the user's config is in neither.
+	HooksOff, ProjectHooksOff bool
+
+	agent string
+}
+
+// AgentConfigDir is the folder that holds the user's Claude Code or Codex settings.
+func AgentConfigDir(exec executor.Executor, home, agent string) string {
+	if agent == model.AgentCodex {
+		return codexConfigDir(exec, home)
+	}
+	return claudeConfigDir(exec, home)
+}
+
+// InspectAgent lists the servers Claude Code or Codex would load for this user,
+// from user, project and plugin sources, and the settings that stop hooks or
+// call MCP tools past them.
+func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) AgentInventory {
+	ctx, cancel := context.WithTimeout(ctx, pluginsPhaseBudget)
+	defer cancel()
+	s := &pluginScan{
+		d: NewSkillsDetector(exec).WithSkipper(skipper), ctx: ctx, home: getHomeDir(exec), goos: exec.GOOS(), now: time.Now(),
+		memo: map[string]*skillScan{}, definitions: new(int), evidence: newPluginEvidence(),
+	}
+	inv := AgentInventory{Complete: true, agent: agent}
+	setProjects := func(paths []string) {
+		var info model.AgentSkillScanInfo
+		s.projects, _ = s.d.discoverProjects(paths, nil, maxProjects, &info)
+		inv.Complete = inv.Complete && !info.Truncated && len(info.Errors) == 0
+		for _, p := range paths {
+			inv.Complete = inv.Complete && !skipper.WithinProtected(p)
+		}
+	}
+	add := func(names map[string]json.RawMessage) {
+		for _, name := range sortedMapKeys(names) {
+			inv.Servers = append(inv.Servers, MCPRegistration{Name: name})
+		}
+	}
+
+	var plugins *model.AgentPluginContext
+	if agent == model.AgentClaudeCode {
+		type config struct {
+			MCPServers map[string]json.RawMessage `json:"mcpServers"`
+			Projects   map[string]struct {
+				MCPServers map[string]json.RawMessage `json:"mcpServers"`
+			} `json:"projects"`
+		}
+		read := func(path string) (cfg config) {
+			data, absent, code := s.readMetadata(s.guarded(filepath.Dir(path)), path)
+			if absent {
+				return cfg
+			}
+			if code != "" || json.Unmarshal(data, &cfg) != nil {
+				inv.Complete = false
+				return config{}
+			}
+			return cfg
+		}
+		global := read(claudeGlobalConfigPath(exec, s.home))
+		setProjects(sortedMapKeys(global.Projects))
+		add(global.MCPServers)
+		for _, p := range sortedMapKeys(global.Projects) {
+			add(global.Projects[p].MCPServers)
+		}
+		for _, p := range s.projects {
+			add(read(filepath.Join(p, pluginMCPBasename)).MCPServers)
+		}
+		inv.readSettings(s)
+		plugins = s.detectClaude()
+	} else {
+		type config struct {
+			MCPServers map[string]map[string]any `toml:"mcp_servers"`
+			Projects   map[string]struct {
+				TrustLevel string `toml:"trust_level"`
+			} `toml:"projects"`
+		}
+		read := func(path string, user bool) (cfg config) {
+			data, absent, code := s.readMetadata(s.guarded(filepath.Dir(path)), path)
+			if absent {
+				return cfg
+			}
+			if code != "" || toml.Unmarshal(data, &cfg) != nil {
+				inv.Complete = false
+				return config{}
+			}
+			for _, name := range sortedMapKeys(cfg.MCPServers) {
+				server := cfg.MCPServers[name]
+				whole := server["command"] != nil || server["url"] != nil
+				inv.Servers = append(inv.Servers, MCPRegistration{Name: name, UserConfig: user && whole})
+			}
+			return cfg
+		}
+		var trusted []string
+		cfg := read(filepath.Join(codexConfigDir(exec, s.home), codexConfigFile), true)
+		for _, p := range sortedMapKeys(cfg.Projects) {
+			if cfg.Projects[p].TrustLevel == "trusted" {
+				trusted = append(trusted, p)
+			}
+		}
+		setProjects(trusted)
+		read(s.codexSystemConfigPath(), false)
+		for _, p := range s.projects {
+			read(filepath.Join(p, ".codex", codexConfigFile), false)
+		}
+		inv.readSettings(s)
+		plugins = s.detectCodex()
+	}
+	if plugins == nil {
+		inv.Complete = inv.Complete && ctx.Err() == nil
+		return inv
+	}
+	inv.Complete = inv.Complete && plugins.InstallationStatus == model.AgentScanStatusComplete
+	for _, p := range plugins.Plugins {
+		if p.EffectiveEnabled != nil && !*p.EffectiveEnabled {
+			continue
+		}
+		inv.Complete = inv.Complete && p.ComponentStatus == model.AgentScanStatusComplete
+		for _, c := range p.Components {
+			if c.Kind != model.PluginComponentMCP {
+				continue
+			}
+			server := MCPRegistration{Name: c.Name, Plugin: p.NativeID}
+			if agent == model.AgentClaudeCode {
+				namespace := p.ManifestName
+				if namespace == "" {
+					namespace = p.Name
+				}
+				server = MCPRegistration{Name: "plugin:" + namespace + ":" + c.Name}
+			}
+			inv.Servers = append(inv.Servers, server)
+		}
+	}
+	inv.Complete = inv.Complete && ctx.Err() == nil
+	return inv
+}
+
+var cliVersionRE = regexp.MustCompile(`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`)
+
+// AgentCLIVersion returns the version of one agent CLI, "" when it is not known,
+// and whether the CLI is installed.
+func AgentCLIVersion(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) (version string, installed bool) {
+	d := NewAICLIDetector(exec).WithSkipper(skipper)
+	for _, spec := range cliToolDefinitions {
+		if spec.Name != agent {
+			continue
+		}
+		if path, ok := d.findBinary(ctx, spec, getHomeDir(exec)); ok {
+			return cliVersionRE.FindString(d.getVersion(ctx, spec, path)), true
+		}
+	}
+	return "", false
+}
+
+// VersionAtLeast compares two semantic versions; an unparseable one is never
+// new enough.
+func VersionAtLeast(version, floor string) bool {
+	_, _, ok := parseSemver(version)
+	return ok && compareVersionLabels(version, floor) >= 0
 }

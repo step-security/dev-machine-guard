@@ -9,6 +9,10 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ## [Unreleased]
 
+### Added
+
+- Signed per-user MCP server policies for supported Claude Code CLI and Codex CLI setups on macOS and Linux. The agent adds the policy to the client's settings with a hook that blocks denied MCP calls, and takes its own changes out when the policy is removed.
+
 ### Fixed
 
 - A container start no longer fails when the backend does not accept the `--environment` label (for example `microvm` on an older backend). The agent sends the start once more without the label, logs one warning, and keeps the label for the next worker start.

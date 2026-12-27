@@ -1,0 +1,905 @@
+package devicepolicy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/tidwall/gjson"
+
+	"github.com/step-security/dev-machine-guard/internal/aiagents/configedit"
+	"github.com/step-security/dev-machine-guard/internal/aiagents/redact"
+	"github.com/step-security/dev-machine-guard/internal/detector"
+	"github.com/step-security/dev-machine-guard/internal/executor"
+	"github.com/step-security/dev-machine-guard/internal/secureuserfile"
+	"github.com/step-security/dev-machine-guard/internal/tcc"
+)
+
+// Compliance reasons. When several apply, the first in aiReasonOrder is sent.
+const (
+	aiReasonVerified          = "verified"
+	aiReasonUnmatched         = "unmatched_rule"
+	aiReasonUnsupportedClient = "unsupported_client"
+	aiReasonUnsupportedSource = "unsupported_source"
+	aiReasonManagedConflict   = "managed_conflict"
+	aiReasonRemoved           = "removed"
+	aiReasonAmbiguousName     = "ambiguous_name"
+	aiReasonUntrustedHook     = "untrusted_hook"
+	aiReasonReloadUnverified  = "reload_unverified"
+	aiReasonInvalidPolicy     = "invalid_policy"
+	aiReasonWriteFailed       = "write_failed"
+	aiReasonDrift             = "drift"
+)
+
+var aiReasonOrder = []string{
+	aiReasonWriteFailed, aiReasonManagedConflict, aiReasonUnsupportedClient, aiReasonUntrustedHook,
+	aiReasonReloadUnverified, aiReasonAmbiguousName, aiReasonUnsupportedSource, aiReasonDrift,
+}
+
+var aiReasonState = map[string]string{
+	aiReasonVerified:          StateCompliant,
+	aiReasonUnmatched:         StateCompliant,
+	aiReasonUnsupportedClient: StatePolicyNotApplied,
+	aiReasonUnsupportedSource: StatePolicyNotApplied,
+	aiReasonManagedConflict:   StatePolicyNotApplied,
+	aiReasonRemoved:           StatePolicyNotApplied,
+	aiClearConsentRevoked:     StatePolicyNotApplied,
+	aiReasonAmbiguousName:     StateVerificationFailed,
+	aiReasonUntrustedHook:     StateVerificationFailed,
+	aiReasonReloadUnverified:  StateVerificationFailed,
+	aiReasonInvalidPolicy:     StateVerificationFailed,
+	aiReasonWriteFailed:       StateWriteFailed,
+	aiReasonDrift:             StateDriftDetected,
+}
+
+// aiClientFloor is the first version of each client whose controls were
+// verified together.
+var aiClientFloor = map[string]string{TargetClaudeCode: "2.1.341", TargetCodex: "0.180.0"}
+
+// AIAgentReconciler converges one AI coding client of the current user to the
+// signed MCP policy for that user. It runs only as that user, never elevated.
+type AIAgentReconciler struct {
+	Exec       executor.Executor
+	Skipper    *tcc.Skipper
+	Fetcher    Fetcher
+	Reporter   Reporter
+	CustomerID string
+	DeviceID   string
+	UserToken  string
+	Platform   string
+	Target     string
+	Executable string // absolute path the client's hook runs
+	Logf       func(format string, args ...any)
+	Warnf      func(format string, args ...any)
+
+	home    *secureuserfile.Home
+	dir     string // the client's configuration folder
+	dirErr  error  // why it is missing or must not be touched
+	account string
+	state   *aiAgentState
+	// stateErr is set when the stored record or its folder must not be used
+	// for any change. The record is kept as it is.
+	stateErr error
+	reasons  map[string]bool
+}
+
+func (r *AIAgentReconciler) warnf(format string, args ...any) {
+	if r.Warnf != nil {
+		r.Warnf("ai-agent policy: target=%s %s", r.Target, redact.String(fmt.Sprintf(format, args...)))
+	}
+}
+
+func (r *AIAgentReconciler) fail(reason string, err error) {
+	r.reasons[reason] = true
+	if err != nil && r.Logf != nil {
+		r.Logf("ai-agent policy: target=%s %s: %s", r.Target, reason, redact.String(err.Error()))
+	}
+}
+
+// open resolves the user, the client's folder and the stored record.
+func (r *AIAgentReconciler) open() (err error) {
+	if r.home, err = secureuserfile.OpenUserHome(r.Exec); err != nil {
+		return err
+	}
+	r.Exec = executor.NewUserAwareExecutor(r.Exec, r.home.Username())
+	if err = executor.UserEnvironmentError(r.Exec); err == nil {
+		r.account, err = currentAccountID()
+	}
+	if err == nil {
+		if _, id, _ := strings.Cut(r.account, ":"); id != r.home.User().Uid {
+			err = errors.New("user_context_required: not running as the signed-in user")
+		}
+	}
+	if err == nil {
+		r.state, err = readAIAgentState(r.Target)
+	}
+	if err != nil {
+		_ = r.home.Close()
+		return err
+	}
+	if _, r.stateErr = aiStateFolder(); r.stateErr == nil {
+		r.stateErr = r.state.check(r.Target)
+	}
+	r.dir = detector.AgentConfigDir(r.Exec, r.home.Path(), r.Target)
+	_, r.dirErr = r.Exec.GuardedFiles([]string{r.home.Path(), r.dir}, func(p string) string {
+		if r.Skipper.WithinProtected(p) {
+			return "tcc_protected"
+		}
+		return ""
+	}, 0).Stat(r.dir)
+	r.reasons = map[string]bool{}
+	return nil
+}
+
+// absent reports that the client has no configuration folder yet.
+func (r *AIAgentReconciler) absent() bool { return errors.Is(r.dirErr, os.ErrNotExist) }
+
+// openFile opens a client settings file, unless reading it could raise a macOS
+// privacy prompt.
+func (r *AIAgentReconciler) openFile(path string) (*clientFile, error) {
+	if r.Skipper.WithinProtected(path) || filepath.Dir(path) == r.dir && r.dirErr != nil && !r.absent() {
+		return nil, errors.New("devicepolicy: the client's configuration folder is protected or unreadable")
+	}
+	return openClientFile(r.home, path)
+}
+
+func (r *AIAgentReconciler) handlerEdit(install bool) settingsEdit {
+	group, _ := policyHandler(r.Target, r.Executable)
+	return handlerEdit(group, install)
+}
+
+func (r *AIAgentReconciler) handlerFile() string {
+	if r.Target == TargetCodex {
+		return filepath.Join(r.dir, "hooks.json")
+	}
+	return filepath.Join(r.dir, "settings.json")
+}
+
+// Reconcile fetches the policy, applies or removes it, and reports the result.
+// Without an authenticated directive it changes nothing.
+func (r *AIAgentReconciler) Reconcile(ctx context.Context) error {
+	if err := r.open(); err != nil {
+		return err
+	}
+	defer func() { _ = r.home.Close() }()
+	version := ""
+	if r.absent() && r.state == nil {
+		installed := false
+		if version, installed = r.version(ctx); !installed {
+			return nil // this user does not have the client
+		}
+	}
+	ep, err := r.Fetcher.Fetch(ctx, r.CustomerID, r.DeviceID, CategoryAIAgent, r.Target)
+	if err != nil || !ep.present() {
+		return err
+	}
+	prior := r.state.policyFor(r.account, r.Target)
+	signed, p, err := openAIPolicy(ep.Policy)
+	if err != nil || !r.addressed(ep, p) {
+		r.warnf("ignored a policy that is not validly signed for this user and client")
+		if prior == nil || prior.Clear {
+			return nil // nothing verified to report it against
+		}
+		return r.report(ctx, aiReasonInvalidPolicy, prior.Hash, prior, nil)
+	}
+	if prior != nil && p.IssuedAt < prior.IssuedAt {
+		r.warnf("ignored a policy older than the one in use")
+		return nil
+	}
+	if p.Clear {
+		return r.clear(ctx, signed, p, prior)
+	}
+	if err := r.accept(signed, p); err != nil {
+		r.fail(aiReasonWriteFailed, err)
+		return r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil)
+	}
+	counts := r.counts(p, prior)
+	if version == "" {
+		version, _ = r.version(ctx)
+	}
+	matched := r.apply(ctx, p.Rules, version)
+	reason := aiReasonUnmatched
+	if matched {
+		reason = aiReasonVerified
+	}
+	for _, candidate := range aiReasonOrder {
+		if r.reasons[candidate] {
+			reason = candidate
+			break
+		}
+	}
+	return r.report(ctx, reason, p.Hash, p, counts)
+}
+
+// version returns the client's version, "" when unknown, and whether its CLI is
+// installed.
+func (r *AIAgentReconciler) version(ctx context.Context) (string, bool) {
+	return detector.AgentCLIVersion(ctx, r.Exec, r.Skipper, r.Target)
+}
+
+// addressed checks that a verified policy was issued for exactly this customer,
+// device, user and client, and that the unsigned envelope agrees with it.
+func (r *AIAgentReconciler) addressed(ep EffectivePolicy, p *aiPolicy) bool {
+	return p.CustomerID == r.CustomerID && p.DeviceID == r.DeviceID && p.UserToken == r.UserToken && p.Target == r.Target &&
+		ep.Target == p.Target && ep.Clear == p.Clear && ep.Hash == p.Hash && ep.Enforcement == enforcementDMG
+}
+
+// accept stores a newly verified policy. The hook uses it from then on.
+func (r *AIAgentReconciler) accept(signed aiSignedPolicy, p *aiPolicy) error {
+	if r.stateErr != nil {
+		r.warnf("%v", r.stateErr)
+		return r.stateErr
+	}
+	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
+		next := &aiAgentState{}
+		if cur != nil {
+			*next = *cur
+		}
+		if old := cur.policyFor(r.account, r.Target); old != nil && old.IssuedAt > p.IssuedAt {
+			return nil, errors.New("devicepolicy: a newer policy was stored meanwhile")
+		}
+		next.Receipt, next.AccountID, next.Cleared = signed, r.account, false
+		r.state = next
+		return next, nil
+	})
+}
+
+// save stores a change to this run's record unless another run replaced it.
+func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
+	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
+		if cur == nil && r.state.Receipt == (aiSignedPolicy{}) {
+			change(r.state) // cleaning up after a lost record
+			return nil, nil
+		}
+		if cur == nil || cur.Receipt != r.state.Receipt {
+			return nil, errors.New("devicepolicy: the stored policy changed during this run")
+		}
+		next := *cur
+		change(&next)
+		r.state = &next
+		return &next, nil
+	})
+}
+
+// counts returns the current decision totals, nil when reporting is off or they
+// are unavailable.
+func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
+	if p.Rules.Reporting != aiReportingCounts {
+		if err := purgeActivity(r.Target); err != nil {
+			r.warnf("could not remove decision totals: %v", err)
+		}
+		return nil
+	}
+	counts, err := activityCounts(r.Target, p.GrantID, prior == nil || prior.GrantID != p.GrantID)
+	if err != nil {
+		r.warnf("decision totals are unavailable: %v", err)
+	}
+	return counts
+}
+
+func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *AIAgentCounts) error {
+	rep := ComplianceReport{
+		Category: CategoryAIAgent, Target: r.Target, State: aiReasonState[reason], EvaluatedHash: hash,
+		AgentVersion: AgentVersion(), Platform: r.Platform, EvaluatedEnforcement: enforcementDMG,
+		UserToken: r.UserToken, AIAgent: &AIAgentReport{Reason: reason, Counts: counts},
+	}
+	if p != nil {
+		rep.AIAgent.ProfileID, rep.AIAgent.PolicyID, rep.AIAgent.GrantID = p.ProfileID, p.PolicyID, p.GrantID
+	}
+	if rep.State == StateCompliant {
+		rep.AppliedHash = hash
+	}
+	return r.Reporter.Report(ctx, r.CustomerID, r.DeviceID, rep)
+}
+
+// apply converges the client's settings and hook, collecting reasons why the
+// result is less than fully verified. matched means a rule applied to at least
+// one registered server.
+func (r *AIAgentReconciler) apply(ctx context.Context, rules *aiRules, version string) (matched bool) {
+	if r.dirErr != nil && !r.absent() {
+		r.fail(aiReasonUnsupportedSource, r.dirErr)
+		return false
+	}
+	if r.Target == TargetCodex {
+		return r.applyCodex(ctx, rules, version)
+	}
+	return r.applyClaude(ctx, rules, version)
+}
+
+func (r *AIAgentReconciler) applyClaude(ctx context.Context, rules *aiRules, version string) (matched bool) {
+	if !detector.VersionAtLeast(version, aiClientFloor[r.Target]) {
+		r.fail(aiReasonUnsupportedClient, nil)
+		return false
+	}
+	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, r.Target)
+	edits, matched := r.planClaude(rules, inv)
+	if !inv.HooksOff {
+		edits = append(edits, r.handlerEdit(true))
+	}
+	if inv.HooksOff || inv.ProjectHooksOff {
+		r.fail(aiReasonManagedConflict, nil)
+	}
+	// Claude Code runs a hook's own MCP call without asking any hook first. The
+	// user's hook is left in place.
+	if slices.ContainsFunc(inv.Callbacks, func(c detector.MCPCallback) bool { return !rules.admits(r.Target, c.Server, c.Tool) }) {
+		r.fail(aiReasonUnsupportedSource, nil)
+	}
+	active := r.hasHandler()
+	_, wrote, err := r.edit(r.handlerFile(), edits)
+	if err != nil {
+		r.fail(aiReasonWriteFailed, err)
+	}
+	// Open chats load a new hook a moment after it is written. The next pass
+	// finds it in place. A more specific reason is not hidden.
+	if wrote && !active && len(r.reasons) == 0 {
+		r.fail(aiReasonReloadUnverified, nil)
+	}
+	return matched
+}
+
+func (r *AIAgentReconciler) applyCodex(ctx context.Context, rules *aiRules, version string) (matched bool) {
+	floor := aiClientFloor[r.Target]
+	if !codexControlSupported || version != "" && !detector.VersionAtLeast(version, floor) {
+		r.fail(aiReasonUnsupportedClient, nil)
+		return false
+	}
+	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, r.Target)
+	restricted := inv.HooksOff
+	if inv.ProjectHooksOff {
+		r.fail(aiReasonManagedConflict, nil)
+	}
+	ctl, ctlErr := openCodexControl(ctx, r.dir)
+	if ctl != nil {
+		defer ctl.close()
+		// The daemon runs the chats, so its version counts too.
+		if version == "" || !detector.VersionAtLeast(ctl.version, floor) {
+			version = ctl.version
+		}
+	}
+	if !detector.VersionAtLeast(version, floor) {
+		r.fail(aiReasonUnsupportedClient, ctlErr)
+		return false
+	}
+	edits, labeled, matched := r.planCodex(rules, inv)
+	if err := r.save(func(s *aiAgentState) { s.Labeled = labeled }); err != nil {
+		r.fail(aiReasonWriteFailed, err)
+		return matched
+	}
+	config, _, err := r.edit(filepath.Join(r.dir, "config.toml"), edits)
+	switch {
+	case errors.Is(err, errSkippedEdit):
+		r.fail(aiReasonUnsupportedSource, err)
+	case err != nil:
+		r.fail(aiReasonWriteFailed, err)
+	}
+	if config == nil {
+		return matched
+	}
+	reason := aiReasonManagedConflict
+	off, err := configedit.CodexHooksDisabled(config.doc.data)
+	if err != nil || off {
+		restricted, reason = true, aiReasonUnsupportedClient
+	} else if ctl != nil && !restricted {
+		if restricted, err = ctl.managedHooksOnly(); err != nil {
+			r.fail(aiReasonUntrustedHook, err)
+			return matched
+		}
+	}
+	switch {
+	case restricted:
+		r.fail(reason, err)
+		if ctl != nil {
+			if err := r.reload(ctl); err != nil {
+				r.fail(aiReasonReloadUnverified, err)
+			}
+		}
+	case ctl == nil:
+		r.withoutCodexControl(ctlErr)
+	default:
+		r.activateCodexHook(ctx, ctl)
+	}
+	return matched
+}
+
+// withoutCodexControl leaves the hook as it is: with no daemon to approve and
+// verify it, a new one would sit unapproved in the user's settings.
+func (r *AIAgentReconciler) withoutCodexControl(cause error) {
+	if r.hasHandler() {
+		r.fail(aiReasonReloadUnverified, cause)
+	} else {
+		r.fail(aiReasonUntrustedHook, cause)
+	}
+}
+
+// hasHandler reports whether the user's settings hold this agent's hook.
+func (r *AIAgentReconciler) hasHandler() bool {
+	file, err := r.openFile(r.handlerFile())
+	if err != nil {
+		return false
+	}
+	hooks, err := file.doc.entries(gjson.GetBytes(file.doc.data, "hooks.PreToolUse").Raw)
+	if err != nil {
+		return false
+	}
+	own := r.handlerEdit(true).add
+	if r.state != nil {
+		for _, o := range r.state.Owned {
+			if o.at(file.rel, handlerPath) {
+				own = append(own, o.Added...)
+			}
+		}
+	}
+	return slices.ContainsFunc(hooks, func(h string) bool { return slices.Contains(own, h) })
+}
+
+// activateCodexHook installs the hook and has the daemon that owns the user's
+// chats approve exactly that definition. A definition written here that did not
+// end up approved is taken out again. One that is approved always stays.
+func (r *AIAgentReconciler) activateCodexHook(ctx context.Context, ctl *codexControl) {
+	path := r.handlerFile()
+	before, err := r.openFile(path)
+	if err != nil {
+		r.fail(aiReasonWriteFailed, err)
+		return
+	}
+	stateBefore := *r.state
+	_, command := policyHandler(r.Target, r.Executable)
+	file, wrote, err := r.edit(path, []settingsEdit{r.handlerEdit(true)})
+	if err != nil {
+		r.fail(aiReasonWriteFailed, err)
+		if !wrote {
+			return
+		}
+	}
+	result, err := ctl.activateHook(r.dir, command, path, r.state.ReloadPending, r.recordApproval)
+	if result.reloaded {
+		if err := r.save(func(s *aiAgentState) { s.ReloadPending = false }); err != nil {
+			r.fail(aiReasonWriteFailed, err)
+		}
+	}
+	if err != nil && !result.trusted {
+		// The connection may have died after the approval took effect.
+		if again, aerr := openCodexControl(ctx, r.dir); aerr == nil {
+			hook, _ := again.policyHook(map[string]any{"cwds": []string{r.dir}}, command, path)
+			result.trusted = hook != nil && hook.trusted()
+			again.close()
+		}
+	}
+	current := func(o ownedEdit) bool { return result.hook != nil && o.approves(result.hook) }
+	if result.trusted {
+		if !result.active {
+			r.fail(aiReasonReloadUnverified, err)
+		}
+		// Approvals this agent gave to earlier definitions or positions.
+		if err := r.dropApprovals(func(o ownedEdit) bool { return !current(o) }); err != nil {
+			r.fail(aiReasonWriteFailed, err)
+		}
+	} else {
+		r.fail(aiReasonUntrustedHook, err)
+		if err := r.dropApprovals(current); err != nil {
+			r.fail(aiReasonWriteFailed, err)
+			return
+		}
+		if wrote {
+			if err := file.restore(before); err != nil {
+				r.fail(aiReasonWriteFailed, err)
+			} else if err := r.save(func(s *aiAgentState) { s.Owned, s.CreatedFiles = stateBefore.Owned, stateBefore.CreatedFiles }); err != nil {
+				r.fail(aiReasonWriteFailed, err)
+			}
+		}
+		// The server settings still count for open chats.
+		if err := r.reload(ctl); err != nil {
+			r.fail(aiReasonReloadUnverified, err)
+		}
+	}
+}
+
+// reload makes the daemon load settings edits it has not confirmed yet.
+func (r *AIAgentReconciler) reload(ctl *codexControl) error {
+	if !r.state.ReloadPending {
+		return nil
+	}
+	if err := ctl.reload(nil); err != nil {
+		return err
+	}
+	return r.save(func(s *aiAgentState) { s.ReloadPending = false })
+}
+
+// refreshCodex makes a running daemon drop settings that were taken out. It
+// starts none: without a daemon there is no open chat to refresh.
+func (r *AIAgentReconciler) refreshCodex(ctx context.Context) error {
+	if r.Target != TargetCodex || !codexControlSupported || !r.state.ReloadPending {
+		return nil
+	}
+	if r.dirErr != nil && !r.absent() {
+		return r.dirErr
+	}
+	ctl, err := openCodexControl(ctx, r.dir)
+	if errors.Is(err, errNoCodexDaemon) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("devicepolicy: open Codex chats still use the removed policy: %w", err)
+	}
+	defer ctl.close()
+	return r.reload(ctl)
+}
+
+func (e ownedEdit) approves(h *codexHook) bool {
+	return slices.Equal(e.Path, approvalPath(h.Key)) && e.Written == strconv.Quote(h.CurrentHash)
+}
+
+// recordApproval stores the change Codex is about to make to the user's config
+// when it approves hook, with the approval that was there before.
+func (r *AIAgentReconciler) recordApproval(hook *codexHook) error {
+	file, err := r.openFile(filepath.Join(r.dir, "config.toml"))
+	if err != nil {
+		return err
+	}
+	path := approvalPath(hook.Key)
+	var recorded, rest []ownedEdit
+	for _, o := range r.state.Owned {
+		if o.at(file.rel, path) {
+			recorded = append(recorded, o)
+		}
+		if !o.at(file.rel, path) || !o.approves(hook) {
+			rest = append(rest, o)
+		}
+	}
+	value, err := file.doc.get(path)
+	if err != nil {
+		return err
+	}
+	if value, err = file.doc.base(value, recorded, nil); err != nil {
+		return err
+	}
+	record := ownedEdit{File: file.rel, Path: path, Prior: value, Written: strconv.Quote(hook.CurrentHash),
+		Created: max(createdBy(recorded), file.doc.missing(path))}
+	if !record.valid(r.Target) {
+		return errors.New("devicepolicy: unexpected form of a Codex hook approval")
+	}
+	return r.save(func(s *aiAgentState) {
+		s.Owned = append(rest, record)
+		s.noteCreated(file)
+	})
+}
+
+// dropApprovals reverts the recorded approvals that match.
+func (r *AIAgentReconciler) dropApprovals(match func(ownedEdit) bool) error {
+	drop := func(o ownedEdit) bool { return o.isApproval() && match(o) }
+	if !slices.ContainsFunc(r.state.Owned, drop) {
+		return nil
+	}
+	_, _, err := r.editOwned(filepath.Join(r.dir, "config.toml"), nil, drop)
+	return err
+}
+
+func (s *aiAgentState) noteCreated(file *clientFile) {
+	if !file.existed && !slices.Contains(s.CreatedFiles, file.rel) {
+		s.CreatedFiles = append(slices.Clone(s.CreatedFiles), file.rel)
+	}
+}
+
+// restore puts back the content read before this run's change, unless someone
+// else edited the file since.
+func (c *clientFile) restore(before *clientFile) error {
+	if !before.existed {
+		return c.remove()
+	}
+	c.doc.data = before.source
+	return c.commit()
+}
+
+// errSkippedEdit marks settings whose form does not allow an edit. Every other
+// edit of the file was still made.
+var errSkippedEdit = errors.New("devicepolicy: a client setting could not be changed")
+
+// edit brings one settings file to the wanted edits, reverting this agent's
+// other changes to it. A hook that is not among the edits stays, and so does its
+// approval. Ownership is stored before the file changes, so an interrupted run
+// can still be undone.
+func (r *AIAgentReconciler) edit(path string, edits []settingsEdit) (file *clientFile, wrote bool, err error) {
+	return r.editOwned(path, edits, func(o ownedEdit) bool {
+		return !o.isApproval() && !slices.Equal(o.Path, handlerPath) ||
+			slices.ContainsFunc(edits, func(e settingsEdit) bool { return slices.Equal(e.path, o.Path) })
+	})
+}
+
+func (r *AIAgentReconciler) editOwned(path string, edits []settingsEdit, managed func(ownedEdit) bool) (file *clientFile, wrote bool, err error) {
+	for range 3 {
+		if file, err = r.openFile(path); err != nil {
+			return nil, wrote, err
+		}
+		var owned, rest []ownedEdit
+		for _, o := range r.state.Owned {
+			if o.File == file.rel && managed(o) {
+				owned = append(owned, o)
+			} else {
+				rest = append(rest, o)
+			}
+		}
+		records, skipped := file.update(edits, owned)
+		if skipped != nil {
+			skipped = fmt.Errorf("%w: %w", errSkippedEdit, skipped)
+		}
+		setOwned := func(list ...[]ownedEdit) error {
+			return r.save(func(s *aiAgentState) {
+				s.Owned = slices.Concat(list...)
+				if file.changed() {
+					s.noteCreated(file)
+				}
+			})
+		}
+		// Nothing is left in a file that exists only because of this agent.
+		remove := skipped == nil && file.existed && file.blank() && len(records) == 0 && slices.Contains(r.state.CreatedFiles, file.rel) &&
+			!slices.ContainsFunc(rest, func(o ownedEdit) bool { return o.File == file.rel })
+		if r.Target == TargetCodex && !r.state.ReloadPending && (remove || file.changed()) {
+			if err = r.save(func(s *aiAgentState) { s.ReloadPending = true }); err != nil {
+				return file, wrote, err
+			}
+		}
+		if remove {
+			if err = file.remove(); errors.Is(err, errClientFileChanged) {
+				continue
+			} else if err != nil {
+				return file, wrote, err
+			}
+			return file, true, r.save(func(s *aiAgentState) {
+				s.Owned = rest
+				s.CreatedFiles = slices.DeleteFunc(slices.Clone(s.CreatedFiles), func(f string) bool { return f == file.rel })
+			})
+		}
+		if !file.changed() {
+			return file, wrote, errors.Join(skipped, setOwned(rest, records))
+		}
+		if err = setOwned(rest, owned, records); err != nil {
+			return file, wrote, err
+		}
+		if err = file.commit(); errors.Is(err, errClientFileChanged) {
+			continue
+		} else if err != nil {
+			return file, wrote, err
+		}
+		wrote = true
+		if err = setOwned(rest, records); err != nil {
+			return file, wrote, err
+		}
+		// Read back: applying the same edits to the file must change nothing.
+		if err = file.load(); err != nil {
+			return file, wrote, err
+		}
+		if _, err := file.update(edits, records); (err != nil) != (skipped != nil) || file.changed() {
+			r.fail(aiReasonDrift, err)
+		}
+		return file, wrote, skipped
+	}
+	return file, wrote, err
+}
+
+// sharesLabel reports whether a differently named server that the rules admit
+// has the same label as name.
+func sharesLabel(target string, rules *aiRules, servers []detector.MCPRegistration, name string) bool {
+	other := func(s string) bool {
+		return s != name && mcpLabel(target, s) == mcpLabel(target, name) && rules.admitsServer(target, s)
+	}
+	return slices.ContainsFunc(servers, func(s detector.MCPRegistration) bool { return other(s.Name) }) ||
+		slices.ContainsFunc(rules.Servers, other) || slices.ContainsFunc(rules.Tools, func(g aiToolRules) bool { return other(g.Server) })
+}
+
+// planClaude turns the rules into Claude Code's own settings. A blocked server
+// is denied whether or not it is registered yet.
+func (r *AIAgentReconciler) planClaude(rules *aiRules, inv detector.AgentInventory) (edits []settingsEdit, matched bool) {
+	var blocked, names, permissions []string
+	if rules.Mode == aiModeBlock {
+		blocked = slices.Clone(rules.Servers)
+	}
+	for _, s := range inv.Servers {
+		admitted := rules.admitsServer(r.Target, s.Name)
+		if !admitted && !slices.Contains(blocked, s.Name) {
+			blocked = append(blocked, s.Name)
+		}
+		matched = matched || !admitted || rules.toolRules(r.Target, s.Name) != nil
+	}
+	addDeny := func(server, method string) {
+		if sharesLabel(r.Target, rules, inv.Servers, server) {
+			r.fail(aiReasonAmbiguousName, nil)
+			return
+		}
+		permissions = append(permissions, jsonString("mcp__"+mcpLabel(r.Target, server)+"__"+method))
+	}
+	for _, name := range blocked {
+		if validServerName(r.Target, name) {
+			names = append(names, serverEntry(name))
+		} else {
+			r.fail(aiReasonUnsupportedSource, nil) // no server rule can name it
+		}
+		addDeny(name, "*")
+	}
+	for _, g := range rules.Tools {
+		for _, tool := range g.Names {
+			addDeny(g.Server, mcpLabel(r.Target, tool))
+		}
+	}
+	if !inv.Complete {
+		r.fail(aiReasonUnsupportedSource, nil)
+	}
+	return []settingsEdit{{path: []string{"deniedMcpServers"}, add: names}, {path: []string{"permissions", "deny"}, add: permissions}}, matched
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// planCodex turns the rules into Codex's own server settings. Only a server the
+// user's config fully defines, or one from an installed plugin, has a place for
+// them. labeled lists registrations proven to be alone behind their label.
+func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventory) (edits []settingsEdit, labeled []string, matched bool) {
+	servers, complete := inv.Servers, inv.Complete
+	if !complete {
+		r.fail(aiReasonUnsupportedSource, nil)
+	}
+	type identity struct{ name, plugin string }
+	behind := map[string]map[identity]bool{}
+	for _, s := range servers {
+		label := mcpLabel(r.Target, s.Name)
+		if behind[label] == nil {
+			behind[label] = map[identity]bool{}
+		}
+		behind[label][identity{s.Name, s.Plugin}] = true
+	}
+	for i, s := range servers {
+		label, group := mcpLabel(r.Target, s.Name), rules.toolRules(r.Target, s.Name)
+		admitted := rules.admitsServer(r.Target, s.Name)
+		named := group != nil || containsLabel(r.Target, rules.Servers, s.Name)
+		if named && len(behind[label]) > 1 {
+			r.fail(aiReasonAmbiguousName, nil)
+		}
+		if named && complete && label != s.Name && len(behind[label]) == 1 && !slices.Contains(labeled, s.Name) {
+			labeled = append(labeled, s.Name)
+		} else if rules.Mode == aiModeAllow && admitted && label != s.Name && !complete {
+			r.fail(aiReasonAmbiguousName, nil) // the hook cannot tell it is allowed
+		}
+		if admitted && group == nil {
+			continue
+		}
+		matched = true
+		if slices.Index(servers, s) != i {
+			continue
+		}
+		var path []string
+		switch {
+		case s.UserConfig:
+			path = []string{"mcp_servers", s.Name}
+		case s.Plugin != "":
+			path = []string{"plugins", s.Plugin, "mcp_servers", s.Name}
+		default:
+			r.fail(aiReasonUnsupportedSource, nil)
+			continue
+		}
+		edit := settingsEdit{path: append(path, "enabled"), replace: func(string) (string, error) { return "false", nil }}
+		if admitted {
+			names := make([]string, len(group.Names))
+			for i, n := range group.Names {
+				names[i] = jsonString(n)
+			}
+			if group.Mode == aiModeBlock {
+				edit = settingsEdit{path: append(path, "disabled_tools"), add: names}
+			} else {
+				edit = settingsEdit{path: append(path, "enabled_tools"), replace: func(base string) (string, error) {
+					return onlyTools(base, names)
+				}}
+			}
+		}
+		edits = append(edits, edit)
+	}
+	return edits, labeled, matched
+}
+
+// onlyTools narrows an enabled_tools list to names, or starts one.
+func onlyTools(base string, names []string) (string, error) {
+	if base == "" {
+		return configedit.RawArray(names), nil
+	}
+	have, err := (&settingsDoc{toml: true}).entries(base)
+	if err != nil {
+		return "", err
+	}
+	kept := slices.DeleteFunc(slices.Clone(have), func(n string) bool { return !slices.Contains(names, n) })
+	if len(kept) == len(have) {
+		return base, nil
+	}
+	return configedit.RawArray(kept), nil
+}
+
+// clear removes everything this agent added for the target. With nothing
+// stored there is nothing to do or say.
+func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p, prior *aiPolicy) error {
+	if r.state == nil && !r.hasHandler() || r.state != nil && r.state.Cleared && prior != nil {
+		return nil
+	}
+	// The hook passes from here on, whatever happens to the rest.
+	err := r.accept(signed, p)
+	if err == nil {
+		err = errors.Join(purgeActivity(r.Target), r.cleanup())
+		err = errors.Join(err, r.refreshCodex(ctx))
+	}
+	if err != nil {
+		r.fail(aiReasonWriteFailed, err)
+		return r.report(ctx, aiReasonWriteFailed, "", nil, nil)
+	}
+	reason := aiReasonRemoved
+	if p.Reason == aiClearConsentRevoked {
+		reason = aiClearConsentRevoked
+	}
+	if err := r.report(ctx, reason, "", nil, nil); err != nil {
+		return err
+	}
+	return r.save(func(s *aiAgentState) { s.Cleared, s.Labeled = true, nil })
+}
+
+// cleanup reverts every recorded change and removes the hook, also one whose
+// record was lost.
+func (r *AIAgentReconciler) cleanup() error {
+	files := []string{}
+	add := func(rel string) {
+		if path := filepath.Join(r.home.Path(), rel); !slices.Contains(files, path) {
+			files = append(files, path)
+		}
+	}
+	for _, o := range r.state.Owned {
+		add(o.File)
+	}
+	for _, rel := range r.state.CreatedFiles {
+		add(rel)
+	}
+	if rel, err := filepath.Rel(r.home.Path(), r.handlerFile()); err == nil && filepath.IsLocal(rel) {
+		add(rel)
+	}
+	var errs error
+	for _, path := range files {
+		var edits []settingsEdit
+		if strings.HasSuffix(path, ".json") { // also in a folder the client used before
+			edits = []settingsEdit{r.handlerEdit(false)}
+		}
+		_, _, err := r.editOwned(path, edits, func(ownedEdit) bool { return true })
+		errs = errors.Join(errs, err)
+	}
+	return errs
+}
+
+// RemoveAIAgentPolicy takes this agent's changes out of every client of the
+// current user, for an uninstall. A hook left behind would point at a missing
+// program and block every MCP call. executable is the program the hook runs.
+func RemoveAIAgentPolicy(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, executable string) error {
+	var errs error
+	for _, target := range AIAgentTargets {
+		r := &AIAgentReconciler{Exec: exec, Skipper: skipper, Target: target, Executable: executable}
+		if err := r.open(); err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		if r.state != nil || r.hasHandler() {
+			if r.state == nil {
+				r.state = &aiAgentState{}
+			}
+			err := r.stateErr
+			if err == nil {
+				err = errors.Join(r.cleanup(), purgeActivity(target))
+				err = errors.Join(err, r.refreshCodex(ctx))
+			}
+			if err == nil {
+				err = ClearAppliedState(CategoryAIAgent, target)
+			}
+			errs = errors.Join(errs, err)
+		}
+		_ = r.home.Close()
+	}
+	return errs
+}

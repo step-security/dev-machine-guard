@@ -44,6 +44,8 @@ func (e *UserAwareExecutor) GuardedFiles(roots []string, guard func(string) stri
 var userEnvironmentKeys = []string{
 	"APPDATA",
 	"BUN_CONFIG_REGISTRY",
+	"CLAUDE_CONFIG_DIR",
+	"CODEX_HOME",
 	"COPILOT_HOME",
 	"COPILOT_CACHE_HOME",
 	"XDG_CACHE_HOME",

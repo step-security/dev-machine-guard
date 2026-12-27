@@ -94,6 +94,7 @@ type AppliedTargetState struct {
 	ResolvedPaths   map[string]string `json:"resolved_paths,omitempty"`
 	RegistryHost    string            `json:"registry_host,omitempty"`
 	FetchedAt       time.Time         `json:"fetched_at"`
+	AIAgent         *aiAgentState     `json:"ai_agent,omitempty"`
 }
 
 // cacheMu serializes the read-modify-write of the state file so two in-process
@@ -388,15 +389,7 @@ func readAppliedStateChecked(category, target string) (AppliedTargetState, bool,
 	if target == "" {
 		target = TargetVSCode
 	}
-	f, status, err := readStateFile()
-	if errors.Is(err, errInsecureStateMetadata) {
-		// A busy lock leaves the first read's stateUnreadable in place.
-		err = withStateLock(func() error {
-			var rerr error
-			f, status, rerr = readPreparedStateFile()
-			return rerr
-		})
-	}
+	f, status, err := readRepairedStateFile()
 	if status == stateUnreadable && cacheStateFile != nil {
 		return AppliedTargetState{}, false, err
 	}
@@ -409,6 +402,21 @@ func readAppliedStateChecked(category, target string) (AppliedTargetState, bool,
 	}
 	s, ok := cat.Targets[target]
 	return s, ok, nil
+}
+
+// readRepairedStateFile reads the state file, first repairing legacy permissions
+// where that is what stops the read. Callers hold cacheMu.
+func readRepairedStateFile() (AppliedStateFile, readStatus, error) {
+	f, status, err := readStateFile()
+	if errors.Is(err, errInsecureStateMetadata) {
+		// A busy lock leaves the first read's stateUnreadable in place.
+		err = withStateLock(func() error {
+			var rerr error
+			f, status, rerr = readPreparedStateFile()
+			return rerr
+		})
+	}
+	return f, status, err
 }
 
 // warnStateRead reports a swallowed read failure. Callers hold cacheMu.

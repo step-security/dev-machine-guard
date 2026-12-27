@@ -137,10 +137,7 @@ type codexAdapter struct {
 // no home on this machine.
 func (s *pluginScan) detectCodex() *model.AgentPluginContext {
 	homeEnv := s.d.exec.Getenv("CODEX_HOME")
-	codexHome := filepath.Join(s.home, ".codex")
-	if homeEnv != "" {
-		codexHome = filepath.Clean(homeEnv)
-	}
+	codexHome := codexConfigDir(s.d.exec, s.home)
 	pluginRoot := filepath.Join(codexHome, "plugins")
 	if state, _, _ := s.stat(s.guarded(codexHome), codexHome); state != fileDir {
 		if state != fileAbsent || homeEnv != "" {
