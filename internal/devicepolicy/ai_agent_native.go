@@ -481,20 +481,23 @@ func (c *clientFile) remove() error {
 func policyHandler(target, exe string) (group, command string) {
 	handler := map[string]any{"type": "command", "timeout": policyHookTimeout, "onFailure": "block"}
 	if command = exe; target == TargetClaudeCode {
-		handler["args"] = []string{PolicyHookVerb, target}
+		handler["args"] = hookArgs(target)
 	} else {
 		// Codex runs the command through a shell.
-		command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "' " + PolicyHookVerb + " " + target
+		command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "' " + strings.Join(hookArgs(target), " ")
 	}
 	handler["command"] = command
 	b, _ := json.Marshal(map[string]any{"matcher": policyHookMatcher, "hooks": []any{handler}})
 	return string(b), command
 }
 
-// PolicyHookVerb is the hidden command that client hooks run.
-const PolicyHookVerb = "_policy-hook"
+// HookVerb is the hidden entry point for client callbacks.
+const HookVerb = "_hook"
+
+func hookArgs(target string) []string { return []string{HookVerb, target, policyHookEvent} }
 
 const (
+	policyHookEvent   = "PreToolUse"
 	policyHookMatcher = "^mcp__.*"
 	policyHookTimeout = 5
 )
@@ -504,7 +507,7 @@ const (
 func isPolicyHandler(target, group string) bool {
 	exe := gjson.Get(group, "hooks.0.command").String()
 	if target == TargetCodex {
-		exe = strings.TrimSuffix(strings.TrimPrefix(exe, "'"), "' "+PolicyHookVerb+" "+target)
+		exe = strings.TrimSuffix(strings.TrimPrefix(exe, "'"), "' "+strings.Join(hookArgs(target), " "))
 		exe = strings.ReplaceAll(exe, `'\''`, "'")
 	}
 	own, _ := policyHandler(target, exe)
@@ -523,7 +526,7 @@ func (e ownedEdit) isApproval() bool {
 	return len(e.Path) == 4 && slices.Equal(e.Path, approvalPath(e.Path[2]))
 }
 
-var handlerPath = []string{"hooks", "PreToolUse"}
+var handlerPath = []string{"hooks", policyHookEvent}
 
 // handlerEdit adds group, this agent's current hook entry, or takes it out. Other
 // entries are this agent's only when its record lists them.

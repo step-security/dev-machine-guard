@@ -9,7 +9,7 @@ Commands:
   uninstall            Remove scheduled scanning (enterprise)
   send-telemetry       Upload scan results to the StepSecurity dashboard (enterprise)
   identity             Show the device identity this machine reports under (--json for one object)
-  hooks                Install/uninstall AI coding agent hooks (run 'BINARY hooks --help')
+  hooks                Manage AI agent policy hooks (run 'BINARY hooks --help')
 
 Output formats (community mode, mutually exclusive):
   --pretty             Pretty terminal output (default)

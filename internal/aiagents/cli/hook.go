@@ -1,12 +1,5 @@
-// Package cli houses entry points for the AI-agent hooks domain:
-// `hooks install`, `hooks uninstall`, and the hidden `_hook` runtime.
-//
-// The runtime entry point intentionally lives outside internal/cli so the
-// hot path can bypass cli.Parse and logger construction — agents invoke
-// `_hook` on every event and a non-zero exit is treated as a hook
-// failure / block. RunHook calls config.Load itself for the upload gate;
-// the bypass is everything else in main's startup path. Fail-open is a
-// hard contract enforced here.
+// Package cli contains the executable resolver and optional activity
+// recorder. Policy commands use devicepolicy and never invoke the recorder.
 package cli
 
 import (
@@ -25,9 +18,9 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
-// RunHook is the hidden `_hook <agent> <event>` entry point.
+// RunHook processes an activity event for the standalone recorder.
 //
-// Contract (enforced by hook_test.go and main_test.go):
+// Contract (enforced by hook_test.go):
 //   - returns 0 on every code path, including malformed args, unknown agents,
 //     unparseable stdin, and internal panics
 //   - writes nothing to stdout unless emitting a valid agent-allow response

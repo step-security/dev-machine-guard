@@ -39,7 +39,7 @@ const (
 
 var aiReasonOrder = []string{
 	aiReasonWriteFailed, aiReasonManagedConflict, aiReasonUnsupportedClient, aiReasonUntrustedHook,
-	aiReasonReloadUnverified, aiReasonAmbiguousName, aiReasonUnsupportedSource, aiReasonDrift,
+	aiReasonAmbiguousName, aiReasonUnsupportedSource, aiReasonDrift, aiReasonReloadUnverified,
 }
 
 var aiReasonState = map[string]string{
@@ -161,43 +161,65 @@ func (r *AIAgentReconciler) handlerFile() string {
 	return filepath.Join(r.dir, "settings.json")
 }
 
+// HookAction distinguishes a scheduled sync from an explicit operator request.
+type HookAction uint8
+
+const (
+	SyncHooks HookAction = iota
+	InstallHooks
+	UninstallHooks
+)
+
 // Reconcile fetches the policy, applies or removes it, and reports the result.
-// Without an authenticated directive it changes nothing.
-func (r *AIAgentReconciler) Reconcile(ctx context.Context) error {
+// Without an authenticated directive it changes nothing. An explicit
+// uninstall cannot remove an assigned policy.
+func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (string, error) {
 	if err := r.open(); err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = r.home.Close() }()
 	version := ""
 	if r.absent() && r.state == nil {
 		installed := false
 		if version, installed = r.version(ctx); !installed {
-			return nil // this user does not have the client
+			return "client not installed", nil
 		}
 	}
 	ep, err := r.Fetcher.Fetch(ctx, r.CustomerID, r.DeviceID, CategoryAIAgent, r.Target)
-	if err != nil || !ep.present() {
-		return err
+	if err != nil {
+		return "", err
+	}
+	if !ep.present() {
+		if action != SyncHooks && r.state != nil && !r.state.Cleared {
+			return "", errors.New("no signed update, keeping the current policy")
+		}
+		return "no signed update received, no changes made", nil
 	}
 	prior := r.state.policyFor(r.account, r.Target)
 	signed, p, err := openAIPolicy(ep.Policy)
 	if err != nil || !r.addressed(ep, p) {
-		r.warnf("ignored a policy that is not validly signed for this user and client")
-		if prior == nil || prior.Clear {
-			return nil // nothing verified to report it against
+		if prior != nil && !prior.Clear {
+			if err := r.report(ctx, aiReasonInvalidPolicy, prior.Hash, prior, nil); err != nil {
+				return "", err
+			}
 		}
-		return r.report(ctx, aiReasonInvalidPolicy, prior.Hash, prior, nil)
+		return "", errAIPolicyInvalid
 	}
 	if prior != nil && p.IssuedAt < prior.IssuedAt {
-		r.warnf("ignored a policy older than the one in use")
-		return nil
+		return "", errors.New("ignored a policy older than the one in use")
 	}
 	if p.Clear {
-		return r.clear(ctx, signed, p, prior)
+		if err := r.clear(ctx, signed, p, prior); err != nil {
+			return "", err
+		}
+		return "no policy required", nil
+	}
+	if action == UninstallHooks {
+		return "", errors.New("your organization still requires this hook. Remove the policy assignment first")
 	}
 	if err := r.accept(signed, p); err != nil {
 		r.fail(aiReasonWriteFailed, err)
-		return r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil)
+		return "", errors.Join(err, r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil))
 	}
 	counts := r.counts(p, prior)
 	if version == "" {
@@ -214,7 +236,14 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context) error {
 			break
 		}
 	}
-	return r.report(ctx, reason, p.Hash, p, counts)
+	err = r.report(ctx, reason, p.Hash, p, counts)
+	if reason == aiReasonReloadUnverified {
+		return "settings saved, hooks not yet verified in running sessions", err
+	}
+	if action == InstallHooks && aiReasonState[reason] != StateCompliant {
+		return "", errors.Join(fmt.Errorf("policy not verified (%s)", reason), err)
+	}
+	return reason, err
 }
 
 // version returns the client's version, "" when unknown, and whether its CLI is
@@ -271,7 +300,7 @@ func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
 // are unavailable.
 func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
 	if p.Rules.Reporting != aiReportingCounts {
-		if err := purgeActivity(r.Target); err != nil {
+		if err := purgeActivity(r.Target, false); err != nil {
 			r.warnf("could not remove decision totals: %v", err)
 		}
 		return nil
@@ -827,12 +856,12 @@ func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p,
 	// The hook passes from here on, whatever happens to the rest.
 	err := r.accept(signed, p)
 	if err == nil {
-		err = errors.Join(purgeActivity(r.Target), r.cleanup())
+		err = errors.Join(purgeActivity(r.Target, false), r.cleanup())
 		err = errors.Join(err, r.refreshCodex(ctx))
 	}
 	if err != nil {
 		r.fail(aiReasonWriteFailed, err)
-		return r.report(ctx, aiReasonWriteFailed, "", nil, nil)
+		return errors.Join(err, r.report(ctx, aiReasonWriteFailed, "", nil, nil))
 	}
 	reason := aiReasonRemoved
 	if p.Reason == aiClearConsentRevoked {
@@ -891,7 +920,7 @@ func RemoveAIAgentPolicy(ctx context.Context, exec executor.Executor, skipper *t
 			}
 			err := r.stateErr
 			if err == nil {
-				err = errors.Join(r.cleanup(), purgeActivity(target))
+				err = errors.Join(r.cleanup(), purgeActivity(target, true))
 				err = errors.Join(err, r.refreshCodex(ctx))
 			}
 			if err == nil {

@@ -1,6 +1,7 @@
 package devicepolicy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,7 +19,9 @@ const (
 	maxActivityFile = 64 << 10
 	// maxActivityCount is the largest integer a JSON number holds exactly.
 	maxActivityCount = 1<<53 - 1
-	// activityLockWait stays far below the hook's own timeout.
+	// Only the hook is on the client's critical path. Leave scheduled
+	// reporting and consent revocation time to wait for other writers.
+	hookCountWait    = 25 * time.Millisecond
 	activityLockWait = time.Second
 
 	activityFilename = "agent-activity.json"
@@ -42,19 +45,33 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 			code = deny()
 		}
 	}()
+	if len(args) != 2 || (args[0] != TargetClaudeCode && args[0] != TargetCodex) {
+		return deny()
+	}
+	if args[1] != policyHookEvent {
+		return 0
+	}
 	data, err := io.ReadAll(io.LimitReader(stdin, maxHookInput+1))
-	if err != nil || len(data) > maxHookInput || len(args) != 1 {
+	if err != nil || len(data) > maxHookInput {
 		return deny()
 	}
 	call, ok := parseHookCall(data)
-	if !ok || call.event == "" || call.event == "PreToolUse" && call.tool == "" {
+	if !ok || call.event != args[1] || call.tool == "" {
 		return deny()
 	}
-	if call.event != "PreToolUse" || !strings.HasPrefix(call.tool, "mcp__") {
+	if !strings.HasPrefix(call.tool, "mcp__") {
 		return 0
 	}
 	target := args[0]
-	state, policy := storedPolicy(target)
+	path := CachePath()
+	if path == "" {
+		return deny()
+	}
+	snapshot, err := readSharedFile(path, maxHookState)
+	if err != nil {
+		return deny()
+	}
+	state, policy := storedPolicy(target, snapshot)
 	if policy == nil {
 		return deny()
 	}
@@ -67,7 +84,7 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 	}
 	passed := ok && policy.Rules.admits(target, server, tool)
 	if policy.Rules.Reporting == aiReportingCounts {
-		_ = countDecision(target, policy.GrantID, passed)
+		_ = countDecision(target, policy.GrantID, passed, snapshot)
 	}
 	if !passed {
 		return deny()
@@ -146,17 +163,9 @@ func (s *aiAgentState) registeredName(label string) string {
 	return label
 }
 
-// storedPolicy loads and re-verifies the last accepted policy for this account,
+// storedPolicy verifies the last accepted policy for this account,
 // nil when there is none that can be trusted.
-func storedPolicy(target string) (*aiAgentState, *aiPolicy) {
-	path := CachePath()
-	if path == "" {
-		return nil, nil
-	}
-	data, err := readSharedFile(path, maxHookState)
-	if err != nil {
-		return nil, nil
-	}
+func storedPolicy(target string, data []byte) (*aiAgentState, *aiPolicy) {
 	var file AppliedStateFile
 	if json.Unmarshal(data, &file) != nil || file.SchemaVersion > CacheSchemaVersion {
 		return nil, nil
@@ -210,7 +219,7 @@ type activityCount struct {
 // updateActivity runs fn on the totals under their own short lock and replaces
 // the file when fn reports a change. lost is true when the file was there but
 // unusable, so earlier decisions may be missing.
-func updateActivity(fn func(f *activityFile, lost bool) (changed bool)) error {
+func updateActivity(wait time.Duration, fn func(f *activityFile, lost bool) (changed bool)) error {
 	dir, err := aiStateFolder()
 	if err != nil {
 		return err
@@ -222,7 +231,7 @@ func updateActivity(fn func(f *activityFile, lost bool) (changed bool)) error {
 		if err != nil {
 			return err
 		}
-		release, err := lockOrSkip(waitForStateLock(lock, path, activityLockWait))
+		release, err := lockOrSkip(waitForStateLock(lock, path, wait))
 		if err != nil {
 			return err
 		}
@@ -270,13 +279,24 @@ func validTotal(v gjson.Result) bool {
 	return v.Type == gjson.Number && v.Int() >= 0 && v.Int() <= maxActivityCount
 }
 
-// countDecision adds one decision to the current grant's totals. The grant is
-// read again under the lock, so a call that started before a removal cannot
-// bring the removed totals back.
-func countDecision(target, grant string, passed bool) error {
-	return updateActivity(func(f *activityFile, _ bool) bool {
-		_, p := storedPolicy(target)
-		if p == nil || p.Clear || p.GrantID != grant || p.Rules.Reporting != aiReportingCounts {
+// reportingAllowed runs under the activity lock. A hook can reuse the
+// exact bytes it verified in this process. A scheduled or manual update
+// can race with revocation too, so it checks the grant before writing.
+func reportingAllowed(target, grant string, verified []byte) bool {
+	current, err := readSharedFile(CachePath(), maxHookState)
+	if err != nil {
+		return false
+	}
+	if verified != nil && bytes.Equal(current, verified) {
+		return true
+	}
+	_, p := storedPolicy(target, current)
+	return p != nil && !p.Clear && p.GrantID == grant && p.Rules.Reporting == aiReportingCounts
+}
+
+func countDecision(target, grant string, passed bool, snapshot []byte) error {
+	return updateActivity(hookCountWait, func(f *activityFile, _ bool) bool {
+		if !reportingAllowed(target, grant, snapshot) {
 			return false
 		}
 		c := f.Targets[target]
@@ -300,38 +320,50 @@ func countDecision(target, grant string, passed bool) error {
 // activityCounts returns the totals for a grant, starting them when the grant
 // is new. Totals that should exist and do not are restarted as incomplete.
 func activityCounts(target, grant string, newGrant bool) (*AIAgentCounts, error) {
-	var out AIAgentCounts
-	err := updateActivity(func(f *activityFile, lost bool) bool {
+	var out *AIAgentCounts
+	err := updateActivity(activityLockWait, func(f *activityFile, lost bool) bool {
+		if !reportingAllowed(target, grant, nil) {
+			return false
+		}
 		c := f.Targets[target]
 		known := c != nil && c.GrantID == grant
 		if !known {
 			c = &activityCount{GrantID: grant, AIAgentCounts: AIAgentCounts{Incomplete: lost || !newGrant}}
 			f.Targets[target] = c
 		}
-		out = c.AIAgentCounts
+		out = &c.AIAgentCounts
 		return !known
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out, nil
 }
 
 // purgeActivity drops a client's totals, and the file with the last of them.
-func purgeActivity(target string) error {
+func purgeActivity(target string, uninstall bool) error {
 	statePath := CachePath()
 	if statePath == "" {
 		return errNoHomeDir
 	}
 	path := filepath.Join(filepath.Dir(statePath), activityFilename)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return nil
+	// The first writer creates the lock before checking consent. If it
+	// exists, wait even when the writer hasn't published its totals yet.
+	if _, err := os.Lstat(path + stateLockSuffix); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 	}
-	return updateActivity(func(f *activityFile, lost bool) bool {
-		_, known := f.Targets[target]
+	return updateActivity(activityLockWait, func(f *activityFile, lost bool) bool {
+		c, known := f.Targets[target]
+		// A later run may have already started a new grant.
+		if !uninstall && known && reportingAllowed(target, c.GrantID, nil) {
+			return false
+		}
 		delete(f.Targets, target)
 		if len(f.Targets) == 0 {
-			return os.Remove(path) != nil
+			err := os.Remove(path)
+			return err != nil && !errors.Is(err, os.ErrNotExist)
 		}
 		return known || lost
 	})

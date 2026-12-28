@@ -10,7 +10,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
-// RunUninstall is the entry point for `hooks uninstall`.
+// RunUninstall uninstalls the optional activity recorder.
 //
 // agent is the --agent flag value; "" means "every detected agent".
 // stdout/stderr are wired from os.Stdout/os.Stderr by main.

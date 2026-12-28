@@ -15,7 +15,6 @@ import (
 	aiagentscli "github.com/step-security/dev-machine-guard/internal/aiagents/cli"
 	"github.com/step-security/dev-machine-guard/internal/aiagents/ingest"
 	"github.com/step-security/dev-machine-guard/internal/aiagents/redact"
-	"github.com/step-security/dev-machine-guard/internal/aiagents/state"
 	"github.com/step-security/dev-machine-guard/internal/buildinfo"
 	"github.com/step-security/dev-machine-guard/internal/cli"
 	"github.com/step-security/dev-machine-guard/internal/config"
@@ -52,12 +51,6 @@ func auditSkipper(exec executor.Executor, cfg *cli.Config) *tcc.Skipper {
 	return tcc.ForRun(executor.ResolveHome(exec), cfg.IncludeTCCProtected, cfg.IncludeNetworkVolumes)
 }
 
-// hookReconcileTimeout caps the entire reconcile step (fetch + cache
-// write + install/uninstall). Generous because install can chown a
-// handful of files under root; the actual GET cost is bounded by
-// state.DefaultFetchTimeout.
-const hookReconcileTimeout = 30 * time.Second
-
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "container" {
 		if err := containerlife.Run(os.Args[2:]); err != nil {
@@ -67,27 +60,9 @@ func main() {
 		return
 	}
 
-	// Hook hot path. Agents invoke `_hook` on every event and any non-zero
-	// exit is treated as a hook failure / block — so we MUST exit 0 even on
-	// malformed args. Skip every line below this branch (CLI parsing,
-	// executor construction, logger setup) to keep the runtime budget
-	// realistic; the 15s hook cap has to absorb identity probes and a 5s
-	// upload, every millisecond here is dead weight. RunHook owns its own
-	// minimal config.Load (just enough for the upload gate) so this branch
-	// stays free of the rest of main's setup work.
-	if len(os.Args) >= 2 && os.Args[1] == "_hook" {
-		// Gated: silently no-op so any pre-existing hook entry that points
-		// at this binary stays harmless until the feature ships. Override
-		// flows in via STEPSECURITY_OVERRIDE_GATE since Parse hasn't run.
-		if !featuregate.IsEnabled(featuregate.FeatureAIAgentHooks) {
-			os.Exit(0)
-		}
-		os.Exit(aiagentscli.RunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2:]))
-	}
-
-	// The policy hook decides from the stored signed policy alone, so it needs
-	// no config and no feature gate: an installed hook always enforces.
-	if len(os.Args) >= 2 && os.Args[1] == devicepolicy.PolicyHookVerb {
+	// The client starts a fresh process for each matching call. Decide
+	// locally before configuration, logging, inventory or any upload.
+	if len(os.Args) >= 2 && os.Args[1] == devicepolicy.HookVerb {
 		os.Exit(devicepolicy.RunPolicyHook(os.Stdin, os.Stdout, os.Args[2:]))
 	}
 
@@ -364,27 +339,16 @@ func main() {
 		// Server-driven run gate: exit 0 quietly when the backend says this
 		// invocation isn't due (or another instance is mid-scan). Sits before
 		// the watchdog and telemetry.Run so a skipped wakeup posts no beacon,
-		// creates no run-status row, and also skips the post-run hook
-		// reconcile + policy enforce below. Bypass: --force-scan.
+		// creates no run-status row, and skips policy enforcement. Bypass: --force-scan.
 		if gateSkipsRun(exec, log, cfg) {
 			return
 		}
 		armExecutionWatchdog(telemetry.ExecutionDeadline(config.MaxExecutionDuration), log)
 		telemetryErr := telemetry.Run(exec, log, cfg)
 		targetExec, restoreTarget, targetOK := resolveDevicePolicyTarget(exec, log)
-		// Package-config enforcement runs on every cycle, even one where telemetry
-		// failed, so an emergency unassignment/offboarding directive is never
-		// blocked by a telemetry outage — hence before the error-exit below.
+		// A failed inventory upload must not delay policy changes or removal.
 		if targetOK {
 			runPackageConfigEnforce(targetExec, log, cfg)
-		}
-		if telemetryErr == nil {
-			runHookStateReconcile(exec, log, cfg)
-		}
-		if targetOK {
-			// Also when telemetry failed, and after the observer hooks settle:
-			// they share the client's hook list, and a hook's approval depends
-			// on its position there.
 			runAIAgentPolicyEnforce(targetExec, log, cfg)
 		}
 		if telemetryErr != nil {
@@ -450,7 +414,6 @@ func main() {
 				log.Warn("could not trigger initial scan (%v) — the scheduled task will fire on its next interval", err)
 			}
 			startFirewallSoon(exec, log)
-			runHookStateReconcile(exec, log, cfg)
 			return
 		}
 
@@ -461,7 +424,6 @@ func main() {
 		// lock. Mirrors the Windows-SYSTEM path above; the launchd-triggered
 		// scan's output lands in agent.log.
 		if runtime.GOOS == model.PlatformDarwin {
-			runHookStateReconcile(exec, log, cfg)
 			return
 		}
 
@@ -510,9 +472,6 @@ func main() {
 			// to surface real misconfigurations during interactive use.
 			log.Warn("initial telemetry failed (%v) — the scheduled task will retry on its next firing", telemetryErr)
 			telemetryErr = nil
-		}
-		if telemetryErr == nil {
-			runHookStateReconcile(exec, log, cfg)
 		}
 		if runtime.GOOS != model.PlatformWindows && targetOK {
 			runAIAgentPolicyEnforce(targetExec, log, cfg)
@@ -577,19 +536,11 @@ func main() {
 			release()
 		}
 
-	case "hooks install":
-		if !featuregate.IsEnabled(featuregate.FeatureAIAgentHooks) {
-			fmt.Fprintln(os.Stderr, featuregate.UnavailableMessage("hooks install"))
+	case "hooks install", "hooks uninstall":
+		if !runAIAgentPolicyEnforce(exec, log, cfg) {
+			_ = capture.Stop()
 			os.Exit(1)
 		}
-		os.Exit(aiagentscli.RunInstall(context.Background(), exec, cfg.HooksAgent, os.Stdout, os.Stderr))
-
-	case "hooks uninstall":
-		if !featuregate.IsEnabled(featuregate.FeatureAIAgentHooks) {
-			fmt.Fprintln(os.Stderr, featuregate.UnavailableMessage("hooks uninstall"))
-			os.Exit(1)
-		}
-		os.Exit(aiagentscli.RunUninstall(context.Background(), exec, cfg.HooksAgent, os.Stdout, os.Stderr))
 
 	default:
 		// --npmrc and --pipconfig: focused, verbose pretty audits that
@@ -821,10 +772,6 @@ func findLegacyLeftovers(legacy string) []string {
 	return found
 }
 
-// runHookStateReconcile polls agent-api for the desired AI-agent hook
-// state and reconciles local hook installation to match. Silent no-op
-// in community mode (enterprise config missing) — the existing scan
-// path stays unaffected. Failures are logged but never crash main.
 // gateSkipsRun consults the server-driven run gate. True means this
 // invocation must exit 0 without scanning — the backend says the device isn't
 // due yet, or another instance is already mid-scan. One Progress line is the
@@ -1041,48 +988,6 @@ func retireDevicesOnUninstall(exec executor.Executor, log *progress.Logger, ids 
 	}
 }
 
-func runHookStateReconcile(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
-	if !featuregate.IsEnabled(featuregate.FeatureAIAgentHooks) {
-		log.Debug("hook-state reconcile: skipped (feature gated)")
-		return
-	}
-	cfg, ok := ingest.Snapshot()
-	if !ok {
-		log.Debug("hook-state reconcile: skipped (no enterprise config)")
-		return
-	}
-	fetcher, ok := state.NewHTTPFetcher(cfg, nil)
-	if !ok {
-		log.Debug("hook-state reconcile: skipped (fetcher init refused config)")
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), hookReconcileTimeout)
-	defer cancel()
-
-	dev := device.Gather(ctx, exec)
-	deviceID := device.IDForGuest(dev, runCfg.WSLHostSerial, runCfg.WSLDistroID)
-	if deviceID == "" || deviceID == "unknown" {
-		log.Warn("hook-state reconcile: device identity unresolved; skipping")
-		return
-	}
-
-	r := &state.Reconciler{
-		Exec:        exec,
-		Fetcher:     fetcher,
-		CustomerID:  cfg.CustomerID,
-		DeviceID:    deviceID,
-		Stdout:      os.Stdout,
-		Stderr:      os.Stderr,
-		InstallFn:   aiagentscli.RunInstall,
-		UninstallFn: aiagentscli.RunUninstall,
-	}
-	if err := r.Reconcile(ctx); err != nil {
-		log.Warn("hook-state reconcile: %v", err)
-		aiagentscli.AppendError("reconcile", "reconcile_failed", err.Error(), "")
-	}
-}
-
 // devicePolicyEnforceTimeout caps the entire IDE-extension enforcement step (fetch +
 // managed-policy probe + settings.json write/readback + compliance report).
 // The two network calls are each bounded by devicepolicy.DefaultHTTPTimeout; the
@@ -1168,37 +1073,50 @@ func runIDEExtensionEnforce(exec executor.Executor, log *progress.Logger, runCfg
 // runAIAgentPolicyEnforce converges Claude Code and Codex to the signed MCP
 // policy of the signed-in user. It runs only as that user: root, SYSTEM and
 // service accounts never install a hook or fetch for a guessed identity.
-// Failures never crash main.
-func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
+// Only an explicit hooks command uses the return value as its exit status.
+func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) bool {
+	action := devicepolicy.SyncHooks
+	switch runCfg.Command {
+	case "hooks install":
+		action = devicepolicy.InstallHooks
+	case "hooks uninstall":
+		action = devicepolicy.UninstallHooks
+	}
+	manual := action != devicepolicy.SyncHooks
+	skip, problem := log.Debug, log.Warn
+	if manual {
+		skip = progress.NewLogger(progress.LevelError).Error
+		problem = skip
+	}
 	if !featuregate.IsEnabled(featuregate.FeatureDevicePolicy) || !devicepolicy.AIAgentPolicyAvailable() {
-		log.Debug("ai-agent policy: skipped (not available in this build)")
-		return
+		skip("ai-agent policy: this build cannot verify AI agent policies")
+		return false
 	}
 	cfg, ok := ingest.Snapshot()
 	if !ok {
-		log.Debug("ai-agent policy: skipped (no enterprise config)")
-		return
+		skip("ai-agent policy: enterprise enrollment is required")
+		return false
 	}
 	if runtime.GOOS == model.PlatformWindows {
 		// An uninstall there runs elevated and cannot take the hook out of a
 		// user's settings, and a hook without its program blocks every MCP call.
-		log.Debug("ai-agent policy: skipped (not supported on Windows)")
-		return
+		skip("ai-agent policy: hook setup is unavailable on Windows")
+		return false
 	}
 	if exec.IsRoot() {
-		log.Debug("ai-agent policy: skipped (user_context_required: running elevated)")
-		return
+		skip("ai-agent policy: run as the signed-in user without elevation")
+		return false
 	}
 	fetcher, fetchOK := devicepolicy.NewHTTPFetcher(cfg, nil)
 	reporter, reportOK := devicepolicy.NewHTTPReporter(cfg, nil)
 	if !fetchOK || !reportOK {
-		log.Debug("ai-agent policy: skipped (client init refused config)")
-		return
+		skip("ai-agent policy: invalid enterprise configuration")
+		return false
 	}
 	executable, err := aiagentscli.Resolve()
 	if err != nil {
-		log.Warn("ai-agent policy: %s", redact.String(err.Error()))
-		return
+		problem("ai-agent policy: %s", redact.String(err.Error()))
+		return false
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
@@ -1206,16 +1124,20 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 	cancel()
 	deviceID := device.IDForGuest(dev, runCfg.WSLHostSerial, runCfg.WSLDistroID)
 	if deviceID == "" || deviceID == "unknown" {
-		log.Warn("ai-agent policy: device identity unresolved; skipping")
-		return
+		problem("ai-agent policy: device identity unresolved")
+		return false
 	}
 	if dev.UserToken == "" {
-		log.Debug("ai-agent policy: skipped (user_context_required: no signed-in user)")
-		return
+		skip("ai-agent policy: no signed-in user detected")
+		return false
 	}
 
 	skipper := auditSkipper(exec, runCfg)
+	success := true
 	for _, target := range devicepolicy.AIAgentTargets {
+		if runCfg.HooksAgent != "" && target != runCfg.HooksAgent {
+			continue
+		}
 		r := &devicepolicy.AIAgentReconciler{
 			Exec:       exec,
 			Skipper:    skipper,
@@ -1231,11 +1153,17 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 			Warnf:      log.Warn,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), devicePolicyEnforceTimeout)
-		if err := r.Reconcile(ctx); err != nil {
-			log.Warn("ai-agent policy: target=%s %s", target, redact.String(err.Error()))
-		}
+		result, err := r.Reconcile(ctx, action)
 		cancel()
+		if manual && result != "" {
+			fmt.Printf("%s: %s\n", target, result)
+		}
+		if err != nil {
+			problem("ai-agent policy: target=%s %s", target, redact.String(err.Error()))
+			success = false
+		}
 	}
+	return success
 }
 
 // removeAIAgentPolicy takes the MCP policy out of the user's AI clients on

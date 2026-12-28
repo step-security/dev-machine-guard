@@ -4,9 +4,7 @@
 // allowlist below.
 //
 // Bypass for internal dogfooding: pass --override-gate on the CLI or set
-// STEPSECURITY_OVERRIDE_GATE=1 in the environment. The env-var form is
-// the only way to flip the gate before cli.Parse runs, which the _hook
-// hot path relies on (main returns before Parse for that subcommand).
+// STEPSECURITY_OVERRIDE_GATE=1 in the environment.
 package featuregate
 
 import (
@@ -17,7 +15,6 @@ import (
 type Feature string
 
 const (
-	FeatureAIAgentHooks    Feature = "ai-agent-hooks"
 	FeatureNPMRCAudit      Feature = "npmrc-audit"
 	FeaturePipConfigAudit  Feature = "pipconfig-audit"
 	FeaturePnpmConfigAudit Feature = "pnpm-config-audit"
@@ -30,7 +27,6 @@ const (
 // enabled lists features safe to ship today. Uncomment a line once its
 // backend support has merged.
 var enabled = map[Feature]bool{
-	// FeatureAIAgentHooks:    true,
 	FeatureNPMRCAudit:      true,
 	FeaturePipConfigAudit:  true,
 	FeaturePnpmConfigAudit: true,
