@@ -221,6 +221,9 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 		r.fail(aiReasonWriteFailed, err)
 		return "", errors.Join(err, r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil))
 	}
+	if warning := r.state.ownershipWarning(); warning != nil {
+		r.warnf("%v", warning)
+	}
 	counts := r.counts(p, prior)
 	if version == "" {
 		version, _ = r.version(ctx)
@@ -265,8 +268,9 @@ func (r *AIAgentReconciler) accept(signed aiSignedPolicy, p *aiPolicy) error {
 		r.warnf("%v", r.stateErr)
 		return r.stateErr
 	}
+	lost := r.state == nil && r.hasHandler()
 	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
-		next := &aiAgentState{}
+		next := &aiAgentState{OwnershipLost: lost}
 		if cur != nil {
 			*next = *cur
 		}
@@ -894,11 +898,14 @@ func onlyTools(base string, names []string) (string, error) {
 	return configedit.RawArray(kept), nil
 }
 
-// clear removes everything this agent added for the target. With nothing
-// stored there is nothing to do or say.
+// clear removes the recorded edits and our exact hook. A missing record
+// prevents us from confirming that all native restrictions were restored.
 func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p, prior *aiPolicy) error {
-	if r.state == nil && !r.hasHandler() || r.state != nil && r.state.Cleared && prior != nil {
+	if r.state == nil && !r.hasHandler() {
 		return nil
+	}
+	if r.state != nil && r.state.Cleared && prior != nil {
+		return r.state.ownershipWarning()
 	}
 	// The hook passes from here on, whatever happens to the rest.
 	err := r.accept(signed, p)
@@ -911,13 +918,23 @@ func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p,
 		return errors.Join(err, r.report(ctx, aiReasonWriteFailed, "", nil, nil))
 	}
 	reason := aiReasonRemoved
-	if p.Reason == aiClearConsentRevoked {
+	if r.state.OwnershipLost {
+		reason = aiReasonWriteFailed
+	} else if p.Reason == aiClearConsentRevoked {
 		reason = aiClearConsentRevoked
 	}
 	if err := r.report(ctx, reason, "", nil, nil); err != nil {
 		return err
 	}
-	return r.save(func(s *aiAgentState) { s.Cleared, s.Labeled = true, nil })
+	err = r.save(func(s *aiAgentState) { s.Cleared, s.Labeled = true, nil })
+	return errors.Join(err, r.state.ownershipWarning())
+}
+
+func (s *aiAgentState) ownershipWarning() error {
+	if s.OwnershipLost {
+		return errors.New("the record of earlier changes is missing. Review the client's native MCP settings before confirming removal")
+	}
+	return nil
 }
 
 // cleanup reverts every recorded change and removes the hook, also one whose
@@ -963,7 +980,7 @@ func RemoveAIAgentPolicy(ctx context.Context, exec executor.Executor, skipper *t
 		}
 		if r.state != nil || r.hasHandler() {
 			if r.state == nil {
-				r.state = &aiAgentState{}
+				r.state = &aiAgentState{OwnershipLost: true}
 			}
 			err := r.stateErr
 			if err == nil {
@@ -973,7 +990,7 @@ func RemoveAIAgentPolicy(ctx context.Context, exec executor.Executor, skipper *t
 			if err == nil {
 				err = ClearAppliedState(CategoryAIAgent, target)
 			}
-			errs = errors.Join(errs, err)
+			errs = errors.Join(errs, err, r.state.ownershipWarning())
 		}
 		_ = r.home.Close()
 	}

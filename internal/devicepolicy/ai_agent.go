@@ -359,7 +359,10 @@ type aiAgentState struct {
 	// ReloadPending is set before a Codex settings change and unset once the
 	// running daemon has loaded it.
 	ReloadPending bool `json:"reload_pending,omitempty"`
-	// Cleared is set once a removal finished and the backend accepted it.
+	// OwnershipLost means we found our hook without the record of prior native
+	// settings. An existing restriction may belong to the user.
+	OwnershipLost bool `json:"ownership_lost,omitempty"`
+	// Cleared is set once cleanup finished and the backend accepted its result.
 	Cleared bool `json:"cleared,omitempty"`
 }
 
