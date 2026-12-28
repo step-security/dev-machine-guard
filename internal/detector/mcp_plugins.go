@@ -177,7 +177,13 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 			}
 			return cfg
 		}
-		global := read(claudeGlobalConfigPath(exec, s.home))
+		// Claude moves its MCP registry even when CLAUDE_CONFIG_DIR explicitly
+		// selects ~/.claude. Keep this separate from skill usage attribution.
+		registryDir := s.home
+		if dir := exec.Getenv("CLAUDE_CONFIG_DIR"); filepath.IsAbs(dir) {
+			registryDir = dir
+		}
+		global := read(claudeGlobalConfigPath(exec, registryDir))
 		setProjects(sortedMapKeys(global.Projects))
 		add(global.MCPServers)
 		for _, p := range sortedMapKeys(global.Projects) {

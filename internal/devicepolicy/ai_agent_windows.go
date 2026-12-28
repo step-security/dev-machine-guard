@@ -10,8 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// codexControlSupported: default Codex sessions on Windows have no shared
-// daemon to verify a hook against.
+// Windows Codex can share a daemon. DMG cannot yet verify its socket
+// directory and non-elevated peer before sending a control request.
 const codexControlSupported = false
 
 func currentAccountID() (string, error) {
@@ -40,5 +40,5 @@ func openSharedFile(path string) (*os.File, error) {
 }
 
 func dialCodexControl(string) (net.Conn, error) {
-	return nil, errors.New("devicepolicy: no Codex control socket on Windows")
+	return nil, errors.New("devicepolicy: Codex control is unavailable on Windows")
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/step-security/dev-machine-guard/internal/aiagents/configedit"
+	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/secureuserfile"
 )
 
@@ -483,8 +485,13 @@ func policyHandler(target, exe string) (group, command string) {
 	if command = exe; target == TargetClaudeCode {
 		handler["args"] = hookArgs(target)
 	} else {
-		// Codex runs the command through a shell.
-		command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "' " + strings.Join(hookArgs(target), " ")
+		// Codex uses a shell. Single quotes are literal characters in cmd.exe.
+		if runtime.GOOS == model.PlatformWindows {
+			command = `"` + exe + `"`
+		} else {
+			command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "'"
+		}
+		command += " " + strings.Join(hookArgs(target), " ")
 	}
 	handler["command"] = command
 	b, _ := json.Marshal(map[string]any{"matcher": policyHookMatcher, "hooks": []any{handler}})
@@ -507,8 +514,16 @@ const (
 func isPolicyHandler(target, group string) bool {
 	exe := gjson.Get(group, "hooks.0.command").String()
 	if target == TargetCodex {
-		exe = strings.TrimSuffix(strings.TrimPrefix(exe, "'"), "' "+strings.Join(hookArgs(target), " "))
-		exe = strings.ReplaceAll(exe, `'\''`, "'")
+		exe = strings.TrimSuffix(exe, " "+strings.Join(hookArgs(target), " "))
+		if runtime.GOOS == model.PlatformWindows {
+			exe = strings.Trim(exe, `"`)
+			if strings.Contains(exe, `"`) {
+				return false
+			}
+		} else {
+			exe = strings.TrimSuffix(strings.TrimPrefix(exe, "'"), "'")
+			exe = strings.ReplaceAll(exe, `'\''`, "'")
+		}
 	}
 	own, _ := policyHandler(target, exe)
 	return group == own
