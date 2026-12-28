@@ -37,14 +37,22 @@ const (
 	statusCancelled = "cancelled"
 )
 
-// machine is what the server learns before anyone signs in. Customer keeps
-// offers of our product out of the report, and DeviceID tells machines apart.
+// machine is what the server learns before anyone signs in. Customer decides
+// about the setting of that company and keeps offers of our product out of the
+// report. DeviceID tells machines apart.
 type machine struct {
 	Host     string `json:"host"`
 	Platform string `json:"platform"`
 	Customer string `json:"customer_id,omitempty"`
 	DeviceID string `json:"device_id,omitempty"`
 
+	Page       string `json:"page,omitempty"` // see webPage
+	PageSecret string `json:"page_secret,omitempty"`
+}
+
+// machineCheck is all that the server learns before the scan.
+type machineCheck struct {
+	Customer   string `json:"customer_id"`
 	Page       string `json:"page,omitempty"` // see webPage
 	PageSecret string `json:"page_secret,omitempty"`
 }
@@ -160,6 +168,23 @@ func (c *client) fileRules(context.Context) rules.RuleSet {
 		return rules.RuleSet{}
 	}
 	return rs
+}
+
+const reportsOffText = "Your company manages this device and has not turned on personal reports. Ask your admin."
+
+// allowed asks, before the scan of a machine that a company manages, whether
+// that company lets people scan it. Any failure to ask counts as a no.
+func (c *client) allowed(customer string) (bool, error) {
+	if c == nil || customer == "" {
+		return true, nil
+	}
+	in := machineCheck{Customer: customer}
+	if c.web != nil {
+		in.Page, in.PageSecret = c.web.id, c.web.secret
+	}
+	var out struct{ Allowed bool }
+	err := c.do(http.MethodPost, "/v1/device-scans/check", in, &out)
+	return out.Allowed, err
 }
 
 // create starts the hand-off to the browser. The person sees the name and

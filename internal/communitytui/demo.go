@@ -22,6 +22,7 @@ import (
 //	expired     the sign-in expires
 //	uploadfail  sign-in works, the upload fails
 //	managed     a company manages the machine
+//	blocked     a company manages the machine and does not allow the scan
 const DemoEnv = "DMG_TUI_DEMO"
 
 func demoMode() string { return os.Getenv(DemoEnv) }
@@ -62,6 +63,8 @@ func demoClient(mode string) *client {
 func (d *demoAPI) do(method, path string, out any) error {
 	time.Sleep(200 * time.Millisecond)
 	switch {
+	case path == "/v1/device-scans/check":
+		return json.Unmarshal([]byte(fmt.Sprintf(`{"allowed":%t}`, d.mode != "blocked")), out)
 	case path == "/v1/device-scans":
 		if d.mode == "offline" {
 			return errors.New("dial tcp: lookup app.example.com: no such host")

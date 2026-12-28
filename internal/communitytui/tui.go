@@ -121,6 +121,20 @@ var errScanFailed = errors.New("the scan did not finish")
 // Run runs the interactive scan. Without a terminal to draw in, which is how a
 // script or an AI agent runs it, it saves the report and prints the main points.
 func Run(exec executor.Executor, cfg *cli.Config) error {
+	api, customer := clientFromEnv(), managedBy()
+	if demo := demoMode(); demo != "" {
+		api, customer = demoClient(demo), ""
+		if demo == "managed" || demo == "blocked" {
+			customer = "example"
+		}
+	}
+	if ok, err := api.allowed(customer); err != nil {
+		api.report(stepStopped)
+		return errors.New("your company manages this device, and its settings could not be read. Nothing was scanned. Check your internet connection, then try again")
+	} else if !ok {
+		fmt.Println(reportsOffText + " Nothing was scanned.")
+		return nil
+	}
 	if cfg.NonInteractive || !term.IsTerminal(os.Stdout.Fd()) {
 		return runPlain(exec, cfg)
 	}
@@ -130,13 +144,7 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 		opts = append(opts, tea.WithInputTTY())
 	}
 
-	m := &tui{api: clientFromEnv(), customer: managedBy()}
-	if demo := demoMode(); demo != "" {
-		m.api, m.customer = demoClient(demo), ""
-		if demo == "managed" {
-			m.customer = "example"
-		}
-	}
+	m := &tui{api: api, customer: customer}
 	p := tea.NewProgram(m, opts...)
 	m.collect = func() (*model.ScanResult, error) {
 		return collect(exec, cfg, func(e progress.StepEvent) { p.Send(stepMsg(e)) }, m.api.fileRules, func(res *model.ScanResult, gaps []string) bool {
