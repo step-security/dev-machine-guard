@@ -721,12 +721,52 @@ func sharesLabel(target string, rules *aiRules, servers []detector.MCPRegistrati
 		slices.ContainsFunc(rules.Servers, other) || slices.ContainsFunc(rules.Tools, func(g aiToolRules) bool { return other(g.Server) })
 }
 
+// A user can switch config directories between scans. Keep ownership
+// records from other profiles only for cleanup in their original files.
+func (r *AIAgentReconciler) priorEdits(filename string) []ownedEdit {
+	path := filepath.Join(r.dir, filename)
+	var edits []ownedEdit
+	for _, edit := range r.state.Owned {
+		if filepath.Join(r.home.Path(), edit.File) == path {
+			edits = append(edits, edit)
+		}
+	}
+	return edits
+}
+
+// An unreadable project can hide an existing server. Recheck prior denials
+// against the current allowlist. The user may own either half of the pair.
+func (r *aiRules) priorClaudeDenials(owned []ownedEdit) (names, permissions []string) {
+	for _, edit := range owned {
+		switch {
+		case slices.Equal(edit.Path, []string{"deniedMcpServers"}):
+			for _, entry := range edit.Added {
+				name := gjson.Get(entry, "serverName").String()
+				if validServerName(TargetClaudeCode, name) && !r.admitsServer(TargetClaudeCode, name) {
+					names = append(names, entry)
+				}
+			}
+		case slices.Equal(edit.Path, []string{"permissions", "deny"}):
+			for _, entry := range edit.Added {
+				tool := strings.TrimPrefix(gjson.Parse(entry).String(), "mcp__")
+				label, wildcard := strings.CutSuffix(tool, "__*")
+				if wildcard && label != "" && label == mcpLabel(TargetClaudeCode, label) && !containsLabel(TargetClaudeCode, r.Servers, label) {
+					permissions = append(permissions, entry)
+				}
+			}
+		}
+	}
+	return names, permissions
+}
+
 // planClaude turns the rules into Claude Code's own settings. A blocked server
 // is denied whether or not it is registered yet.
 func (r *AIAgentReconciler) planClaude(rules *aiRules, inv detector.AgentInventory) (edits []settingsEdit, matched bool) {
 	var blocked, names, permissions []string
 	if rules.Mode == aiModeBlock {
 		blocked = slices.Clone(rules.Servers)
+	} else if !inv.Complete {
+		names, permissions = rules.priorClaudeDenials(r.priorEdits("settings.json"))
 	}
 	for _, s := range inv.Servers {
 		admitted := rules.admitsServer(r.Target, s.Name)
@@ -773,6 +813,13 @@ func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventor
 	servers, complete := inv.Servers, inv.Complete
 	if !complete {
 		r.fail(aiReasonUnsupportedSource, nil)
+		// A partial plugin scan is not an uninstall. Reapply the current
+		// rules to plugin servers whose native settings we already own.
+		for _, edit := range r.priorEdits("config.toml") {
+			if path := edit.Path; len(path) == 5 && path[0] == "plugins" && path[2] == "mcp_servers" {
+				servers = append(servers, detector.MCPRegistration{Plugin: path[1], Name: path[3]})
+			}
+		}
 	}
 	type identity struct{ name, plugin string }
 	behind := map[string]map[identity]bool{}

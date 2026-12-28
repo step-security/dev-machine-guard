@@ -237,7 +237,8 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 		}
 		inv.Complete = inv.Complete && p.ComponentStatus == model.AgentScanStatusComplete
 		for _, c := range p.Components {
-			if c.Kind != model.PluginComponentMCP {
+			// A failed read can leave a component named after the file, not a server.
+			if c.Kind != model.PluginComponentMCP || c.MCPConfig == nil {
 				continue
 			}
 			server := MCPRegistration{Name: c.Name, Plugin: p.NativeID}
