@@ -15,6 +15,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/tcc"
+	"github.com/step-security/dev-machine-guard/internal/versionmeta"
 )
 
 // mcpPluginManifest describes one agent's plugin-package layout: the manifest
@@ -256,6 +257,9 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 
 var cliVersionRE = regexp.MustCompile(`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`)
 
+// The native Codex npm packages append the platform to a stable release version.
+var codexPlatformVersionRE = regexp.MustCompile(`^\d+\.\d+\.\d+-(?:linux|darwin|win32)-(?:arm64|x64)$`)
+
 // AgentCLIVersion returns the version of one agent CLI, "" when it is not known,
 // and whether the CLI is installed.
 func AgentCLIVersion(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) (version string, installed bool) {
@@ -265,7 +269,11 @@ func AgentCLIVersion(ctx context.Context, exec executor.Executor, skipper *tcc.S
 			continue
 		}
 		if path, ok := d.findBinary(ctx, spec, getHomeDir(exec)); ok {
-			return cliVersionRE.FindString(d.getVersion(ctx, spec, path)), true
+			v := d.getVersion(ctx, spec, path)
+			if agent == model.AgentCodex && codexPlatformVersionRE.MatchString(v) && versionmeta.NPMPackageName(exec, path) == "@openai/codex" {
+				v, _, _ = strings.Cut(v, "-")
+			}
+			return cliVersionRE.FindString(v), true
 		}
 	}
 	return "", false

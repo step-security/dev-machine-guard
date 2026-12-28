@@ -11,7 +11,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Added
 
-- Signed per-user MCP server policies for supported Claude Code CLI and Codex CLI setups on macOS and Linux. The agent adds the policy to the client's settings with a hook that blocks denied MCP calls, and takes its own changes out when the policy is removed.
+- Signed per-user MCP server policies for supported Claude Code CLI and Codex CLI versions on Linux. The agent applies client settings, checks MCP tool calls locally and removes its changes when the policy ends. Automatic updates in Codex cover only chats on the shared background process that the agent checks.
 
 ### Fixed
 
