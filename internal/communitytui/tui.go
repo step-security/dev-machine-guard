@@ -14,9 +14,11 @@ import (
 	"fmt"
 	"os"
 	osexec "os/exec"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -143,15 +145,25 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 			return true
 		})
 	}
-	if _, err := p.Run(); err != nil && !errors.Is(err, tea.ErrInterrupted) {
-		return err
-	}
+	// A closed terminal window ends the program without a key. Quit in order, so
+	// that the page learns it too.
+	closed := make(chan os.Signal, 1)
+	signal.Notify(closed, syscall.SIGHUP)
+	defer signal.Stop(closed)
+	go func() {
+		<-closed
+		p.Quit()
+	}()
+	_, err := p.Run()
 	if m.sent == sentYes {
 		fmt.Println("Your full report: " + m.api.page)
 	}
 	if m.sent == sentNo {
 		m.api.cancel()
 		m.api.report(stepStopped)
+	}
+	if err != nil && !errors.Is(err, tea.ErrInterrupted) {
+		return err
 	}
 	if m.res == nil && m.phase == phProblem {
 		return errScanFailed
