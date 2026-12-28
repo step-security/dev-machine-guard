@@ -37,14 +37,8 @@ const (
 	statusCancelled = "cancelled"
 )
 
-// Why the server did not accept a sign-in for a machine that a company manages.
-const (
-	refusedAccount = "work_account_needed"
-	refusedOff     = "employee_reports_off"
-)
-
-// machine is what the server learns before anyone signs in. Customer and
-// DeviceID make it ask for a work account when a company manages this machine.
+// machine is what the server learns before anyone signs in. Customer keeps
+// offers of our product out of the report, and DeviceID tells machines apart.
 type machine struct {
 	Host     string `json:"host"`
 	Platform string `json:"platform"`
@@ -67,7 +61,6 @@ func managedBy() string {
 type sessionState struct {
 	Status  string `json:"status"`
 	Account string `json:"account"`
-	Refused string `json:"refused"`
 }
 
 // client talks to the API. The secret stays in this process: the browser gets

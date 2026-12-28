@@ -92,7 +92,6 @@ type tui struct {
 	collect  func() (*model.ScanResult, error)
 	api      *client
 	customer string // of the agent on this machine, "" when nobody manages it
-	refused  string // why the last sign-in was not accepted
 
 	width, height int
 	frame         int
@@ -134,7 +133,7 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 	m := &tui{api: clientFromEnv(), customer: managedBy()}
 	if demo := demoMode(); demo != "" {
 		m.api, m.customer = demoClient(demo), ""
-		if demo == "managed" || demo == "reportsoff" {
+		if demo == "managed" {
 			m.customer = "example"
 		}
 	}
@@ -268,13 +267,6 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.err == nil && msg.state.Status == statusClaimed:
 			m.account = maskAccount(plain(msg.state.Account))
 			return m.upload()
-		case msg.err == nil && msg.state.Refused == refusedOff:
-			api := m.api // the browser page is waiting too
-			next, _ := m.fail("Your company has not turned this on",
-				m.notSent("A StepSecurity admin at your company can turn on employee reports. You can keep looking through your results here."), m.openReport)
-			return next, func() tea.Msg { api.cancel(); return nil }
-		case msg.err == nil:
-			m.refused = msg.state.Refused
 		}
 		return m, m.poll() // not signed in yet, or the page is reloading
 
@@ -438,7 +430,6 @@ func (m *tui) openReport() (tea.Model, tea.Cmd) {
 	attempt, api := m.attempt, *m.api
 	d := m.res.Device
 	on := machine{Host: d.Hostname, Platform: d.Platform, Customer: m.customer, DeviceID: cmp.Or(d.DeviceID, d.SerialNumber)}
-	m.refused = ""
 	m.enter(phOpen)
 	return m, func() tea.Msg {
 		return readyMsg{attempt, &api, api.create(on)}
