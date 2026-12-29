@@ -366,26 +366,23 @@ func main() {
 		_, _ = fmt.Fprintf(os.Stdout, "StepSecurity Dev Machine Guard v%s\n\n", buildinfo.Version)
 		if !config.IsEnterpriseMode() {
 			log.Error("Enterprise configuration not found. Run '%s configure' or download the script from your StepSecurity dashboard.", os.Args[0])
+			_ = capture.Stop()
 			os.Exit(1)
 		}
+		var installErr error
 		switch runtime.GOOS {
 		case model.PlatformWindows:
-			if err := schtasks.Install(exec, log, telemetry.ExecutionDeadline(config.MaxExecutionDuration)); err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
+			installErr = schtasks.Install(exec, log, telemetry.ExecutionDeadline(config.MaxExecutionDuration))
 		case model.PlatformDarwin:
-			if err := launchd.Install(exec, log); err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
+			installErr = launchd.Install(exec, log)
 		case model.PlatformLinux:
-			if err := systemd.Install(exec, log); err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
+			installErr = systemd.Install(exec, log)
 		default:
-			log.Error("Scheduled installation is not supported on %s", runtime.GOOS)
+			installErr = fmt.Errorf("scheduled installation is not supported on %s", runtime.GOOS)
+		}
+		if installErr != nil {
+			log.Error("%v", installErr)
+			_ = capture.Stop()
 			os.Exit(1)
 		}
 
