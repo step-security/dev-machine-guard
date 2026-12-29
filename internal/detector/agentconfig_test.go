@@ -1105,6 +1105,8 @@ func TestAgentConfig_Caps(t *testing.T) {
 		}
 		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
 	})
+	// 12 × 49 × 250 bytes exceeds the 128 KiB cap without racing the scan deadline.
+	const sizeProjects = 12
 	t.Run("size", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
 		big := strings.Repeat("y", 250)
@@ -1112,14 +1114,14 @@ func TestAgentConfig_Caps(t *testing.T) {
 		for i := range 10 {
 			handlers = append(handlers, fmt.Sprintf(`{"command": "%s%d"}`, big, i))
 		}
-		for i := range 60 {
+		for i := range sizeProjects {
 			p := filepath.Join(testHome, "r", fmt.Sprintf("p%02d", i))
 			f.projects = append(f.projects, p)
 			f.fs.addFile(p+"/.gemini/settings.json", `{"hooks": {"E": [{"hooks": [`+strings.Join(handlers[:1], ",")+`]}]}, "tools": {"allowed": [`+strings.Repeat(`"`+big+`",`, 49)+`"x"]}}`)
 		}
 		a := agentOf(t, f.run(t), "gemini-cli")
 		data, _ := json.Marshal(a)
-		if len(data) > maxConfigAgentBytes || len(a.Sources) == 0 || len(a.Sources) == 60 {
+		if len(data) > maxConfigAgentBytes || len(a.Sources) == 0 || len(a.Sources) == sizeProjects {
 			t.Errorf("bytes=%d sources=%d", len(data), len(a.Sources))
 		}
 		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
@@ -1144,17 +1146,17 @@ func TestAgentConfig_Caps(t *testing.T) {
 	t.Run("size keeps the source with hooks", func(t *testing.T) {
 		f := newConfigFixture(model.PlatformLinux)
 		big := strings.Repeat("y", 250)
-		for i := range 60 {
+		for i := range sizeProjects {
 			p := filepath.Join(testHome, "r", fmt.Sprintf("p%02d", i))
 			f.projects = append(f.projects, p)
 			hooks := ""
-			if i == 59 {
+			if i == sizeProjects-1 {
 				hooks = `"hooks": {"E": [{"hooks": [{"command": "c"}]}]}, `
 			}
 			f.fs.addFile(p+"/.gemini/settings.json", `{`+hooks+`"tools": {"allowed": [`+strings.Repeat(`"`+big+`",`, 49)+`"x"]}}`)
 		}
 		a := agentOf(t, f.run(t), "gemini-cli")
-		if last := a.Sources[len(a.Sources)-1]; last.Path != "~/r/p59/.gemini/settings.json" || len(last.Hooks) != 1 || len(a.Sources) == 60 {
+		if last := a.Sources[len(a.Sources)-1]; last.Path != fmt.Sprintf("~/r/p%02d/.gemini/settings.json", sizeProjects-1) || len(last.Hooks) != 1 || len(a.Sources) == sizeProjects {
 			t.Errorf("sources=%d last=%+v", len(a.Sources), last)
 		}
 		wantPartial(t, a, model.AgentConfigPartialSizeLimit)
