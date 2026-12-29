@@ -265,7 +265,15 @@ func (inv *AgentInventory) readSettings(s *pluginScan) {
 			if !flag.Exists() {
 				flag = doc.Get("features.codex_hooks")
 			}
-			inv.ProjectHooksOff = inv.ProjectHooksOff || ref.scope == model.AgentConfigScopeProject && flag.Type == gjson.False
+			if ref.scope == model.AgentConfigScopeProject && flag.Type == gjson.False {
+				inv.ProjectHooksOff = true
+				if filepath.Base(ref.path) == codexConfigFile {
+					doc.Get("mcp_servers").ForEach(func(name, _ gjson.Result) bool {
+						inv.ServersInProjectsWithHooksOff = append(inv.ServersInProjectsWithHooksOff, name.String())
+						return true
+					})
+				}
+			}
 			return
 		}
 		doc.Get("hooks").ForEach(func(_, groups gjson.Result) bool {

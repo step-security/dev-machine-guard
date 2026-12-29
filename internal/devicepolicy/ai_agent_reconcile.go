@@ -30,6 +30,7 @@ const (
 	aiReasonUnmatched         = "unmatched_rule"
 	aiReasonUnsupportedClient = "unsupported_client"
 	aiReasonUnsupportedSource = "unsupported_source"
+	aiReasonUncoveredSource   = "uncovered_source"
 	aiReasonManagedConflict   = "managed_conflict"
 	aiReasonRemoved           = "removed"
 	aiReasonAmbiguousName     = "ambiguous_name"
@@ -41,8 +42,8 @@ const (
 )
 
 var aiReasonOrder = []string{
-	aiReasonWriteFailed, aiReasonManagedConflict, aiReasonUnsupportedClient, aiReasonUntrustedHook,
-	aiReasonAmbiguousName, aiReasonUnsupportedSource, aiReasonDrift, aiReasonReloadUnverified,
+	aiReasonWriteFailed, aiReasonUncoveredSource, aiReasonManagedConflict, aiReasonUnsupportedClient,
+	aiReasonUntrustedHook, aiReasonAmbiguousName, aiReasonUnsupportedSource, aiReasonDrift, aiReasonReloadUnverified,
 }
 
 var aiReasonState = map[string]string{
@@ -50,6 +51,7 @@ var aiReasonState = map[string]string{
 	aiReasonUnmatched:         StateCompliant,
 	aiReasonUnsupportedClient: StatePolicyNotApplied,
 	aiReasonUnsupportedSource: StatePolicyNotApplied,
+	aiReasonUncoveredSource:   StatePolicyNotApplied,
 	aiReasonManagedConflict:   StatePolicyNotApplied,
 	aiReasonRemoved:           StatePolicyNotApplied,
 	aiClearConsentRevoked:     StatePolicyNotApplied,
@@ -243,7 +245,8 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 		// a different agent. The one handling calls must recognize this key.
 		out, _, code, err := r.Exec.RunWithTimeout(ctx, 6*time.Second, r.Executable, HookVerb, hookKeyProbe, signed.KeyID)
 		if err != nil || code != 0 || out != base64.StdEncoding.EncodeToString(verificationKey(signed.KeyID)) {
-			return "", errors.Join(errors.New("the Windows launcher cannot verify this policy"), r.report(ctx, aiReasonUnsupportedClient, p.Hash, p, nil))
+			r.fail(aiReasonUnsupportedClient, nil)
+			return "", errors.Join(errors.New("the Windows launcher cannot verify this policy"), r.report(ctx, aiReasonUnsupportedClient, p.Hash, p, counts))
 		}
 	}
 	if warning := r.state.ownershipWarning(); warning != nil {
@@ -360,6 +363,11 @@ func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
 }
 
 func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *AIAgentCounts) error {
+	// A missing or disabled hook can leave clean-looking zeros even when calls
+	// go through. Keep any decisions we did observe, even under a higher-priority error.
+	if counts != nil && (r.reasons[aiReasonManagedConflict] || r.reasons[aiReasonUnsupportedClient] || r.reasons[aiReasonUntrustedHook]) {
+		counts.Incomplete = true
+	}
 	rep := ComplianceReport{
 		Category: CategoryAIAgent, Target: r.Target, State: aiReasonState[reason], EvaluatedHash: hash,
 		AgentVersion: AgentVersion(), Platform: r.Platform, EvaluatedEnforcement: enforcementDMG,
@@ -441,7 +449,7 @@ func (r *AIAgentReconciler) applyCodex(ctx context.Context, rules *aiRules, vers
 		r.fail(aiReasonUnsupportedClient, ctlErr)
 		return false
 	}
-	edits, labeled, matched := r.planCodex(rules, inv)
+	edits, labeled, matched, missingNative := r.planCodex(rules, inv)
 	if err := r.save(func(s *aiAgentState) { s.Labeled = labeled }); err != nil {
 		r.fail(aiReasonWriteFailed, err)
 		return matched
@@ -469,6 +477,9 @@ func (r *AIAgentReconciler) applyCodex(ctx context.Context, rules *aiRules, vers
 	switch {
 	case restricted:
 		r.fail(reason, err)
+		if missingNative && err == nil {
+			r.fail(aiReasonUncoveredSource, nil)
+		}
 		if ctl != nil {
 			if err := r.reload(ctl); err != nil {
 				r.fail(aiReasonReloadUnverified, err)
@@ -872,7 +883,7 @@ func jsonString(s string) string {
 // planCodex turns the rules into Codex's own server settings. Only a server the
 // user's config fully defines, or one from an installed plugin, has a place for
 // them. labeled lists registrations proven to be alone behind their label.
-func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventory) (edits []settingsEdit, labeled []string, matched bool) {
+func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventory) (edits []settingsEdit, labeled []string, matched, missingNative bool) {
 	servers, complete := inv.Servers, inv.Complete
 	if !complete {
 		r.fail(aiReasonUnsupportedSource, nil)
@@ -920,6 +931,13 @@ func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventor
 			path = []string{"plugins", s.Plugin, "mcp_servers", s.Name}
 		default:
 			r.fail(aiReasonUnsupportedSource, nil)
+			// Another registration with the same name may still have a user setting.
+			if complete && !slices.Contains(servers, detector.MCPRegistration{Name: s.Name, UserConfig: true}) {
+				missingNative = true
+				if slices.Contains(inv.ServersInProjectsWithHooksOff, s.Name) {
+					r.fail(aiReasonUncoveredSource, nil)
+				}
+			}
 			continue
 		}
 		edit := settingsEdit{path: append(path, "enabled"), replace: func(string) (string, error) { return "false", nil }}
@@ -938,7 +956,7 @@ func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventor
 		}
 		edits = append(edits, edit)
 	}
-	return edits, labeled, matched
+	return edits, labeled, matched, missingNative
 }
 
 // onlyTools narrows an enabled_tools list to names, or starts one.

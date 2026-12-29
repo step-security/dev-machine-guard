@@ -121,6 +121,8 @@ type AgentInventory struct {
 	// ProjectHooksOff means a known project does so for its own sessions. The
 	// Codex feature flag in the user's config is in neither.
 	HooksOff, ProjectHooksOff bool
+	// Codex servers declared in the same project settings that disable hooks.
+	ServersInProjectsWithHooksOff []string
 
 	agent string
 }
