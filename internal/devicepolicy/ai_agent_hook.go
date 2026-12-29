@@ -83,7 +83,7 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 		server = state.registeredName(server)
 	}
 	passed := ok && policy.Rules.admits(target, server, tool)
-	if policy.Rules.Reporting == aiReportingCounts {
+	if state.canCount(policy) {
 		_ = countDecision(target, policy.GrantID, passed, snapshot)
 	}
 	if !passed {
@@ -279,6 +279,10 @@ func validTotal(v gjson.Result) bool {
 	return v.Type == gjson.Number && v.Int() >= 0 && v.Int() <= maxActivityCount
 }
 
+func (s *aiAgentState) canCount(p *aiPolicy) bool {
+	return p != nil && !p.Clear && !s.HookConflict && p.Rules.Reporting == aiReportingCounts
+}
+
 // reportingAllowed runs under the activity lock. A hook can reuse the
 // exact bytes it verified in this process. A scheduled or manual update
 // can race with revocation too, so it checks the grant before writing.
@@ -290,8 +294,8 @@ func reportingAllowed(target, grant string, verified []byte) bool {
 	if verified != nil && bytes.Equal(current, verified) {
 		return true
 	}
-	_, p := storedPolicy(target, current)
-	return p != nil && !p.Clear && p.GrantID == grant && p.Rules.Reporting == aiReportingCounts
+	s, p := storedPolicy(target, current)
+	return s.canCount(p) && p.GrantID == grant
 }
 
 func countDecision(target, grant string, passed bool, snapshot []byte) error {

@@ -11,7 +11,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Added
 
-- Signed per-user MCP server policies for supported Claude Code CLI and Codex CLI versions on Linux. The agent applies client settings, checks MCP tool calls locally and removes its changes when the policy ends. Automatic updates in Codex cover only chats on the shared background process that the agent checks.
+- Added local MCP policy checks for Claude Code CLI and Codex CLI. DMG 1.21 targets macOS, Linux and Windows. Windows setup is still disabled while we verify hook activation and removal. Codex can refresh open chats only when they use the shared process that DMG verifies.
 
 ### Fixed
 
