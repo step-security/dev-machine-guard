@@ -11,7 +11,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Added
 
-- Added local MCP policy checks for Claude Code CLI and Codex CLI. DMG 1.21 targets macOS, Linux and Windows. Windows setup is still disabled while we verify hook activation and removal. Codex can refresh open chats only when they use the shared process that DMG verifies.
+- Added local MCP policy checks for Claude Code CLI and Codex CLI. DMG 1.21 targets macOS, Linux and Windows. Windows requires the 1.21 MSI launcher. Codex setup requires the user's shared Codex process to be running when DMG syncs. Unassign the policy and confirm removal for each user before uninstalling or downgrading DMG.
 
 ### Fixed
 

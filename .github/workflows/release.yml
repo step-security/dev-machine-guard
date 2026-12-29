@@ -40,6 +40,23 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
+      - name: Validate the AI policy public keys before tagging
+        if: github.repository == 'step-security/dev-machine-guard'
+        shell: python
+        env:
+          DMG_AI_POLICY_VERIFICATION_KEYS: ${{ vars.DMG_AI_POLICY_VERIFICATION_KEYS }}
+        run: |
+          import base64, os, re
+          seen = set()
+          for entry in os.environ["DMG_AI_POLICY_VERIFICATION_KEYS"].split(","):
+              name, _, value = entry.partition("=")
+              if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) or name in seen:
+                  raise SystemExit("Missing, invalid or repeated AI policy key ID")
+              key = base64.b64decode(value, validate=True)
+              if len(key) != 32 or base64.b64encode(key).decode() != value:
+                  raise SystemExit("Expected a base64-encoded Ed25519 public key")
+              seen.add(name)
+
       - name: Check tag does not already exist
         run: |
           if git rev-parse "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
@@ -66,6 +83,7 @@ jobs:
           version: latest
           args: release --clean
         env:
+          DMG_AI_POLICY_VERIFICATION_KEYS: ${{ vars.DMG_AI_POLICY_VERIFICATION_KEYS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve draft release tag

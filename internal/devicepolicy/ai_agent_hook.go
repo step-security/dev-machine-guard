@@ -2,6 +2,7 @@ package devicepolicy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 )
 
 const (
+	hookKeyProbe    = "--verification-key"
 	maxHookInput    = 5 << 20
 	maxHookState    = 4 << 20
 	maxActivityFile = 64 << 10
@@ -45,6 +47,16 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 			code = deny()
 		}
 	}()
+	if len(args) == 2 && args[0] == hookKeyProbe {
+		key := verificationKey(args[1])
+		if key == nil {
+			return 2
+		}
+		if _, err := io.WriteString(stdout, base64.StdEncoding.EncodeToString(key)); err != nil {
+			return 2
+		}
+		return 0
+	}
 	if len(args) != 2 || (args[0] != TargetClaudeCode && args[0] != TargetCodex) {
 		return deny()
 	}

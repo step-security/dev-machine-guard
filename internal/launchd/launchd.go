@@ -197,30 +197,23 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 
 // Uninstall removes the launchd configuration.
 func Uninstall(exec executor.Executor, log *progress.Logger) error {
-	ctx := context.Background()
-
-	if !isConfigured(ctx, exec) {
-		log.Progress("Agent is not currently configured for periodic execution")
-		return nil
+	// An unloaded job can still have a plist that schedules the next login.
+	if _, err := exec.Stat(installedPlist(exec)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking launchd plist: %w", err)
 	}
-
-	return doUninstall(ctx, exec, log)
+	return doUninstall(context.Background(), exec, log)
 }
 
 func doUninstall(ctx context.Context, exec executor.Executor, log *progress.Logger) error {
-	plistPath := daemonPlistPath
-	if !exec.IsRoot() {
-		plistPath = agentPlistPath()
-	}
+	plistPath := installedPlist(exec)
 
 	// Bootout. `bootout` removes a service from its domain regardless of
 	// how it was originally added, so it works on plists previously
 	// `launchctl load`-ed by older agent versions during upgrade.
 	var stillLoaded bool
-	var target string
+	_, target := DomainTarget(exec)
 	stdout, _, _, _ := exec.Run(ctx, "launchctl", "list")
-	if strings.Contains(stdout, label) {
-		_, target = DomainTarget(exec)
+	if strings.Contains(stdout, label) || serviceLoaded(ctx, exec, target) {
 		_, stderr, exitCode, err := exec.Run(ctx, "launchctl", "bootout", target)
 		log.Debug("launchctl bootout %q: exit_code=%d err=%v stderr=%q", target, exitCode, err, stderr)
 		switch {
@@ -238,16 +231,18 @@ func doUninstall(ctx context.Context, exec executor.Executor, log *progress.Logg
 
 	// Remove plist
 	if exec.FileExists(plistPath) {
-		_ = os.Remove(plistPath)
+		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing launchd plist: %w", err)
+		}
 		log.Progress("Removed plist file: %s", plistPath)
 	}
 
-	log.Progress("launchd configuration removed successfully")
 	if stillLoaded {
 		// Reported rather than swallowed: the caller must not retire a
 		// device whose scan may still report (a late upload restores it).
 		return fmt.Errorf("%w: launchctl bootout of %s failed and the service is still loaded; the device stays registered until the agent has stopped", errStillRunning, target)
 	}
+	log.Progress("launchd configuration removed successfully")
 	return nil
 }
 
@@ -311,13 +306,15 @@ func bootstrap(ctx context.Context, exec executor.Executor, log *progress.Logger
 	}
 }
 
-func isConfigured(ctx context.Context, exec executor.Executor) bool {
-	plistPath := daemonPlistPath
-	if !exec.IsRoot() {
-		plistPath = agentPlistPath()
+func installedPlist(exec executor.Executor) string {
+	if exec.IsRoot() {
+		return daemonPlistPath
 	}
+	return agentPlistPath()
+}
 
-	if !exec.FileExists(plistPath) {
+func isConfigured(ctx context.Context, exec executor.Executor) bool {
+	if !exec.FileExists(installedPlist(exec)) {
 		return false
 	}
 

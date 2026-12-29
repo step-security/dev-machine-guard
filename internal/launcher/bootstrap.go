@@ -23,7 +23,9 @@ import (
 // as BootstrapBinary in the install root; under that name it resolves the
 // state.json pointer and launches the versioned binaries. It must stay tiny
 // and frozen-safe: no network and no crypto, never crash, and read
-// state.json only through the frozen pointer contract.
+// state.json only through the frozen pointer contract. Forward _hook arguments
+// unchanged to 1.21+ for at most four seconds. On success the agent returns
+// the decision on stdout.
 const (
 	BootstrapBinary = "stepsecurity-dev-machine-guard-bootstrap.exe"
 
@@ -154,6 +156,8 @@ func (b *Bootstrap) Main(argv []string) int {
 		return exitUsage
 	}
 	switch argv[0] {
+	case "_hook":
+		return b.hook(argv)
 	case "run":
 		return b.Run(argv[1:])
 	case "update":
@@ -166,6 +170,24 @@ func (b *Bootstrap) Main(argv []string) int {
 		b.logf("unknown bootstrap verb %q", argv[0])
 		return exitUsage
 	}
+}
+
+// A hook must survive version cleanup. Never fall back to an older agent
+// whose activity-only hook would pass the call without checking the policy.
+func (b *Bootstrap) hook(args []string) int {
+	if p, _, err := updatestate.LoadPointers(b.Layout.StateFile()); err == nil && p != nil && !b.IsSystem() {
+		v, reason := b.Layout.CheckVersionDir(p.Current)
+		if reason == "" && updatestate.Compare(v, updatestate.Version{Major: 1, Minor: 21}) >= 0 {
+			path := filepath.Join(b.Layout.VersionDir(v), updatestate.AgentFile)
+			res := b.Spawn(path, args, b.Environ(), 4*time.Second, nil)
+			if res.Started && res.Err == nil && !res.Killed && res.ExitCode == 0 {
+				return 0
+			}
+		}
+	}
+	// A shell can discard a GUI program's exit code. Also return a denial on stdout.
+	_, _ = fmt.Fprintln(b.Out, `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The MCP policy check could not run."}}`)
+	return 2
 }
 
 func (b *Bootstrap) logf(format string, args ...any) {

@@ -78,12 +78,15 @@ jobs:
           wix extension add --global WixToolset.Util.wixext/4.0.5
 
       - name: Build Windows .exes (agent + launcher)
+        env:
+          DMG_AI_POLICY_VERIFICATION_KEYS: ${{ vars.DMG_AI_POLICY_VERIFICATION_KEYS }}
         shell: pwsh
         run: |
+          $agentFlags = "-s -w -X github.com/step-security/dev-machine-guard/internal/devicepolicy.policyVerificationKeys=$env:DMG_AI_POLICY_VERIFICATION_KEYS"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags "-s -w" `
+          go build -trimpath -ldflags $agentFlags `
             -o "$PWD\dmg-smoke.exe" `
             ./cmd/stepsecurity-dev-machine-guard
           # The launcher (= the bootstrap) carries the fault checkpoints, inert
@@ -96,7 +99,7 @@ jobs:
           # CGO_ENABLED stays 0 (set above) because a glibc-linked binary fails
           # on a musl distro such as Alpine.
           $env:GOOS = "linux"
-          go build -trimpath -ldflags "-s -w" `
+          go build -trimpath -ldflags $agentFlags `
             -o "$PWD\dmg-smoke-linux" `
             ./cmd/stepsecurity-dev-machine-guard
           $env:GOOS = "windows"

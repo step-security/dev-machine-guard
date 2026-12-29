@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -25,6 +26,10 @@ const CreateNoWindow uint32 = 0x08000000
 func SpawnHidden(path string, args, env []string, deadline time.Duration, onStart func()) SpawnResult {
 	cmd := exec.Command(path, args...) // #nosec G204 -- the bootstrap launches its own resolved version binaries
 	cmd.Env = env
+	// The CLI sends the request on stdin and reads the decision from stdout.
+	if len(args) > 0 && args[0] == "_hook" {
+		cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: CreateNoWindow}
 	job, err := newJob()
 	if err != nil {

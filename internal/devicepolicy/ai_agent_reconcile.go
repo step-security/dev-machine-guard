@@ -2,6 +2,7 @@ package devicepolicy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/aiagents/redact"
 	"github.com/step-security/dev-machine-guard/internal/detector"
 	"github.com/step-security/dev-machine-guard/internal/executor"
+	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/secureuserfile"
 	"github.com/step-security/dev-machine-guard/internal/tcc"
 )
@@ -194,6 +197,16 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 		if action != SyncHooks && r.state != nil && !r.state.Cleared {
 			return "", errors.New("no signed update, keeping the current policy")
 		}
+		if action == UninstallHooks {
+			if r.state != nil {
+				if err := r.state.ownershipWarning(); err != nil {
+					return "", err
+				}
+			}
+			if r.inspectHandlers().present() {
+				return "", errors.New("an MCP policy hook is still present, signed removal required")
+			}
+		}
 		return "no signed update received, no changes made", nil
 	}
 	prior := r.state.policyFor(r.account, r.Target)
@@ -219,11 +232,20 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 	if action == UninstallHooks {
 		return "", errors.New("your organization still requires this hook. Remove the policy assignment first")
 	}
+	// Honor signed reporting changes even if the current launcher cannot run.
 	if err := r.accept(signed, p); err != nil {
 		r.fail(aiReasonWriteFailed, err)
 		return "", errors.Join(err, r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil))
 	}
 	counts := r.counts(p, prior)
+	if r.Platform == model.PlatformWindows {
+		// A previous version can run the scan while the bootstrap points at
+		// a different agent. The one handling calls must recognize this key.
+		out, _, code, err := r.Exec.RunWithTimeout(ctx, 6*time.Second, r.Executable, HookVerb, hookKeyProbe, signed.KeyID)
+		if err != nil || code != 0 || out != base64.StdEncoding.EncodeToString(verificationKey(signed.KeyID)) {
+			return "", errors.Join(errors.New("the Windows launcher cannot verify this policy"), r.report(ctx, aiReasonUnsupportedClient, p.Hash, p, nil))
+		}
+	}
 	if warning := r.state.ownershipWarning(); warning != nil {
 		r.warnf("%v", warning)
 	}
@@ -398,7 +420,7 @@ func (r *AIAgentReconciler) applyClaude(ctx context.Context, rules *aiRules, ver
 
 func (r *AIAgentReconciler) applyCodex(ctx context.Context, rules *aiRules, version string) (matched bool) {
 	floor := aiClientFloor[r.Target]
-	if !codexControlSupported || version != "" && !detector.VersionAtLeast(version, floor) {
+	if version != "" && !detector.VersionAtLeast(version, floor) {
 		r.fail(aiReasonUnsupportedClient, nil)
 		return false
 	}
@@ -584,7 +606,7 @@ func (r *AIAgentReconciler) reload(ctl *codexControl) error {
 // refreshCodex makes a running daemon drop settings that were taken out. It
 // starts none: without a daemon there is no open chat to refresh.
 func (r *AIAgentReconciler) refreshCodex(ctx context.Context) error {
-	if r.Target != TargetCodex || !codexControlSupported || !r.state.ReloadPending {
+	if r.Target != TargetCodex || !r.state.ReloadPending {
 		return nil
 	}
 	if r.dirErr != nil && !r.absent() {

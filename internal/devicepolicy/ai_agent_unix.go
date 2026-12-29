@@ -15,15 +15,15 @@ import (
 	"time"
 )
 
-// codexControlSupported: the Codex daemon listens on a Unix socket this agent
-// can check the owner of.
-const codexControlSupported = true
-
 func currentAccountID() (string, error) { return "uid:" + strconv.Itoa(os.Geteuid()), nil }
 
 func openSharedFile(path string) (*os.File, error) {
 	// #nosec G304 -- fixed names in the user's own agent directory.
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errUnusableSharedFile
+	}
+	return f, err
 }
 
 var errCodexSocket = errors.New("devicepolicy: no usable Codex control socket")

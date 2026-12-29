@@ -485,9 +485,9 @@ func policyHandler(target, exe string) (group, command string) {
 	if command = exe; target == TargetClaudeCode {
 		handler["args"] = hookArgs(target)
 	} else {
-		// Codex uses a shell. Single quotes are literal characters in cmd.exe.
+		// PowerShell needs the call operator to execute a quoted path.
 		if runtime.GOOS == model.PlatformWindows {
-			command = `"` + exe + `"`
+			command = "& '" + strings.ReplaceAll(exe, "'", "''") + "'"
 		} else {
 			command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "'"
 		}
@@ -516,10 +516,8 @@ func isPolicyHandler(target, group string) bool {
 	if target == TargetCodex {
 		exe = strings.TrimSuffix(exe, " "+strings.Join(hookArgs(target), " "))
 		if runtime.GOOS == model.PlatformWindows {
-			exe = strings.Trim(exe, `"`)
-			if strings.Contains(exe, `"`) {
-				return false
-			}
+			exe = strings.TrimSuffix(strings.TrimPrefix(exe, "& '"), "'")
+			exe = strings.ReplaceAll(exe, "''", "'")
 		} else {
 			exe = strings.TrimSuffix(strings.TrimPrefix(exe, "'"), "'")
 			exe = strings.ReplaceAll(exe, `'\''`, "'")

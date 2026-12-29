@@ -31,7 +31,7 @@ type codexControl struct {
 	version string
 }
 
-// errNoCodexDaemon means nothing listens, so there is no open chat to refresh.
+// errNoCodexDaemon means there is no reachable shared server to refresh.
 var errNoCodexDaemon = errors.New("devicepolicy: no Codex daemon is running")
 
 var codexAgentVersionRE = regexp.MustCompile(`^[^/]*/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)

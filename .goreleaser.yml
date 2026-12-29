@@ -20,6 +20,7 @@ builds:
       - -X github.com/step-security/dev-machine-guard/internal/buildinfo.GitCommit={{.FullCommit}}
       - -X github.com/step-security/dev-machine-guard/internal/buildinfo.ReleaseTag={{.Tag}}
       - -X github.com/step-security/dev-machine-guard/internal/buildinfo.ReleaseBranch={{.Branch}}
+      - -X github.com/step-security/dev-machine-guard/internal/devicepolicy.policyVerificationKeys={{ index .Env "DMG_AI_POLICY_VERIFICATION_KEYS" }}
     env:
       - CGO_ENABLED=0
 

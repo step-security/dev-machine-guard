@@ -39,6 +39,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/systemd"
 	"github.com/step-security/dev-machine-guard/internal/tcc"
 	"github.com/step-security/dev-machine-guard/internal/telemetry"
+	"github.com/step-security/dev-machine-guard/internal/updatestate"
 	"github.com/step-security/dev-machine-guard/internal/winproc"
 	"github.com/step-security/dev-machine-guard/internal/wslguest"
 )
@@ -498,6 +499,7 @@ func main() {
 		// since the agent is still in place. Best-effort by contract: a
 		// dead network must never leave the scheduler job behind.
 		retireIDs := retireCandidatesOnUninstall(exec, log, cfg)
+		var uninstallErr error
 		switch runtime.GOOS {
 		case model.PlatformWindows:
 			// The on-device firewall first (MSI layout only), while its
@@ -506,24 +508,18 @@ func main() {
 			// are stopped, so an update tick (a CLI uninstall runs outside
 			// msiexec) cannot install it again mid-teardown.
 			releaseFirewall := removeFirewallOnUninstall(exec, log)
-			err := schtasks.Uninstall(exec, log)
+			uninstallErr = schtasks.Uninstall(exec, log)
 			releaseFirewall()
-			if err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
 		case model.PlatformDarwin:
-			if err := launchd.Uninstall(exec, log); err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
+			uninstallErr = launchd.Uninstall(exec, log)
 		case model.PlatformLinux:
-			if err := systemd.Uninstall(exec, log); err != nil {
-				log.Error("%v", err)
-				os.Exit(1)
-			}
+			uninstallErr = systemd.Uninstall(exec, log)
 		default:
-			log.Error("Scheduled installation is not supported on %s", runtime.GOOS)
+			uninstallErr = fmt.Errorf("scheduled installation is not supported on %s", runtime.GOOS)
+		}
+		if uninstallErr != nil {
+			log.Error("%v", uninstallErr)
+			_ = capture.Stop()
 			os.Exit(1)
 		}
 		removeAIAgentPolicy(exec, log, cfg)
@@ -1070,6 +1066,32 @@ func runIDEExtensionEnforce(exec executor.Executor, log *progress.Logger, runCfg
 	}
 }
 
+// wslGuestRun reports a scan the Windows agent launched inside a WSL distro
+// (both --wsl-host-serial and --wsl-distro-id set, see
+// internal/telemetry/wsl_scan.go). Such a run scans as a guest of the
+// Windows device and never manages its own binary.
+func wslGuestRun(cfg *cli.Config) bool {
+	return cfg != nil && cfg.WSLHostSerial != "" && cfg.WSLDistroID != ""
+}
+
+// The MSI replaces and eventually deletes versioned agents. Its fixed
+// bootstrap forwards callbacks to the active version.
+func policyExecutable() (string, error) {
+	exe, err := aiagentscli.Resolve()
+	if err != nil || runtime.GOOS != model.PlatformWindows {
+		return exe, err
+	}
+	root, err := updatestate.ResolveInstallRoot(exe)
+	if err != nil {
+		return "", err
+	}
+	// PowerShell also reads typographic apostrophes as string delimiters.
+	if strings.ContainsAny(root, "\u2018\u2019\u201a\u201b") {
+		return "", errors.New("unsupported quote in the Windows install path")
+	}
+	return filepath.Join(root, updatestate.BootstrapFile), nil
+}
+
 // runAIAgentPolicyEnforce converges Claude Code and Codex to the signed MCP
 // policy of the signed-in user. It runs only as that user: root, SYSTEM and
 // service accounts never install a hook or fetch for a guessed identity.
@@ -1097,10 +1119,8 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 		skip("ai-agent policy: enterprise enrollment is required")
 		return false
 	}
-	if runtime.GOOS == model.PlatformWindows {
-		// An uninstall there runs elevated and cannot take the hook out of a
-		// user's settings, and a hook without its program blocks every MCP call.
-		skip("ai-agent policy: hook setup is unavailable on Windows")
+	if wslGuestRun(runCfg) {
+		skip("ai-agent policy: a WSL inventory run has no stable hook executable")
 		return false
 	}
 	if exec.IsRoot() {
@@ -1113,7 +1133,11 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 		skip("ai-agent policy: invalid enterprise configuration")
 		return false
 	}
-	executable, err := aiagentscli.Resolve()
+	executable, err := policyExecutable()
+	if errors.Is(err, updatestate.ErrUnsafeRoot) {
+		skip("ai-agent policy: Windows setup requires a trusted MSI installation")
+		return false
+	}
 	if err != nil {
 		problem("ai-agent policy: %s", redact.String(err.Error()))
 		return false
@@ -1171,10 +1195,10 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 // uninstall leaves other users' settings alone.
 func removeAIAgentPolicy(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
 	if exec.IsRoot() {
-		if !devicepolicy.AIAgentPolicyAvailable() || runtime.GOOS == model.PlatformWindows {
+		if !devicepolicy.AIAgentPolicyAvailable() {
 			return
 		}
-		log.Warn("AI agent policy hooks in user profiles were not removed. A user with a policy must run uninstall from their own account, or their MCP calls stay blocked.")
+		log.Warn("AI agent hooks in user profiles were not removed. Unassign the policy and confirm cleanup for every user before removing DMG. If needed, reinstall DMG and run hooks uninstall from each affected account.")
 		return
 	}
 	targetExec, restoreTarget, ok := resolveDevicePolicyTarget(exec, log)
@@ -1182,7 +1206,7 @@ func removeAIAgentPolicy(exec executor.Executor, log *progress.Logger, runCfg *c
 		return
 	}
 	defer restoreTarget()
-	executable, err := aiagentscli.Resolve()
+	executable, err := policyExecutable()
 	if err != nil {
 		log.Debug("ai-agent policy: %s", redact.String(err.Error())) // recorded hooks are still removed
 	}
