@@ -227,13 +227,20 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 	if warning := r.state.ownershipWarning(); warning != nil {
 		r.warnf("%v", warning)
 	}
-	if r.state.HookConflict {
-		r.fail(aiReasonDrift, nil)
-	}
 	if version == "" {
 		version, _ = r.version(ctx)
 	}
 	matched := r.apply(ctx, p.Rules, version)
+	// A second command can appear while waiting for totals or a client reload.
+	if !r.state.HookConflict && r.inspectHandlers().unrecorded {
+		counts = nil
+		if err := r.save(func(s *aiAgentState) { s.HookConflict = true }); err != nil {
+			r.fail(aiReasonWriteFailed, err)
+		}
+	}
+	if r.state.HookConflict {
+		r.fail(aiReasonDrift, nil)
+	}
 	reason := aiReasonUnmatched
 	if matched {
 		reason = aiReasonVerified
@@ -313,7 +320,7 @@ func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
 	if !r.state.canCount(p) {
 		if err := purgeActivity(r.Target, false); err != nil {
 			r.warnf("could not remove decision totals: %v", err)
-		} else if r.state.HookConflict && !r.handlers.unrecorded {
+		} else if r.state.HookConflict && !r.handlers.unrecorded && !r.inspectHandlers().unrecorded {
 			// A previous purge may have missed the lock. With no old totals,
 			// the next decision or sync restarts this grant as incomplete.
 			if err := r.save(func(s *aiAgentState) { s.HookConflict = false }); err != nil {
@@ -934,7 +941,8 @@ func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p,
 	if r.state == nil && !r.handlers.present() {
 		return nil
 	}
-	if r.state != nil && r.state.Cleared && prior != nil && r.state.HookConflict == r.handlers.unrecorded && !r.handlers.current {
+	cleared := r.state != nil && r.state.Cleared && prior != nil
+	if cleared && r.state.HookConflict == r.handlers.unrecorded && !r.handlers.current {
 		return r.state.ownershipWarning()
 	}
 	// The hook passes from here on, whatever happens to the rest.
@@ -947,16 +955,20 @@ func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p,
 		r.fail(aiReasonWriteFailed, err)
 		return errors.Join(err, r.report(ctx, aiReasonWriteFailed, "", nil, nil))
 	}
+	// Settings may have changed while waiting for the totals lock or reload.
+	conflict := r.inspectHandlers().present()
 	reason := aiReasonRemoved
-	if r.state.OwnershipLost || r.state.HookConflict {
+	if r.state.OwnershipLost || conflict {
 		reason = aiReasonWriteFailed
 	} else if p.Reason == aiClearConsentRevoked {
 		reason = aiClearConsentRevoked
 	}
-	if err := r.report(ctx, reason, "", nil, nil); err != nil {
-		return err
+	if !cleared || !r.state.OwnershipLost {
+		if err := r.report(ctx, reason, "", nil, nil); err != nil {
+			return err
+		}
 	}
-	err = r.save(func(s *aiAgentState) { s.Cleared, s.Labeled = true, nil })
+	err = r.save(func(s *aiAgentState) { s.Cleared, s.Labeled, s.HookConflict = true, nil, conflict })
 	return errors.Join(err, r.state.ownershipWarning())
 }
 

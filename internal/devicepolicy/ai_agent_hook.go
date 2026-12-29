@@ -182,6 +182,8 @@ func storedPolicy(target string, data []byte) (*aiAgentState, *aiPolicy) {
 	return state, policy
 }
 
+var errUnusableSharedFile = errors.New("devicepolicy: unusable file")
+
 // readSharedFile reads a regular file without following a link at its name and
 // without blocking another process from replacing it.
 func readSharedFile(path string, limit int64) ([]byte, error) {
@@ -195,11 +197,11 @@ func readSharedFile(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, errors.New("devicepolicy: unusable file")
+		return nil, errUnusableSharedFile
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err == nil && int64(len(data)) > limit {
-		err = errors.New("devicepolicy: unusable file")
+		err = errors.New("devicepolicy: file grew during read")
 	}
 	return data, err
 }
@@ -239,7 +241,11 @@ func updateActivity(wait time.Duration, fn func(f *activityFile, lost bool) (cha
 	}
 	var f activityFile
 	data, err := readSharedFile(path, maxActivityFile)
-	lost := err != nil && !errors.Is(err, os.ErrNotExist)
+	// A read failure can hide recoverable totals for either client.
+	lost := errors.Is(err, errUnusableSharedFile)
+	if err != nil && !lost && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err == nil && (json.Unmarshal(data, &f) != nil || f.SchemaVersion != 1) {
 		lost = true
 	}

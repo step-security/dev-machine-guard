@@ -362,7 +362,7 @@ type aiAgentState struct {
 	// OwnershipLost means we found our hook without the record of prior native
 	// settings. An existing restriction may belong to the user.
 	OwnershipLost bool `json:"ownership_lost,omitempty"`
-	// HookConflict suspends counts until an unrecorded second command is gone.
+	// HookConflict suspends counting until the unrecorded hook and disputed totals are gone.
 	HookConflict bool `json:"hook_conflict,omitempty"`
 	// Cleared is set once cleanup finished and the backend accepted its result.
 	Cleared bool `json:"cleared,omitempty"`
