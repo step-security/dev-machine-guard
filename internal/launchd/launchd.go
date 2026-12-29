@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/template"
@@ -59,12 +60,8 @@ func DomainTarget(exec executor.Executor) (domain, target string) {
 // UserPlistPath returns the per-user launchd plist path installed when the
 // agent runs without root. Empty when the home directory cannot be resolved.
 func UserPlistPath() string {
-	return agentPlistPath()
-}
-
-func agentPlistPath() string {
 	homeDir, _ := os.UserHomeDir()
-	if homeDir == "" {
+	if !filepath.IsAbs(homeDir) {
 		return ""
 	}
 	return homeDir + "/Library/LaunchAgents/com.stepsecurity.agent.plist"
@@ -78,9 +75,13 @@ func agentPlistPath() string {
 // second blocked on the singleton lock.
 func Install(exec executor.Executor, log *progress.Logger) error {
 	ctx := context.Background()
+	plistPath := installedPlist(exec)
+	if plistPath == "" {
+		return errNoUserPlist
+	}
 
 	// Check for existing installation and upgrade
-	if isConfigured(ctx, exec) {
+	if isConfigured(ctx, exec, plistPath) {
 		log.Progress("Existing agent installation detected. Upgrading...")
 		if err := doUninstall(ctx, exec, log); err != nil {
 			log.Warn("failed to remove previous launchd installation: %v — continuing install anyway", err)
@@ -99,7 +100,6 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 	}
 	intervalSeconds := hours * 3600
 
-	plistPath := daemonPlistPath
 	logDir := systemLogDir
 
 	// Non-root LaunchAgent: log dir follows the configured install dir
@@ -109,7 +109,6 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 	// (/var/log/stepsecurity) — service-mode root daemons are a
 	// well-known macOS convention and we don't reroute them yet.
 	if !exec.IsRoot() {
-		plistPath = agentPlistPath()
 		logDir = paths.Home()
 	}
 
@@ -118,8 +117,7 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 		return fmt.Errorf("creating log directory: %w", err)
 	}
 	if !exec.IsRoot() {
-		homeDir, _ := os.UserHomeDir()
-		if err := os.MkdirAll(homeDir+"/Library/LaunchAgents", 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 			return fmt.Errorf("creating LaunchAgents directory: %w", err)
 		}
 	}
@@ -155,7 +153,7 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 		StepSecurityHome: plistEscape(stepHome),
 	}
 
-	f, err := os.Create(plistPath)
+	f, err := os.Create(filepath.Clean(plistPath))
 	if err != nil {
 		return fmt.Errorf("creating plist file: %w", err)
 	}
@@ -198,7 +196,11 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 // Uninstall removes the launchd configuration.
 func Uninstall(exec executor.Executor, log *progress.Logger) error {
 	// An unloaded job can still have a plist that schedules the next login.
-	if _, err := exec.Stat(installedPlist(exec)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	plistPath := installedPlist(exec)
+	if plistPath == "" {
+		return errNoUserPlist
+	}
+	if _, err := exec.Stat(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("checking launchd plist: %w", err)
 	}
 	return doUninstall(context.Background(), exec, log)
@@ -306,15 +308,17 @@ func bootstrap(ctx context.Context, exec executor.Executor, log *progress.Logger
 	}
 }
 
+var errNoUserPlist = errors.New("launchd: cannot locate the user LaunchAgents directory")
+
 func installedPlist(exec executor.Executor) string {
 	if exec.IsRoot() {
 		return daemonPlistPath
 	}
-	return agentPlistPath()
+	return UserPlistPath()
 }
 
-func isConfigured(ctx context.Context, exec executor.Executor) bool {
-	if !exec.FileExists(installedPlist(exec)) {
+func isConfigured(ctx context.Context, exec executor.Executor, plistPath string) bool {
+	if !exec.FileExists(plistPath) {
 		return false
 	}
 
