@@ -117,7 +117,7 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 		return fmt.Errorf("creating log directory: %w", err)
 	}
 	if !exec.IsRoot() {
-		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o700); err != nil {
 			return fmt.Errorf("creating LaunchAgents directory: %w", err)
 		}
 	}
