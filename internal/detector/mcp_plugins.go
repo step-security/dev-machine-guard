@@ -121,7 +121,7 @@ type AgentInventory struct {
 	// ProjectHooksOff means a known project does so for its own sessions. The
 	// Codex feature flag in the user's config is in neither.
 	HooksOff, ProjectHooksOff bool
-	// Codex servers declared in the same project settings that disable hooks.
+	// Codex servers available in projects that disable user hooks.
 	ServersInProjectsWithHooksOff []string
 
 	agent string
@@ -136,8 +136,8 @@ func AgentConfigDir(exec executor.Executor, home, agent string) string {
 }
 
 // InspectAgent lists the servers Claude Code or Codex would load for this user,
-// from user, project and plugin sources, and the settings that stop hooks or
-// call MCP tools past them.
+// from system, user, project and plugin sources, and settings that stop
+// hooks or call MCP tools past them.
 func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) AgentInventory {
 	ctx, cancel := context.WithTimeout(ctx, pluginsPhaseBudget)
 	defer cancel()
@@ -227,11 +227,15 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 			}
 		}
 		setProjects(trusted)
-		read(s.codexSystemConfigPath(), false)
+		system := read(s.codexSystemConfigPath(), false)
 		for _, p := range s.projects {
 			read(filepath.Join(p, ".codex", codexConfigFile), false)
 		}
 		inv.readSettings(s)
+		if inv.ProjectHooksOff {
+			// System registrations also apply in projects that disable user hooks.
+			inv.ServersInProjectsWithHooksOff = append(inv.ServersInProjectsWithHooksOff, sortedMapKeys(system.MCPServers)...)
+		}
 		plugins = s.detectCodex()
 	}
 	if plugins == nil {
