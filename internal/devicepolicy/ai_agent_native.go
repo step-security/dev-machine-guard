@@ -47,6 +47,9 @@ func (e ownedEdit) valid(target string) bool {
 	if !isClientFile(target, e.File) || e.Created < 0 || e.Created >= len(e.Path) {
 		return false
 	}
+	if skillTarget(target) {
+		return e.validSkillEdit(target)
+	}
 	leaf := e.Path[len(e.Path)-1]
 	var entry func(string) bool // recognizes a list entry of this agent
 	switch path := strings.Join(e.Path, "\x00"); {
@@ -75,7 +78,10 @@ func (e ownedEdit) valid(target string) bool {
 // isClientFile reports whether rel can be a settings file of target's client.
 func isClientFile(target, rel string) bool {
 	names := []string{"settings.json"}
-	if target == TargetCodex {
+	switch target {
+	case TargetCodexSkills:
+		names = []string{"config.toml"}
+	case TargetCodex:
 		names = []string{"hooks.json", "config.toml"}
 	}
 	return filepath.IsLocal(rel) && slices.Contains(names, filepath.Base(rel))
@@ -272,6 +278,9 @@ func (d *settingsDoc) base(current string, owned []ownedEdit, owns func(string) 
 // apply brings one key to its wanted value and returns the new record, nil when
 // the user's own value already satisfies the edit.
 func (d *settingsDoc) apply(file string, e settingsEdit, owned []ownedEdit) (*ownedEdit, error) {
+	if d.toml && slices.Equal(e.path, codexSkillPath) {
+		return d.editSkills(file, e.add, owned)
+	}
 	current, err := d.get(e.path)
 	if err != nil {
 		return nil, err
@@ -286,7 +295,7 @@ func (d *settingsDoc) apply(file string, e settingsEdit, owned []ownedEdit) (*ow
 		if next, err = e.replace(base); err != nil {
 			return nil, err
 		}
-		if leaf := e.path[len(e.path)-1]; next != base && base != "" && !plainTOML(leaf, base) {
+		if leaf := e.path[len(e.path)-1]; next != base && base != "" && !plainTOML(leaf, base) && !(e.path[0] == "skillOverrides" && validOverride(base)) {
 			return nil, fmt.Errorf("devicepolicy: %s holds a value that cannot be kept for later", leaf)
 		}
 		record.Prior, record.Written = base, next
@@ -341,6 +350,10 @@ func sameEntries(a, b []string) bool {
 // revert takes this agent's change out of one key.
 func (d *settingsDoc) revert(owned []ownedEdit) error {
 	path := owned[0].Path
+	if d.toml && slices.Equal(path, codexSkillPath) {
+		_, err := d.editSkills("", nil, owned)
+		return err
+	}
 	current, err := d.get(path)
 	if err != nil {
 		return err
@@ -428,6 +441,23 @@ func (c *clientFile) update(edits []settingsEdit, owned []ownedEdit) (out []owne
 			out = append(out, recorded(e.path)...)
 		} else if record != nil {
 			out = append(out, *record)
+		}
+	}
+	// On Claude the last key removed from a new object can differ
+	// from the one that created it. Keep that fact with every sibling.
+	if !c.doc.toml {
+		created := map[string]bool{}
+		for _, edits := range [][]ownedEdit{owned, out} {
+			for _, o := range edits {
+				if o.Created == 1 {
+					created[o.Path[0]] = true
+				}
+			}
+		}
+		for i, o := range out {
+			if len(o.Path) == 2 && created[o.Path[0]] {
+				out[i].Created = 1
+			}
 		}
 	}
 	return out, err

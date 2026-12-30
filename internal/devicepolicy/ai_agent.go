@@ -21,13 +21,24 @@ import (
 )
 
 const (
-	CategoryAIAgent  = "ai_agent"
-	TargetClaudeCode = model.AgentClaudeCode
-	TargetCodex      = model.AgentCodex
+	CategoryAIAgent    = "ai_agent"
+	TargetClaudeCode   = model.AgentClaudeCode
+	TargetCodex        = model.AgentCodex
+	TargetClaudeSkills = "claude-code-skills"
+	TargetCodexSkills  = "codex-skills"
 )
 
-// AIAgentTargets are the clients of the ai_agent category.
-var AIAgentTargets = []string{TargetClaudeCode, TargetCodex}
+// AIAgentTargets separates consent, removal and totals for each client and capability.
+var AIAgentTargets = []string{TargetClaudeCode, TargetCodex, TargetClaudeSkills, TargetCodexSkills}
+
+// AIClient is the CLI that owns a policy target's settings.
+func AIClient(target string) string {
+	return strings.TrimSuffix(target, "-skills")
+}
+
+func skillTarget(target string) bool {
+	return target == TargetClaudeSkills || target == TargetCodexSkills
+}
 
 const (
 	aiModeBlock = "blocklist"
@@ -68,6 +79,7 @@ type aiRules struct {
 	Mode      string        `json:"mode"`
 	Reporting string        `json:"reporting"`
 	Servers   []string      `json:"servers"`
+	Skills    []string      `json:"skills,omitempty"`
 	Tools     []aiToolRules `json:"tools"`
 	Version   int           `json:"version"`
 }
@@ -169,7 +181,11 @@ func (p *aiPolicy) valid() bool {
 		p.Rules == nil || !p.Rules.valid(p.Target) {
 		return false
 	}
-	raw, err := json.Marshal(p.Rules)
+	var rules any = p.Rules
+	if skillTarget(p.Target) {
+		rules = map[string]any{"mode": p.Rules.Mode, "reporting": p.Rules.Reporting, "skills": p.Rules.Skills, "version": p.Rules.Version}
+	}
+	raw, err := json.Marshal(rules)
 	if err != nil {
 		return false
 	}
@@ -178,7 +194,11 @@ func (p *aiPolicy) valid() bool {
 }
 
 func (r *aiRules) valid(target string) bool {
-	if r.Version != 1 || (r.Mode != aiModeBlock && r.Mode != aiModeAllow) || r.Servers == nil || r.Tools == nil ||
+	if skillTarget(target) {
+		return (target != TargetCodexSkills || r.Reporting == aiReportingOff) && r.Version == 1 && r.Mode == aiModeBlock && r.Servers == nil && r.Tools == nil &&
+			(r.Reporting == aiReportingCounts || r.Reporting == aiReportingOff) && validSkillNames(r.Skills, 64)
+	}
+	if r.Skills != nil || r.Version != 1 || (r.Mode != aiModeBlock && r.Mode != aiModeAllow) || r.Servers == nil || r.Tools == nil ||
 		(r.Reporting != aiReportingCounts && r.Reporting != aiReportingOff) ||
 		len(r.Servers) > maxAIServers || len(r.Tools) > maxAIToolGroups ||
 		(r.Mode == aiModeBlock && len(r.Servers) == 0 && len(r.Tools) == 0) {
@@ -301,6 +321,8 @@ type aiAgentState struct {
 	// matches a server in the rules, and stood for no other registration in the
 	// last complete inventory. Codex reports only the label.
 	Labeled []string `json:"labeled,omitempty"`
+	// SkillNames also includes the folder and declared aliases found at sync.
+	SkillNames []string `json:"skill_names,omitempty"`
 	// ReloadPending is set before a Codex settings change and unset once the
 	// running daemon has loaded it.
 	ReloadPending bool `json:"reload_pending,omitempty"`
@@ -351,6 +373,16 @@ func updateAIAgentState(target string, fn func(*aiAgentState) (*aiAgentState, er
 		}
 		old := f.Categories[CategoryAIAgent].Targets[target].AIAgent
 		next, err := fn(old)
+		if err == nil && next != nil && len(next.Owned) > 0 {
+			peer := AIClient(target)
+			if peer == target {
+				peer += "-skills"
+			}
+			sibling := f.Categories[CategoryAIAgent].Targets[peer].AIAgent
+			if sibling != nil && sibling.AccountID == next.AccountID && sibling.check(peer) == nil {
+				next.shareSettings(sibling)
+			}
+		}
 		if err != nil || reflect.DeepEqual(old, next) {
 			return err
 		}
@@ -365,6 +397,29 @@ func updateAIAgentState(target string, fn func(*aiAgentState) (*aiAgentState, er
 		f.Categories[CategoryAIAgent] = cat
 		return persistStateFile(f)
 	})
+}
+
+// MCP and skill rules can share a file and two Claude lists. The last
+// policy removed must know which containers existed before either policy.
+func (s *aiAgentState) shareSettings(peer *aiAgentState) {
+	s.Owned = slices.Clone(s.Owned)
+	for i := range s.Owned {
+		o := &s.Owned[i]
+		if slices.Contains(peer.CreatedFiles, o.File) && !slices.Contains(s.CreatedFiles, o.File) {
+			s.CreatedFiles = append(slices.Clone(s.CreatedFiles), o.File)
+		}
+		if len(o.Path) != 2 || o.Path[0] != "hooks" && o.Path[0] != "permissions" {
+			continue
+		}
+		for _, p := range peer.Owned {
+			if p.File == o.File && len(p.Path) == 2 && p.Path[0] == o.Path[0] {
+				o.Created = max(o.Created, p.Created)
+				if p.Path[1] == o.Path[1] && p.Prior == "" {
+					o.Prior = ""
+				}
+			}
+		}
+	}
 }
 
 // aiStateFolder is the folder of the state file. One that is a link is refused:

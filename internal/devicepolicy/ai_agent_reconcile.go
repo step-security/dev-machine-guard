@@ -67,7 +67,7 @@ var aiReasonState = map[string]string{
 var aiClientFloor = map[string]string{TargetClaudeCode: "2.1.341", TargetCodex: "0.180.0"}
 
 // AIAgentReconciler converges one AI coding client of the current user to the
-// MCP policy for that user. It runs only as that user, never elevated.
+// assigned policy for that user. It runs only as that user, never elevated.
 type AIAgentReconciler struct {
 	Exec       executor.Executor
 	Skipper    *tcc.Skipper
@@ -131,7 +131,7 @@ func (r *AIAgentReconciler) open() (err error) {
 	if _, r.stateErr = aiStateFolder(); r.stateErr == nil {
 		r.stateErr = r.state.check(r.Target)
 	}
-	r.dir = detector.AgentConfigDir(r.Exec, r.home.Path(), r.Target)
+	r.dir = detector.AgentConfigDir(r.Exec, r.home.Path(), AIClient(r.Target))
 	_, r.dirErr = r.Exec.GuardedFiles([]string{r.home.Path(), r.dir}, func(p string) string {
 		if r.Skipper.WithinProtected(p) {
 			return "tcc_protected"
@@ -160,7 +160,7 @@ func (r *AIAgentReconciler) handlerEdit(install bool) settingsEdit {
 }
 
 func (r *AIAgentReconciler) handlerFile() string {
-	if r.Target == TargetCodex {
+	if AIClient(r.Target) == TargetCodex {
 		return filepath.Join(r.dir, "hooks.json")
 	}
 	return filepath.Join(r.dir, "settings.json")
@@ -205,7 +205,7 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 				}
 			}
 			if r.inspectHandlers().present() {
-				return "", errors.New("an MCP policy hook is still present, explicit removal required")
+				return "", errors.New("a policy hook is still present, explicit removal required")
 			}
 		}
 		return "no policy update received, no changes made", nil
@@ -285,7 +285,7 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 // version returns the client's version, "" when unknown, and whether its CLI is
 // installed.
 func (r *AIAgentReconciler) version(ctx context.Context) (string, bool) {
-	return detector.AgentCLIVersion(ctx, r.Exec, r.Skipper, r.Target)
+	return detector.AgentCLIVersion(ctx, r.Exec, r.Skipper, AIClient(r.Target))
 }
 
 // addressed checks the requested user and client against the response and its envelope.
@@ -312,6 +312,7 @@ func (r *AIAgentReconciler) accept(policy json.RawMessage, clear bool) error {
 			*next = *cur
 		}
 		if !samePolicy(next.Policy, policy) {
+			next.SkillNames = nil
 			next.Policy = policy
 		}
 		// Resume counting only after discarding any disputed totals.
@@ -341,7 +342,7 @@ func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
 
 // counts returns the current decision totals, nil when reporting is off or they
 // are unavailable.
-func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *MCPCounts {
+func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *DecisionCounts {
 	if !r.state.canCount(p) {
 		if err := purgeActivity(r.Target, false); err != nil {
 			r.warnf("could not remove decision totals: %v", err)
@@ -362,7 +363,7 @@ func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *MCPCounts {
 	return counts
 }
 
-func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *MCPCounts) error {
+func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *DecisionCounts) error {
 	// A missing or disabled hook can leave clean-looking zeros even when calls
 	// go through. Keep any decisions we did observe, even under a higher-priority error.
 	if counts != nil && (r.reasons[aiReasonManagedConflict] || r.reasons[aiReasonUnsupportedClient] || r.reasons[aiReasonUntrustedHook]) {
@@ -372,6 +373,9 @@ func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *
 		Category: CategoryAIAgent, Target: r.Target, State: aiReasonState[reason], EvaluatedHash: hash,
 		AgentVersion: AgentVersion(), Platform: r.Platform, EvaluatedEnforcement: enforcementDMG,
 		UserToken: r.UserToken, AIAgent: &AIAgentReport{Reason: reason, MCPCounts: counts},
+	}
+	if skillTarget(r.Target) {
+		rep.AIAgent.MCPCounts, rep.AIAgent.SkillCounts = nil, counts
 	}
 	if p != nil {
 		rep.AIAgent.ProfileID, rep.AIAgent.PolicyID, rep.AIAgent.GrantID = p.ProfileID, p.PolicyID, p.GrantID
@@ -389,6 +393,9 @@ func (r *AIAgentReconciler) apply(ctx context.Context, rules *aiRules, version s
 	if r.dirErr != nil && !r.absent() {
 		r.fail(aiReasonUnsupportedSource, r.dirErr)
 		return false
+	}
+	if skillTarget(r.Target) {
+		return r.applySkills(ctx, rules, version)
 	}
 	if r.Target == TargetCodex {
 		return r.applyCodex(ctx, rules, version)
@@ -506,6 +513,24 @@ type policyHandlers struct {
 func (h policyHandlers) present() bool { return h.current || h.previous || h.unrecorded }
 
 func (r *AIAgentReconciler) inspectHandlers() (found policyHandlers) {
+	if r.Target == TargetCodexSkills {
+		file, err := r.openFile(filepath.Join(r.dir, "config.toml"))
+		if err != nil {
+			found.unrecorded = r.state != nil && r.state.HookConflict
+			return found
+		}
+		if hasSkillBlock(file.doc.data) {
+			if r.state != nil && slices.ContainsFunc(r.state.Owned, func(o ownedEdit) bool { return o.at(file.rel, codexSkillPath) }) {
+				found.previous = true
+			} else {
+				found.unrecorded = true
+			}
+		}
+		return found
+	}
+	if r.Target == TargetClaudeSkills {
+		return r.inspectSkillHandlers()
+	}
 	// A read error cannot prove that a previous conflict is resolved.
 	found.unrecorded = r.state != nil && r.state.HookConflict
 	file, err := r.openFile(r.handlerFile())
@@ -611,7 +636,7 @@ func (r *AIAgentReconciler) reload(ctl *codexControl) error {
 // refreshCodex makes a running daemon drop settings that were taken out. It
 // starts none: without a daemon there is no open chat to refresh.
 func (r *AIAgentReconciler) refreshCodex(ctx context.Context) error {
-	if r.Target != TargetCodex || !r.state.ReloadPending {
+	if AIClient(r.Target) != TargetCodex || !r.state.ReloadPending {
 		return nil
 	}
 	if r.dirErr != nil && !r.absent() {
@@ -736,7 +761,7 @@ func (r *AIAgentReconciler) editOwned(path string, edits []settingsEdit, managed
 		// Nothing is left in a file that exists only because of this agent.
 		remove := skipped == nil && file.existed && file.blank() && len(records) == 0 && slices.Contains(r.state.CreatedFiles, file.rel) &&
 			!slices.ContainsFunc(rest, func(o ownedEdit) bool { return o.File == file.rel })
-		if r.Target == TargetCodex && !r.state.ReloadPending && (remove || file.changed()) {
+		if AIClient(r.Target) == TargetCodex && !r.state.ReloadPending && (remove || file.changed()) {
 			if err = r.save(func(s *aiAgentState) { s.ReloadPending = true }); err != nil {
 				return file, wrote, err
 			}
@@ -987,10 +1012,10 @@ func (r *AIAgentReconciler) clear(ctx context.Context, policy json.RawMessage, p
 func (s *aiAgentState) ownershipWarning() error {
 	var warning error
 	if s.HookConflict {
-		warning = errors.New("unresolved MCP policy hook conflict. Review the client's hook settings")
+		warning = errors.New("unresolved AI agent policy hook conflict. Review the client's hook settings")
 	}
 	if s.OwnershipLost {
-		warning = errors.Join(warning, errors.New("the record of earlier changes is missing. Review the client's native MCP settings before confirming removal"))
+		warning = errors.Join(warning, errors.New("the record of earlier changes is missing. Review the client's native AI agent settings before confirming removal"))
 	}
 	return warning
 }
@@ -1010,13 +1035,15 @@ func (r *AIAgentReconciler) cleanup() error {
 	for _, rel := range r.state.CreatedFiles {
 		add(rel)
 	}
-	if rel, err := filepath.Rel(r.home.Path(), r.handlerFile()); err == nil && filepath.IsLocal(rel) {
+	if rel, err := filepath.Rel(r.home.Path(), r.handlerFile()); r.Target != TargetCodexSkills && err == nil && filepath.IsLocal(rel) {
 		add(rel)
 	}
 	var errs error
 	for _, path := range files {
 		var edits []settingsEdit
-		if strings.HasSuffix(path, ".json") { // also in a folder the client used before
+		if r.Target == TargetClaudeSkills {
+			edits = r.skillHandlers(nil)
+		} else if !skillTarget(r.Target) && strings.HasSuffix(path, ".json") { // also in a folder the client used before
 			edits = []settingsEdit{r.handlerEdit(false)}
 		}
 		_, _, err := r.editOwned(path, edits, func(ownedEdit) bool { return true })
@@ -1027,7 +1054,7 @@ func (r *AIAgentReconciler) cleanup() error {
 
 // RemoveAIAgentPolicy takes this agent's changes out of every client of the
 // current user, for an uninstall. A hook left behind would point at a missing
-// program and block every MCP call. executable is the program the hook runs.
+// program and block covered calls. executable is the program the hook runs.
 func RemoveAIAgentPolicy(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, executable string) error {
 	var errs error
 	for _, target := range AIAgentTargets {

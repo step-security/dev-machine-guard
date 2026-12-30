@@ -31,13 +31,17 @@ const (
 	policyDenyResponse = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by your organization’s MCP policy."}}` + "\n"
 )
 
-// RunPolicyHook decides one MCP call before a client runs it, from the stored
+// RunPolicyHook decides one covered operation before a client runs it, from the
 // cached policy alone: no network, no subprocess, no logging. A pass prints
 // nothing, so the client's own permission checks still apply. Anything that
 // cannot be decided is denied.
 func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) {
 	deny := func() int {
-		if _, err := io.WriteString(stdout, policyDenyResponse); err != nil {
+		response := policyDenyResponse
+		if len(args) == 2 && args[0] == TargetClaudeSkills {
+			response = skillDenial(args[1])
+		}
+		if _, err := io.WriteString(stdout, response); err != nil {
 			return 2 // both clients treat 2 as a block
 		}
 		return 0
@@ -50,6 +54,12 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 	if len(args) == 1 && args[0] == hookPolicyProbe {
 		if _, err := io.WriteString(stdout, hookPolicyFormat); err != nil {
 			return 2
+		}
+		return 0
+	}
+	if len(args) == 2 && args[0] == TargetClaudeSkills {
+		if !allowSkillEvent(stdin, args[1]) {
+			return deny()
 		}
 		return 0
 	}
@@ -222,8 +232,30 @@ type activityFile struct {
 }
 
 type activityCount struct {
-	GrantID   string `json:"grant_id"`
-	MCPCounts `json:"mcp_counts"`
+	GrantID     string          `json:"grant_id"`
+	MCPCounts   *DecisionCounts `json:"mcp_counts,omitempty"`
+	SkillCounts *DecisionCounts `json:"skill_counts,omitempty"`
+}
+
+// totals returns the counters and whether they already existed for this grant.
+func (f *activityFile) totals(target, grant string, incomplete bool) (*DecisionCounts, bool) {
+	if c := f.Targets[target]; c != nil && c.GrantID == grant {
+		if skillTarget(target) && c.SkillCounts != nil {
+			return c.SkillCounts, true
+		}
+		if !skillTarget(target) && c.MCPCounts != nil {
+			return c.MCPCounts, true
+		}
+	}
+	totals := &DecisionCounts{Incomplete: incomplete}
+	c := &activityCount{GrantID: grant}
+	if skillTarget(target) {
+		c.SkillCounts = totals
+	} else {
+		c.MCPCounts = totals
+	}
+	f.Targets[target] = c
+	return totals, false
 }
 
 // updateActivity runs fn on the totals under their own short lock and replaces
@@ -260,9 +292,17 @@ func updateActivity(wait time.Duration, fn func(f *activityFile, lost bool) (cha
 	if lost || f.Targets == nil {
 		f = activityFile{SchemaVersion: 1, Targets: map[string]*activityCount{}}
 	}
-	for target := range f.Targets {
+	for target, c := range f.Targets {
+		if c == nil || (target != TargetClaudeCode && target != TargetCodex && target != TargetClaudeSkills) || (c.MCPCounts != nil && c.SkillCounts != nil) {
+			delete(f.Targets, target)
+			continue
+		}
 		// Impossible or missing totals are dropped, and start again as incomplete.
-		raw := gjson.GetBytes(data, "targets."+target+".mcp_counts")
+		field := "mcp_counts"
+		if skillTarget(target) {
+			field = "skill_counts"
+		}
+		raw := gjson.GetBytes(data, "targets."+target+"."+field)
 		if !validTotal(raw.Get("passed")) || !validTotal(raw.Get("denied")) || !raw.Get("incomplete").IsBool() {
 			delete(f.Targets, target)
 		}
@@ -294,7 +334,7 @@ func validTotal(v gjson.Result) bool {
 }
 
 func (s *aiAgentState) canCount(p *aiPolicy) bool {
-	return p != nil && !p.Clear && !s.HookConflict && p.Rules.Reporting == aiReportingCounts
+	return p != nil && !p.Clear && p.Target != TargetCodexSkills && !s.HookConflict && p.Rules.Reporting == aiReportingCounts
 }
 
 // reportingAllowed runs under the activity lock. A hook can reuse the
@@ -317,17 +357,13 @@ func countDecision(target, grant string, passed bool, snapshot []byte) error {
 		if !reportingAllowed(target, grant, snapshot) {
 			return false
 		}
-		c := f.Targets[target]
-		if c == nil || c.GrantID != grant {
-			c = &activityCount{GrantID: grant, MCPCounts: MCPCounts{Incomplete: true}}
-			f.Targets[target] = c
-		}
-		n := &c.Denied
+		totals, _ := f.totals(target, grant, true)
+		n := &totals.Denied
 		if passed {
-			n = &c.Passed
+			n = &totals.Passed
 		}
 		if *n >= maxActivityCount {
-			c.Incomplete = true
+			totals.Incomplete = true
 		} else {
 			*n++
 		}
@@ -337,19 +373,14 @@ func countDecision(target, grant string, passed bool, snapshot []byte) error {
 
 // activityCounts returns the totals for a grant, starting them when the grant
 // is new. Totals that should exist and do not are restarted as incomplete.
-func activityCounts(target, grant string, newGrant bool) (*MCPCounts, error) {
-	var out *MCPCounts
+func activityCounts(target, grant string, newGrant bool) (*DecisionCounts, error) {
+	var out *DecisionCounts
 	err := updateActivity(activityLockWait, func(f *activityFile, lost bool) bool {
 		if !reportingAllowed(target, grant, nil) {
 			return false
 		}
-		c := f.Targets[target]
-		known := c != nil && c.GrantID == grant
-		if !known {
-			c = &activityCount{GrantID: grant, MCPCounts: MCPCounts{Incomplete: lost || !newGrant}}
-			f.Targets[target] = c
-		}
-		out = &c.MCPCounts
+		var known bool
+		out, known = f.totals(target, grant, lost || !newGrant)
 		return !known
 	})
 	if err != nil {

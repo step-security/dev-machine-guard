@@ -186,7 +186,11 @@ func (b *Bootstrap) hook(args []string) int {
 		}
 	}
 	// A shell can discard a GUI program's exit code. Also return a denial on stdout.
-	_, _ = fmt.Fprintln(b.Out, `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The MCP policy check could not run."}}`)
+	if len(args) == 3 && args[2] == "UserPromptExpansion" {
+		_, _ = fmt.Fprintln(b.Out, `{"decision":"block","reason":"The skill policy check could not run."}`)
+	} else {
+		_, _ = fmt.Fprintln(b.Out, `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The policy check could not run."}}`)
+	}
 	return 2
 }
 

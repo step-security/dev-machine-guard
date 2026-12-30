@@ -3,6 +3,7 @@ package detector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -110,8 +111,15 @@ type MCPCallback struct {
 	Server, Tool string
 }
 
+// SkillIdentity includes both names because the clients resolve them differently.
+type SkillIdentity struct {
+	Folder, Name string
+	Uncovered    bool
+}
+
 // AgentInventory is what one pass over an agent's own files found.
 type AgentInventory struct {
+	Skills    []SkillIdentity
 	Servers   []MCPRegistration
 	Callbacks []MCPCallback
 	// Complete is false when any source could not be read, so a missing name
@@ -139,6 +147,16 @@ func AgentConfigDir(exec executor.Executor, home, agent string) string {
 // from system, user, project and plugin sources, and settings that stop
 // hooks or call MCP tools past them.
 func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) AgentInventory {
+	return inspectClient(ctx, exec, skipper, agent, false)
+}
+
+// InspectSkillSources reuses the client's trusted projects and plugin roots.
+// It does not run the inventory usage or transcript collectors.
+func InspectSkillSources(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) AgentInventory {
+	return inspectClient(ctx, exec, skipper, agent, true)
+}
+
+func inspectClient(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string, skills bool) AgentInventory {
 	ctx, cancel := context.WithTimeout(ctx, pluginsPhaseBudget)
 	defer cancel()
 	s := &pluginScan{
@@ -187,12 +205,14 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 		}
 		global := read(claudeGlobalConfigPath(exec, registryDir))
 		setProjects(sortedMapKeys(global.Projects))
-		add(global.MCPServers)
-		for _, p := range sortedMapKeys(global.Projects) {
-			add(global.Projects[p].MCPServers)
-		}
-		for _, p := range s.projects {
-			add(read(filepath.Join(p, pluginMCPBasename)).MCPServers)
+		if !skills {
+			add(global.MCPServers)
+			for _, p := range sortedMapKeys(global.Projects) {
+				add(global.Projects[p].MCPServers)
+			}
+			for _, p := range s.projects {
+				add(read(filepath.Join(p, pluginMCPBasename)).MCPServers)
+			}
 		}
 		inv.readSettings(s)
 		plugins = s.detectClaude()
@@ -238,6 +258,9 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 		}
 		plugins = s.detectCodex()
 	}
+	if skills {
+		inv.collectSkillNames(s)
+	}
 	if plugins == nil {
 		inv.Complete = inv.Complete && ctx.Err() == nil
 		return inv
@@ -249,6 +272,9 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 		}
 		inv.Complete = inv.Complete && p.ComponentStatus == model.AgentScanStatusComplete
 		for _, c := range p.Components {
+			if skills && c.Kind == model.PluginComponentSkill {
+				inv.Skills = append(inv.Skills, SkillIdentity{Name: c.Name, Uncovered: true})
+			}
 			// A failed read can leave a component named after the file, not a server.
 			if c.Kind != model.PluginComponentMCP || c.MCPConfig == nil {
 				continue
@@ -297,4 +323,42 @@ func AgentCLIVersion(ctx context.Context, exec executor.Executor, skipper *tcc.S
 func VersionAtLeast(version, floor string) bool {
 	_, _, ok := parseSemver(version)
 	return ok && compareVersionLabels(version, floor) >= 0
+}
+
+// Only inspect personal and known project roots of the selected CLI.
+func (inv *AgentInventory) collectSkillNames(s *pluginScan) {
+	var info model.AgentSkillScanInfo
+	add := func(dir, scope string) {
+		if s.ctx.Err() != nil || s.d.skipper.WithinProtected(dir) {
+			inv.Complete = false
+			return
+		}
+		fi, err := s.d.exec.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil || !fi.IsDir() {
+			inv.Complete = false
+			return
+		}
+		root := skillsRoot{path: dir, scope: scope, agent: inv.agent}
+		for _, entry := range s.d.enumerateRoot(s.ctx, root, &info, s.memo) {
+			skill := entry.rec
+			inv.Skills = append(inv.Skills, SkillIdentity{Folder: skill.SkillSlug, Name: skill.SkillName,
+				Uncovered: entry.isSymlink || strings.Contains(skill.RootRelPath, "/") || skill.FrontmatterError != ""})
+		}
+	}
+	add(filepath.Join(AgentConfigDir(s.d.exec, s.home, inv.agent), "skills"), "global")
+	if inv.agent == model.AgentCodex {
+		add(filepath.Join(s.home, ".agents", "skills"), "global")
+	}
+	for _, p := range s.projects {
+		if inv.agent == model.AgentClaudeCode {
+			add(filepath.Join(p, ".claude", "skills"), "project")
+		} else {
+			add(filepath.Join(p, ".codex", "skills"), "project")
+			add(filepath.Join(p, ".agents", "skills"), "project")
+		}
+	}
+	inv.Complete = inv.Complete && !info.Truncated && len(info.Errors) == 0 && s.ctx.Err() == nil
 }
