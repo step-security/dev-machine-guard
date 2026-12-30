@@ -19,6 +19,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/buildinfo"
 	"github.com/step-security/dev-machine-guard/internal/cli"
 	"github.com/step-security/dev-machine-guard/internal/communitytui"
+	"github.com/step-security/dev-machine-guard/internal/communitytui/quietterm"
 	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/containerlife"
 	"github.com/step-security/dev-machine-guard/internal/detector/configaudit"
@@ -60,6 +61,7 @@ func auditSkipper(exec executor.Executor, cfg *cli.Config) *tcc.Skipper {
 const hookReconcileTimeout = 30 * time.Second
 
 func main() {
+	quietterm.Restore()
 	if len(os.Args) > 1 && os.Args[1] == "container" {
 		if err := containerlife.Run(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -277,6 +279,7 @@ func main() {
 		}
 		if err := run(exec, cfg); err != nil {
 			log.Error("%v", err)
+			_ = capture.Stop()
 			os.Exit(1)
 		}
 		return
