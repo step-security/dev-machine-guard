@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package communitytui
 
@@ -11,17 +11,13 @@ import (
 	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/executor"
-	"github.com/step-security/dev-machine-guard/internal/winproc"
 )
 
 // copyCommand is the program that puts its input on the clipboard, or nil where
 // no such program comes with the system.
 func copyCommand() []string {
-	switch runtime.GOOS {
-	case "darwin":
+	if runtime.GOOS == "darwin" {
 		return []string{"/usr/bin/pbcopy"}
-	case "windows":
-		return []string{"clip"}
 	}
 	return nil
 }
@@ -32,9 +28,8 @@ var copyText = func(text string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c := copyCommand()
-	cmd := osexec.CommandContext(ctx, c[0], c[1:]...) // #nosec G204 -- one of two fixed programs
+	cmd := osexec.CommandContext(ctx, c[0], c[1:]...) // #nosec G204 -- fixed program
 	cmd.Stdin = strings.NewReader(text)
-	winproc.HideWindow(cmd)
 	return cmd.Run()
 }
 
@@ -44,10 +39,6 @@ var canOpen = func() bool { return true }
 // opens it has ended.
 func openURL(url string) error {
 	cmd := osexec.Command("open", url) // #nosec G204 -- fixed program, address checked by trustedURL
-	if runtime.GOOS == "windows" {
-		cmd = osexec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed program, address checked by trustedURL
-	}
-	winproc.HideWindow(cmd)
 	if cmd.Start() == nil {
 		_ = cmd.Wait() // or it stays as a finished process until we quit
 	}

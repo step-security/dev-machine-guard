@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -30,8 +31,11 @@ func demoMode() string { return os.Getenv(DemoEnv) }
 
 // demoHome is the home folder in the sample data.
 func demoHome() string {
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		return "/home/alice"
+	case "windows":
+		return `C:\Users\alice`
 	}
 	return "/Users/alice"
 }
@@ -50,7 +54,7 @@ func demoCollect(mode string, log *progress.Logger, early func(*model.ScanResult
 		log.Found(f.Label, f.Count, f.Min)
 	}
 	if mode == "scanfail" {
-		return nil, errors.New("open " + demoHome() + "/.config: permission denied")
+		return nil, errors.New("open " + filepath.Join(demoHome(), ".config") + ": permission denied")
 	}
 	if early(demoResult()) {
 		time.Sleep(12 * time.Second)
@@ -119,7 +123,7 @@ func demoResult() *model.ScanResult {
 			Publisher: "example", Version: fmt.Sprintf("1.%d.0", i), IDEType: ide, Source: "user_installed"})
 	}
 	for _, s := range []string{"claude_desktop", "claude_code", "cursor", "vscode", "codex", "gemini_cli", "windsurf", "zed"} {
-		r.MCPConfigs = append(r.MCPConfigs, model.MCPConfig{ConfigSource: s, ConfigPath: demoHome() + "/." + s + "/mcp.json", Vendor: "example"})
+		r.MCPConfigs = append(r.MCPConfigs, model.MCPConfig{ConfigSource: s, ConfigPath: filepath.Join(demoHome(), "."+s, "mcp.json"), Vendor: "example"})
 	}
 	r.AgentSkillScan = &model.AgentSkillScanInfo{SkillsFound: 911, Truncated: true}
 	for i := range 911 {

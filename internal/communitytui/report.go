@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,9 @@ const (
 	labelPython = "Python packages and projects"
 )
 
+// There is no Homebrew for Windows, so the report does not talk about it there.
+const hasBrew = runtime.GOOS != "windows"
+
 const reportName = "stepsecurity-report.md"
 
 // collect scans this machine. early gets the results as soon as everything on
@@ -40,7 +44,7 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 	if off(cfg.EnableNPMScan) {
 		gaps = append(gaps, labelNPM+" (add --enable-npm-scan)")
 	}
-	if off(cfg.EnableBrewScan) {
+	if hasBrew && off(cfg.EnableBrewScan) {
 		gaps = append(gaps, labelBrew+" (add --enable-brew-scan)")
 	}
 	if off(cfg.EnablePythonScan) {
@@ -89,7 +93,8 @@ func gapOf(e progress.StepEvent) string {
 	case strings.HasPrefix(what, "macOS TCC: skipping") && strings.Contains(what, "network volume"):
 		return "Network volumes (add --include-network-volumes)"
 	case strings.HasPrefix(what, "search directory "):
-		return gapFolder + code(strings.TrimPrefix(what, "search directory "))
+		// The warning quotes the folder, which doubles each backslash.
+		return gapFolder + code(strings.ReplaceAll(strings.TrimPrefix(what, "search directory "), `\\`, `\`))
 	case strings.HasPrefix(what, "agent plugins scan failed"):
 		return gapPlugins
 	}
@@ -202,7 +207,7 @@ func markdown(res *model.ScanResult, gaps []string) string {
 	// what they found, so it says that they ran.
 	var ran []string
 	for check, label := range map[string]string{model.CheckNPM: labelNPM, model.CheckHomebrew: labelBrew, model.CheckPython: labelPython} {
-		if slices.Contains(res.CompletedChecks, check) {
+		if slices.Contains(res.CompletedChecks, check) && (hasBrew || label != labelBrew) {
 			ran = append(ran, label)
 			gaps = slices.DeleteFunc(slices.Clone(gaps), func(g string) bool { return strings.HasPrefix(g, label) })
 		}

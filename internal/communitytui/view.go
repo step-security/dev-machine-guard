@@ -70,7 +70,7 @@ func (m *tui) View() string {
 	screen := lipgloss.NewStyle().Width(w).Render(strings.Join(lines, "\n"))
 	screen = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, screen)
 	if plainSymbols() {
-		return toASCII(screen)
+		return toPlain(screen)
 	}
 	return screen
 }

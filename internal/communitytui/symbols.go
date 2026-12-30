@@ -6,6 +6,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+// toPlain changes a screen to the signs that a plainSymbols terminal can show.
+var toPlain = toASCII
+
 var asciiFor = map[rune]string{
 	'✓': "+", '▸': ">", '•': "-", '·': ".", '…': "*", '←': "<", '→': ">", '↑': "^", '↓': "v",
 	'│': "|", '─': "-", '╭': "+", '╮': "+", '╰': "+", '╯': "+",
