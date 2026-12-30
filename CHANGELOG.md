@@ -15,6 +15,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Fixed
 
+- On Windows, a login file without an access list now counts as readable by everyone (`broad_read_allow_ace_present: true`). Before, the agent reported `false` for it.
 - A container start no longer fails when the backend does not accept the `--environment` label (for example `microvm` on an older backend). The agent sends the start once more without the label, logs one warning, and keeps the label for the next worker start.
 - A device with no PyPI package policy no longer logs `PyPI package-config enforce: ... netrc: no trusted managed host: npmrc: target unusable` on every run. The backend sends a clear to every device that has no policy, and when the agent never wrote a PyPI credential there is nothing to clear. A clear that cannot remove a credential the agent recorded still fails and is logged. The shared "target unusable" error no longer names `.npmrc` when another file caused it.
 - PyPI and Go package policies apply when the agent runs as root in an image without `sudo` (minimal containers and MicroVMs). The agent now runs the user-environment check directly when the target user is root itself and `sudo` is not installed. Before, the policy was not applied, the device reported `verification_failed`, and the log showed `exec: "sudo": executable file not found`.
