@@ -876,7 +876,7 @@ func jsoncDoc(data []byte) (gjson.Result, bool) {
 
 func tomlDoc(data []byte) (gjson.Result, bool) {
 	var m map[string]any
-	if err := toml.Unmarshal(data, &m); err != nil || m == nil {
+	if err := toml.Unmarshal(bytes.TrimPrefix(data, utf8BOM), &m); err != nil || m == nil {
 		return gjson.Result{}, false
 	}
 	return jsonResult(m)

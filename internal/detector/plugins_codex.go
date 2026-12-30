@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"net"
@@ -204,7 +205,7 @@ func (a *codexAdapter) readConfigs() {
 		if absent {
 			continue
 		}
-		if code == "" && toml.Unmarshal(data, &layer.config) != nil {
+		if code == "" && toml.Unmarshal(bytes.TrimPrefix(data, utf8BOM), &layer.config) != nil {
 			code = model.AgentScanErrParseFailed
 		}
 		if code != "" {

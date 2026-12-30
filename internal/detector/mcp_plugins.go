@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -228,7 +229,7 @@ func inspectClient(ctx context.Context, exec executor.Executor, skipper *tcc.Ski
 			if absent {
 				return cfg
 			}
-			if code != "" || toml.Unmarshal(data, &cfg) != nil {
+			if code != "" || toml.Unmarshal(bytes.TrimPrefix(data, utf8BOM), &cfg) != nil {
 				inv.Complete = false
 				return config{}
 			}

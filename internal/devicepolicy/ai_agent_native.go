@@ -404,7 +404,9 @@ func (c *clientFile) load() (err error) {
 		}
 	}
 	c.doc = settingsDoc{toml: strings.HasSuffix(c.rel, ".toml"), data: bytes.Clone(c.source)}
-	if !c.doc.toml {
+	if c.doc.toml {
+		c.doc.data = stripUTF8BOM(c.doc.data)
+	} else {
 		c.doc.data, err = configedit.NormalizeJSONObject(c.doc.data)
 	}
 	return err
@@ -470,25 +472,38 @@ func (c *clientFile) blank() bool {
 }
 
 func (c *clientFile) changed() bool {
-	if len(bytes.TrimSpace(c.source)) == 0 && c.blank() {
+	source := c.source
+	if c.doc.toml {
+		source = stripUTF8BOM(source)
+	}
+	if len(bytes.TrimSpace(source)) == 0 && c.blank() {
 		return false // nothing to say in a file that says nothing
 	}
-	return !bytes.Equal(c.doc.data, c.source)
+	return !bytes.Equal(c.doc.data, source)
 }
 
 // commit replaces the file unless another program changed it since load.
 func (c *clientFile) commit() error {
+	data := c.doc.data
+	// Codex accepts a UTF-8 BOM. Preserve it outside the TOML editor.
+	if c.doc.toml && bytes.HasPrefix(c.source, []byte("\ufeff")) {
+		data = slices.Concat([]byte("\ufeff"), data)
+	}
+	return c.write(data)
+}
+
+func (c *clientFile) write(data []byte) error {
 	if err := c.EnsureParent(); err != nil {
 		return err
 	}
-	ok, err := c.CommitIfUnchanged(c.source, c.existed, c.doc.data, cacheFileMode)
+	ok, err := c.CommitIfUnchanged(c.source, c.existed, data, cacheFileMode)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errClientFileChanged
 	}
-	c.source, c.existed = bytes.Clone(c.doc.data), true
+	c.source, c.existed = bytes.Clone(data), true
 	return nil
 }
 

@@ -714,8 +714,7 @@ func (c *clientFile) restore(before *clientFile) error {
 	if !before.existed {
 		return c.remove()
 	}
-	c.doc.data = before.source
-	return c.commit()
+	return c.write(before.source)
 }
 
 // errSkippedEdit marks settings whose form does not allow an edit. Every other
