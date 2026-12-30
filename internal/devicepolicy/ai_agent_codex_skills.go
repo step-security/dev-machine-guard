@@ -39,34 +39,33 @@ func (d *settingsDoc) editSkills(file string, names []string, owned []ownedEdit)
 	if err := toml.Unmarshal(input, &before); err != nil {
 		return nil, errSkillSetting
 	}
-	removed := 0
 	// A pending write and the last successful write can both have receipts.
-	// Remove only the exact generated block, never a user's unmarked rule.
+	// Codex removes individual tables, but leaves inline arrays together.
+	found := make(map[string]bool)
 	for _, o := range owned {
-		block := codexSkillBlock(o.Added, inline)
-		crlf := strings.ReplaceAll(block, "\n", "\r\n")
-		for _, part := range []string{block, crlf} {
-			// Only tolerate a trimmed blank line at EOF. In the middle
-			// of a file it may be the prefix of a longer pending write.
-			if !inline {
-				trimmed := strings.TrimSuffix(part, "\n")
-				trimmed = strings.TrimSuffix(trimmed, "\r")
-				if bytes.HasSuffix(input, []byte(trimmed)) {
-					part = trimmed
+		if inline {
+			block := inlineSkills(o.Added)
+			for _, newline := range []string{"\n", "\r\n"} {
+				body := strings.ReplaceAll(block, "\n", newline)
+				// A comma on the marker line is ours. Preserve an existing trailing comma.
+				part := newline + body
+				if strings.Contains(raw, ", "+body) {
+					part = ", " + body
+				} else if !strings.Contains(raw, part) {
+					continue
 				}
-			}
-			if inline && !strings.Contains(raw, part) || !inline && !bytes.Contains(input, []byte(part)) {
-				continue
-			}
-			removed += len(o.Added)
-			if inline {
-				if strings.Contains(raw, ","+part) {
-					raw = strings.Replace(raw, ","+part, "", 1)
-				} else {
-					raw = strings.Replace(raw, part, "", 1)
+				raw = strings.Replace(raw, part, "", 1)
+				for _, name := range o.Added {
+					found[name] = true
 				}
-			} else {
-				input = bytes.Replace(input, []byte(part), nil, 1)
+				break
+			}
+			continue
+		}
+		for _, name := range o.Added {
+			if updated, ok := removeSkillTable(input, name); ok {
+				input = updated
+				found[name] = true
 			}
 		}
 	}
@@ -76,29 +75,29 @@ func (d *settingsDoc) editSkills(file string, names []string, owned []ownedEdit)
 	}
 	// A write interrupted before commit can leave a receipt alone.
 	// An unmarked denial still present is ambiguous. Keep its receipt.
-	if removed == 0 {
-		for _, entry := range before.Skills.Config {
-			if entry.Enabled != nil && !*entry.Enabled && slices.ContainsFunc(owned, func(o ownedEdit) bool { return slices.Contains(o.Added, entry.Name) }) {
-				return nil, errSkillSetting
-			}
+	for _, entry := range before.Skills.Config {
+		if !found[entry.Name] && entry.Enabled != nil && !*entry.Enabled && slices.ContainsFunc(owned, func(o ownedEdit) bool { return slices.Contains(o.Added, entry.Name) }) {
+			return nil, errSkillSetting
 		}
 	}
 	var record *ownedEdit
 	if len(names) > 0 {
 		record = &ownedEdit{File: file, Path: codexSkillPath, Added: names}
-		block := codexSkillBlock(names, inline)
 		if inline {
+			block := inlineSkills(names)
 			if !strings.HasSuffix(raw, "]") {
 				return nil, errSkillSetting
 			}
 			head := strings.TrimSuffix(raw, "]")
-			add := head + block + "]"
+			add := head + "\n" + block + "]"
 			if _, err := d.entries(add); err != nil {
-				add = head + "," + block + "]"
+				add = head + ", " + block + "]"
 			}
 			raw = add
 		} else {
-			input = append(input, block...)
+			for _, name := range names {
+				input = append(input, skillTable(name)...)
+			}
 		}
 	}
 	if inline {
@@ -113,7 +112,7 @@ func (d *settingsDoc) editSkills(file string, names []string, owned []ownedEdit)
 	}
 	rules := cfg.Skills.Config
 	// A block inside a multiline string is user text, not a rule.
-	if len(rules) < len(names) || len(rules) != len(before.Skills.Config)-removed+len(names) {
+	if len(rules) < len(names) || len(rules) != len(before.Skills.Config)-len(found)+len(names) {
 		return nil, errSkillSetting
 	}
 	for i, name := range names {
@@ -126,18 +125,40 @@ func (d *settingsDoc) editSkills(file string, names []string, owned []ownedEdit)
 	return record, nil
 }
 
-func codexSkillBlock(names []string, inline bool) string {
-	var b strings.Builder
-	b.WriteString("\n" + skillBlockMarker + "\n")
-	for i, name := range names {
-		if inline {
-			if i > 0 {
-				b.WriteString(",\n")
-			}
-			fmt.Fprintf(&b, `{name = %q, enabled = false}`, name)
-		} else {
-			fmt.Fprintf(&b, "[[skills.config]]\nname = %q\nenabled = false\n", name)
+func skillTable(name string) string {
+	return fmt.Sprintf("\n%s\n[[skills.config]]\nname = %q\nenabled = false\n", skillBlockMarker, name)
+}
+
+func removeSkillTable(input []byte, name string) ([]byte, bool) {
+	table := skillTable(name)
+	for _, part := range []string{table, strings.ReplaceAll(table, "\n", "\r\n")} {
+		start := bytes.Index(input, []byte(part))
+		if start < 0 {
+			continue
 		}
+		end := start + len(part)
+		// Leave disputed tables marked. Removing the header could move a user's key.
+		rest := bytes.TrimLeft(input[end:], " \t\r\n")
+		for len(rest) > 0 && rest[0] == '#' {
+			_, rest, _ = bytes.Cut(rest, []byte("\n"))
+			rest = bytes.TrimLeft(rest, " \t\r\n")
+		}
+		if len(rest) > 0 && rest[0] != '[' {
+			break
+		}
+		return slices.Delete(input, start, end), true
+	}
+	return input, false
+}
+
+func inlineSkills(names []string) string {
+	var b strings.Builder
+	b.WriteString(skillBlockMarker + "\n")
+	for i, name := range names {
+		if i > 0 {
+			b.WriteString(",\n")
+		}
+		fmt.Fprintf(&b, `{name = %q, enabled = false}`, name)
 	}
 	b.WriteByte('\n')
 	return b.String()
