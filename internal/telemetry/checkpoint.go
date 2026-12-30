@@ -297,11 +297,6 @@ func (c *checkpointer) markTruncated(p *Payload) bool {
 	defer c.mu.Unlock()
 	p.Partial = true
 	p.CompletedSections = slices.Clone(c.sections)
-	// Agent configuration is collected only for the final upload. A nil
-	// report or an interrupted phase must leave the stored settings intact.
-	if p.AgentConfig != nil && (c.interrupted == nil || !c.interrupted("agent_config_scan")) {
-		p.CompletedSections = append(p.CompletedSections, "agent_config_scan")
-	}
 	p.PartialReason = partialReasonScanDeadline
 	return true
 }
