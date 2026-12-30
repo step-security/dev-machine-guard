@@ -341,7 +341,7 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		case m.opens():
 			add("Sign in first. If the page did not open, go to:")
 		default:
-			add("Sign in first. In a browser, here or on another machine, go to:")
+			add("To sign in, open this address in a browser, here or on another machine:")
 		}
 		out = append(out, address...)
 		out = append(out, "", spin+" Waiting for the code", "")
