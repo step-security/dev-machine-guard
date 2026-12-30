@@ -261,7 +261,10 @@ func forPerson(exec executor.Executor) executor.Executor {
 		fmt.Println("This scan does not work with sudo here. Nothing was scanned. Run it again without sudo.")
 		os.Exit(1)
 	}
-	return &sudoExecutor{exec, who}
+	if machine, ok := exec.(*executor.Real); ok {
+		return &sudoExecutor{machine, who}
+	}
+	return exec
 }
 
 // become makes this process one of who.
@@ -299,8 +302,8 @@ func become(who *user.User) error {
 
 // sudoExecutor knows who this is now. The system package remembers root.
 type sudoExecutor struct {
-	executor.Executor
-	who *user.User
+	*executor.Real // all of it: the device id is kept with more than the interface has
+	who            *user.User
 }
 
 func (e *sudoExecutor) CurrentUser() (*user.User, error) { return e.who, nil }
@@ -310,8 +313,20 @@ func (e *sudoExecutor) LoggedInUser() (*user.User, error) { return e.who, nil }
 func (e *sudoExecutor) LoggedInUserContext(context.Context) (*user.User, error) { return e.who, nil }
 
 func (e *sudoExecutor) GuardedFiles(roots []string, guard func(string) string, most int64) executor.Executor {
-	return &sudoExecutor{e.Executor.GuardedFiles(roots, guard, most), e.who}
+	return &sudoFiles{e.Real.GuardedFiles(roots, guard, most), e.who}
 }
+
+// sudoFiles is sudoExecutor with limits on the files that it reads.
+type sudoFiles struct {
+	executor.Executor
+	who *user.User
+}
+
+func (e *sudoFiles) CurrentUser() (*user.User, error) { return e.who, nil }
+
+func (e *sudoFiles) LoggedInUser() (*user.User, error) { return e.who, nil }
+
+func (e *sudoFiles) LoggedInUserContext(context.Context) (*user.User, error) { return e.who, nil }
 
 // userHome is the home folder of the person at the keyboard.
 func userHome() (string, error) {
