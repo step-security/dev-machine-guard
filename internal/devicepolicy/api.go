@@ -84,18 +84,19 @@ type policyEnvelope struct {
 	Enforcement string          `json:"enforcement,omitempty"` // "dmg" | "mdm" | ""
 }
 
-// AI policy updates and removals rely on the enrolled HTTPS endpoint. Never
-// follow a redirect with the user identifier, credential or compliance body.
-func doPolicyRequest(client *http.Client, req *http.Request, category string) (*http.Response, error) {
+// AI policies rely on the enrolled HTTPS base URL. Reject an endpoint that
+// swallows the API path, and never forward credentials or reports to a redirect.
+func policyClient(client *http.Client, endpoint, category string) (*http.Client, error) {
 	if category != CategoryAIAgent {
-		return client.Do(req)
+		return client, nil
 	}
-	if req.URL.Scheme != "https" || req.URL.Hostname() == "" || req.URL.User != nil {
-		return nil, errors.New("AI agent policies require an HTTPS endpoint")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(endpoint, "?#") {
+		return nil, errors.New("AI agent policies require an HTTPS base URL")
 	}
 	scoped := *client
 	scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return scoped.Do(req)
+	return &scoped, nil
 }
 
 // Fetcher returns the effective policy for one device + category + target.
@@ -178,6 +179,10 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 		target = TargetVSCode
 	}
 
+	client, err := policyClient(c.http, c.endpoint, category)
+	if err != nil {
+		return EffectivePolicy{}, err
+	}
 	endpoint := c.endpoint +
 		"/v1/" + url.PathEscape(customerID) +
 		"/developer-mdm-agent/run-config?device_id=" + url.QueryEscape(deviceID) +
@@ -195,7 +200,7 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := doPolicyRequest(c.http, req, category)
+	resp, err := client.Do(req)
 	if err != nil {
 		return EffectivePolicy{}, fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}
@@ -445,6 +450,10 @@ func (c *HTTPReporter) Report(ctx context.Context, customerID, deviceID string, 
 		return fmt.Errorf("devicepolicy: marshal report: %w", err)
 	}
 
+	client, err := policyClient(c.http, c.endpoint, r.Category)
+	if err != nil {
+		return err
+	}
 	endpoint := c.endpoint +
 		"/v1/" + url.PathEscape(customerID) +
 		"/developer-mdm-agent/devices/" + url.PathEscape(deviceID) +
@@ -459,7 +468,7 @@ func (c *HTTPReporter) Report(ctx context.Context, customerID, deviceID string, 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := doPolicyRequest(c.http, req, r.Category)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}
