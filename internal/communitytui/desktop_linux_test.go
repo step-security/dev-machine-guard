@@ -1,8 +1,11 @@
 package communitytui
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	osexec "os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -16,7 +19,7 @@ import (
 
 func TestMain(m *testing.M) {
 	// The screens depend on the terminal. The tests start from a usual one.
-	for k, v := range map[string]string{"LC_ALL": "C.UTF-8", "TERM": "xterm-256color", "TMUX": "", "SSH_CONNECTION": "", "SSH_TTY": "", "SUDO_UID": ""} {
+	for k, v := range map[string]string{"LC_ALL": "C.UTF-8", "TERM": "xterm-256color", "TMUX": "", "SSH_CONNECTION": "", "SSH_TTY": "", "SUDO_UID": os.Getenv("TUI_SUDO_TEST")} {
 		_ = os.Setenv(k, v)
 	}
 	canOpen = func() bool { return true }
@@ -161,7 +164,7 @@ func TestCustomerIn(t *testing.T) {
 		{file("template", `{"customer_id":"{{CUSTOMER_ID}}"}`), "", false},
 		{file("broken", `{`), "", true},
 		{dir, "", true},
-		{link, "", true},
+		{link, "", false},
 	} {
 		if got, err := customerIn(c.path); got != c.want || (err != nil) != c.fails {
 			t.Errorf("%s: %q, %v", c.path, got, err)
@@ -169,32 +172,37 @@ func TestCustomerIn(t *testing.T) {
 	}
 }
 
+// Under sudo nothing may run as root: the scan starts programs from the home
+// folder of the person. The rights cannot come back, so this runs in a process
+// of its own.
 func TestSudo(t *testing.T) {
-	old := sudoUser
-	defer func() { sudoUser = old }()
-	home := t.TempDir()
-	alice := &user.User{Username: "alice", Uid: "1000", Gid: "1000", HomeDir: home}
-	sudoUser = func() (*user.User, error) { return alice, nil }
-
-	exec := forPerson(executor.NewReal())
-	if executor.ResolveHome(exec) != home || executor.ResolveHome(exec.GuardedFiles(nil, nil, 1)) != home {
-		t.Error("the scan does not look at the person who ran sudo")
+	if os.Getenv("TUI_SUDO_TEST") != "" {
+		exec := forPerson(executor.NewReal())
+		out, _, _, err := exec.Run(context.Background(), "id", "-u")
+		home, _ := userHome()
+		who, _ := exec.CurrentUser()
+		customer, unread := managedElsewhere()
+		fmt.Println("RESULT", strings.TrimSpace(out), err, home, executor.ResolveHome(exec.GuardedFiles(nil, nil, 1)), who.Uid, exec.IsRoot(), customer, unread)
+		return
 	}
-	if got, err := userHome(); got != home || err != nil {
-		t.Errorf("home %q, %v", got, err)
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
 	}
-	if err := os.Mkdir(filepath.Join(home, ".stepsecurity"), 0o700); err != nil {
-		t.Fatal(err)
+	who, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".stepsecurity", "config.json"), []byte(`{"customer_id":"example"}`), 0o600); err != nil {
-		t.Fatal(err)
+	cmd := osexec.Command("/proc/self/exe", "-test.run=^TestSudo$")
+	cmd.Env = append(os.Environ(), "TUI_SUDO_TEST="+who.Uid)
+	out, err := cmd.CombinedOutput()
+	want := fmt.Sprintf("RESULT %s <nil> %s %s %s false  <nil>", who.Uid, who.HomeDir, who.HomeDir, who.Uid)
+	if err != nil || !strings.Contains(string(out), want) {
+		t.Errorf("got %s, %v\nwant %s", out, err, want)
 	}
-	if got, err := managedElsewhere(); got != "example" || err != nil {
-		t.Errorf("managed by %q, %v", got, err)
-	}
-	sudoUser = func() (*user.User, error) { return nil, errors.New("unknown user") }
-	if _, err := managedElsewhere(); err == nil {
-		t.Error("an unknown person counts as not managed")
+	cmd = osexec.Command("/proc/self/exe", "-test.run=^TestSudo$")
+	cmd.Env = append(os.Environ(), "TUI_SUDO_TEST=3999999")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Run it again without sudo.") {
+		t.Errorf("an unknown person: %s, %v", out, err)
 	}
 }
 
@@ -204,6 +212,8 @@ func TestOwnGroup(t *testing.T) {
 		passwd, group, nss, sssd string
 		want                     bool
 	}{
+		"space, colon":     {passwd, group, "passwd : files extrausers\n", "", false},
+		"no colon":         {passwd, group, "group files ldap\n", "", false},
 		"alone":            {passwd, group, "passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\nhosts: files dns\n", "", true},
 		"no nsswitch":      {passwd, group, "", "", true},
 		"names the owner":  {passwd, strings.Replace(group, "alice:x:1000:", "alice:x:1000:alice", 1), "", "", true},
@@ -217,7 +227,8 @@ func TestOwnGroup(t *testing.T) {
 		"sss":              {passwd, group, "passwd: files sss\n", "[sssd]", false},
 		"damaged database": {passwd + "x\n", group, "", "", false},
 	} {
-		etc := t.TempDir()
+		root := t.TempDir()
+		etc := filepath.Join(root, "etc")
 		for file, text := range map[string]string{"passwd": c.passwd, "group": c.group, "nsswitch.conf": c.nss, "sssd/sssd.conf": c.sssd} {
 			if text == "" {
 				continue
@@ -230,8 +241,20 @@ func TestOwnGroup(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got := ownGroup(1000, 1000, etc); got != c.want {
+		if got := ownGroup(1000, 1000, root); got != c.want {
 			t.Errorf("%s: got %v", name, got)
+		}
+		if name == "alone" { // systemd can add a member that no file in /etc names
+			for _, extra := range []string{"etc/userdb/bob:alice.membership", "run/systemd/userdb/io.systemd.Home"} {
+				path := filepath.Join(root, extra)
+				if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, nil, 0o600)); err != nil {
+					t.Fatal(err)
+				}
+				if ownGroup(1000, 1000, root) {
+					t.Errorf("closed in spite of %s", extra)
+				}
+				_ = os.Remove(path)
+			}
 		}
 	}
 }
@@ -263,7 +286,7 @@ func TestClosedModes(t *testing.T) {
 // A home folder with mode 0750 can still let in one more person.
 func TestAccessList(t *testing.T) {
 	dir := t.TempDir()
-	if hasList(dir, "system.posix_acl_access") {
+	if hasACL(dir) {
 		t.Error("a new folder has no access list")
 	}
 	list := []byte{2, 0, 0, 0}
@@ -280,7 +303,7 @@ func TestAccessList(t *testing.T) {
 	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o750 || closed(dir, fi) {
 		t.Errorf("a folder that lets one more person in counts as closed: %v %v", fi.Mode(), err)
 	}
-	if !hasList(filepath.Join(dir, "missing"), "system.posix_acl_access") {
+	if !hasACL(filepath.Join(dir, "missing")) {
 		t.Error("an unknown folder must not count as closed")
 	}
 }

@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,7 +25,7 @@ func closed(dir string, fi os.FileInfo) bool {
 		return true // with an access list, these bits are the most that it can allow
 	}
 	// Ubuntu makes home folders 0750, with a group that has only their owner in it.
-	return !hasList(dir, "system.posix_acl_access") && ownGroup(st.Uid, st.Gid, "/etc")
+	return !hasACL(dir) && ownGroup(st.Uid, st.Gid, "/")
 }
 
 // modesCount reports whether the modes of the folder decide who gets in. On a
@@ -37,51 +39,52 @@ func modesCount(dir string) bool {
 	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC,
 		unix.F2FS_SUPER_MAGIC, unix.ECRYPTFS_SUPER_MAGIC, 0x2fc12fc1 /* ZFS */, 0xca451a4e /* bcachefs */ :
 		return true
-	case unix.NFS_SUPER_MAGIC:
-		return !hasList(dir, "system.nfs4_acl")
 	}
 	return false
 }
 
-// hasList reports whether the folder has this kind of access list, or whether
-// that is unknown.
-func hasList(dir, kind string) bool {
-	_, err := unix.Getxattr(dir, kind, nil)
+// hasACL reports whether the folder has an access list, or whether that is unknown.
+func hasACL(dir string) bool {
+	_, err := unix.Getxattr(dir, "system.posix_acl_access", nil)
 	return !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP)
 }
 
-// ownGroup reports whether nobody but uid is in the group gid. etc is the
-// folder with the user database.
-func ownGroup(uid, gid uint32, etc string) bool {
-	if sw, err := os.ReadFile(etc + "/nsswitch.conf"); err == nil { // #nosec G304 -- fixed place
-		for l := range strings.Lines(string(sw)) {
-			l, _, _ = strings.Cut(l, "#")
-			db, from, _ := strings.Cut(strings.TrimSpace(l), ":")
-			if db != "passwd" && db != "group" && db != "initgroups" {
-				continue
-			}
-			for _, f := range strings.Fields(from) {
-				if f == "sss" && !hasSSSD(etc) {
-					continue // Ubuntu names it, also when it is not set up
-				}
-				if !slices.Contains([]string{"files", "compat", "systemd", "altfiles", "[SUCCESS=merge]"}, f) {
-					return false // people from elsewhere, for example a company directory
-				}
+// ownGroup reports whether nobody but uid is in the group gid. It reads the
+// user database below root, and says no when people can come from elsewhere,
+// for example from a company directory.
+func ownGroup(uid, gid uint32, root string) bool {
+	etc := filepath.Join(root, "etc")
+	sw, err := os.ReadFile(filepath.Join(etc, "nsswitch.conf")) // #nosec G304 -- fixed place
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	for l := range strings.Lines(string(sw)) {
+		l, _, _ = strings.Cut(l, "#")
+		// The C library takes the name up to a space or a colon.
+		f := strings.FieldsFunc(l, func(r rune) bool { return r == ':' || unicode.IsSpace(r) })
+		if len(f) == 0 || f[0] != "passwd" && f[0] != "group" && f[0] != "initgroups" {
+			continue
+		}
+		for _, from := range f[1:] {
+			switch {
+			case from == "files", from == "compat", from == "[SUCCESS=merge]":
+			case from == "sss" && !hasSSSD(etc): // Ubuntu names it, also when it is not set up
+			case from == "systemd" && !hasUserDB(root):
+			default:
+				return false
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false
 	}
 	name, found, mixed := "", false, false
 	id, owner := strconv.FormatUint(uint64(gid), 10), strconv.FormatUint(uint64(uid), 10)
-	okUsers := eachEntry(etc+"/passwd", 4, func(f []string) {
+	okUsers := eachEntry(filepath.Join(etc, "passwd"), 4, func(f []string) {
 		if f[2] == owner {
 			name = f[0]
 		} else if f[3] == id {
 			mixed = true
 		}
 	})
-	okGroups := eachEntry(etc+"/group", 4, func(f []string) {
+	okGroups := eachEntry(filepath.Join(etc, "group"), 4, func(f []string) {
 		if f[2] != id {
 			return
 		}
@@ -100,6 +103,21 @@ func hasSSSD(etc string) bool {
 	_, err := os.Stat(etc + "/sssd/sssd.conf")
 	more, moreErr := os.ReadDir(etc + "/sssd/conf.d")
 	return !errors.Is(err, os.ErrNotExist) || len(more) > 0 || moreErr != nil && !errors.Is(moreErr, os.ErrNotExist)
+}
+
+// hasUserDB reports whether systemd knows people or members that the files in
+// /etc do not name, or whether that is unknown.
+func hasUserDB(root string) bool {
+	for _, dir := range []string{"etc/userdb", "run/userdb", "run/host/userdb", "usr/local/lib/userdb", "usr/lib/userdb"} {
+		if files, err := os.ReadDir(filepath.Join(root, dir)); len(files) > 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	// These only pass on the files above, or name accounts of services and containers.
+	known := []string{"io.systemd.DropIn", "io.systemd.DynamicUser", "io.systemd.Machine", "io.systemd.Multiplexer", "io.systemd.NameServiceSwitch"}
+	services, err := os.ReadDir(filepath.Join(root, "run/systemd/userdb"))
+	return err != nil && !errors.Is(err, os.ErrNotExist) ||
+		slices.ContainsFunc(services, func(s os.DirEntry) bool { return !slices.Contains(known, s.Name()) })
 }
 
 // eachEntry calls f with the fields of every line, and reports whether all of

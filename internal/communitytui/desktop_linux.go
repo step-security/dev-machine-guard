@@ -27,9 +27,8 @@ import (
 
 // --- where the person sits ---
 
-// display reports which screens of this machine the person looks at. Over SSH
-// that is only an X display that SSH brings along, never the local one.
-func display() (x, wayland bool) {
+// overSSH reports whether the person sits at another machine.
+func overSSH() bool {
 	remote := os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != ""
 	if os.Getenv("TMUX") != "" {
 		// A tmux session outlives the connection that it was started from.
@@ -38,7 +37,13 @@ func display() (x, wayland bool) {
 			remote = strings.HasPrefix(string(out), "SSH_CONNECTION=")
 		}
 	}
-	d := os.Getenv("DISPLAY")
+	return remote
+}
+
+// display reports which screens of this machine the person looks at. Over SSH
+// that is only an X display that SSH brings along, never the local one.
+func display() (x, wayland bool) {
+	d, remote := os.Getenv("DISPLAY"), overSSH()
 	local := strings.HasPrefix(d, ":") || strings.HasPrefix(d, "unix:")
 	return d != "" && !(remote && local), os.Getenv("WAYLAND_DISPLAY") != "" && !remote
 }
@@ -46,7 +51,7 @@ func display() (x, wayland bool) {
 // windowsProgram finds a program of the Windows that runs this WSL, or returns "".
 func windowsProgram(name string) string {
 	kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
-	if !strings.Contains(strings.ToLower(string(kernel)), "microsoft") || os.Getenv("SSH_CONNECTION") != "" {
+	if !strings.Contains(strings.ToLower(string(kernel)), "microsoft") {
 		return ""
 	}
 	path, _ := osexec.LookPath(name)
@@ -73,7 +78,7 @@ var copyWays = sync.OnceValue(func() (ways []func(string) error) {
 			ways = append(ways, func(text string) error { return feed(text, path, args...) })
 		}
 	}
-	if clip := windowsProgram("clip.exe"); clip != "" {
+	if clip := windowsProgram("clip.exe"); clip != "" && !overSSH() {
 		add(clip)
 	}
 	x, wayland := display()
@@ -156,6 +161,11 @@ func terminalCopies() bool {
 			return false
 		}
 		got = append(got, b[:n]...)
+		if slices.Contains(b[:n], 3) { // Ctrl-C
+			_ = term.Restore(tty.Fd(), old)
+			_ = unix.Kill(os.Getpid(), unix.SIGINT)
+			return false
+		}
 		if m := deviceAttributes.FindSubmatch(got); m != nil {
 			return slices.Contains(strings.Split(string(m[1]), ";"), "52")
 		}
@@ -167,10 +177,10 @@ func terminalCopies() bool {
 
 // opener is the program that opens an address in the browser of the person, or nil.
 var opener = sync.OnceValue(func() []string {
-	if os.Getenv("SUDO_UID") != "" && os.Geteuid() == 0 {
-		return nil // a browser does not start as root on the desktop of someone else
+	if os.Getenv("SUDO_UID") != "" {
+		return nil // sudo removes what a browser needs to find the desktop
 	}
-	if run := windowsProgram("rundll32.exe"); run != "" {
+	if run := windowsProgram("rundll32.exe"); run != "" && !overSSH() {
 		return []string{run, "url.dll,FileProtocolHandler"}
 	}
 	// Without a display, xdg-open starts a browser that draws in this terminal.
@@ -187,8 +197,12 @@ var canOpen = func() bool { return opener() != nil }
 // openURL opens the address in the browser. It returns when the program that
 // opens it has ended.
 func openURL(url string) error {
-	o := opener()
-	return command(o[0], append(slices.Clone(o[1:]), url)...).Run()
+	o, start := opener(), time.Now()
+	err := command(o[0], append(slices.Clone(o[1:]), url)...).Run()
+	if time.Since(start) > 10*time.Second {
+		return nil // it was the browser itself, and it did open
+	}
+	return err
 }
 
 // --- terminal ---
@@ -231,52 +245,76 @@ func plainSymbols() bool {
 
 // --- the person, also under sudo ---
 
-// sudoUser is the person who ran sudo, or nil without sudo.
-var sudoUser = sync.OnceValues(func() (*user.User, error) {
+// forPerson gives up the rights of root under sudo, for good, and goes on as the
+// person who ran sudo. The scan starts programs that it finds in the home folder
+// of that person, and none of them may run as root.
+func forPerson(exec executor.Executor) executor.Executor {
 	id := os.Getenv("SUDO_UID")
 	if os.Geteuid() != 0 || id == "" || id == "0" {
-		return nil, nil
+		return exec
 	}
-	return user.LookupId(id)
-})
-
-// forPerson makes the scan look at the person who ran sudo, not at root.
-func forPerson(exec executor.Executor) executor.Executor {
-	machine, ok := exec.(*executor.Real)
-	if who, _ := sudoUser(); ok && who != nil {
-		return &sudoExecutor{machine, who}
+	who, err := user.LookupId(id)
+	if err == nil {
+		err = become(who)
 	}
-	return exec
+	if err != nil {
+		fmt.Println("This scan does not work with sudo here. Nothing was scanned. Run it again without sudo.")
+		os.Exit(1)
+	}
+	return &sudoExecutor{exec, who}
 }
 
+// become makes this process one of who.
+func become(who *user.User) error {
+	uid, err := strconv.Atoi(who.Uid)
+	if err != nil {
+		return err
+	}
+	gid, err := strconv.Atoi(who.Gid)
+	if err != nil {
+		return err
+	}
+	ids, err := who.GroupIds()
+	if err != nil {
+		return err
+	}
+	groups := []int{gid}
+	for _, id := range ids {
+		if n, err := strconv.Atoi(id); err == nil {
+			groups = append(groups, n)
+		}
+	}
+	// The user goes last: after that the others cannot change.
+	if err := errors.Join(syscall.Setgroups(groups), syscall.Setgid(gid), syscall.Setuid(uid)); err != nil {
+		return err
+	}
+	if os.Getuid() != uid || os.Geteuid() != uid || syscall.Setuid(0) == nil {
+		return errors.New("still root")
+	}
+	if unix.Access(".", unix.R_OK|unix.X_OK) != nil {
+		_ = os.Chdir(who.HomeDir) // some programs do not start in a folder that they cannot read
+	}
+	return errors.Join(os.Setenv("HOME", who.HomeDir), os.Setenv("USER", who.Username), os.Setenv("LOGNAME", who.Username))
+}
+
+// sudoExecutor knows who this is now. The system package remembers root.
 type sudoExecutor struct {
-	*executor.Real
+	executor.Executor
 	who *user.User
 }
+
+func (e *sudoExecutor) CurrentUser() (*user.User, error) { return e.who, nil }
 
 func (e *sudoExecutor) LoggedInUser() (*user.User, error) { return e.who, nil }
 
 func (e *sudoExecutor) LoggedInUserContext(context.Context) (*user.User, error) { return e.who, nil }
 
 func (e *sudoExecutor) GuardedFiles(roots []string, guard func(string) string, most int64) executor.Executor {
-	return &sudoFiles{e.Real.GuardedFiles(roots, guard, most), e.who}
+	return &sudoExecutor{e.Executor.GuardedFiles(roots, guard, most), e.who}
 }
-
-// sudoFiles is sudoExecutor with a limit on the files it reads.
-type sudoFiles struct {
-	executor.Executor
-	who *user.User
-}
-
-func (e *sudoFiles) LoggedInUser() (*user.User, error) { return e.who, nil }
-
-func (e *sudoFiles) LoggedInUserContext(context.Context) (*user.User, error) { return e.who, nil }
 
 // userHome is the home folder of the person at the keyboard.
 func userHome() (string, error) {
-	if who, _ := sudoUser(); who != nil && who.HomeDir != "" {
-		return who.HomeDir, nil
-	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return home, nil
 	}
@@ -290,34 +328,16 @@ func userHome() (string, error) {
 	return who.HomeDir, nil
 }
 
-// giveToPerson makes the person who ran sudo the owner of a file.
-func giveToPerson(f *os.File) error {
-	who, _ := sudoUser()
-	if who == nil {
-		return nil
-	}
-	uid, err := strconv.Atoi(who.Uid)
-	if err != nil {
-		return err
-	}
-	gid, err := strconv.Atoi(who.Gid)
-	if err != nil {
-		return err
-	}
-	return f.Chown(uid, gid)
-}
+// giveToPerson has nothing to do: forPerson made this process one of the person.
+func giveToPerson(*os.File) error { return nil }
 
 // managedElsewhere looks for an agent of a company that managedBy cannot see:
 // the one of the person who ran sudo, and on WSL the one of Windows. An error
 // means that there is one, or that there can be one, and nobody knows whose.
 func managedElsewhere() (customer string, err error) {
 	var places []string
-	who, err := sudoUser()
-	if err != nil {
-		return "", err
-	}
-	if who != nil {
-		places = append(places, filepath.Join(who.HomeDir, ".stepsecurity", "config.json"))
+	if home, err := userHome(); err == nil && os.Getenv("SUDO_UID") != "" {
+		places = append(places, filepath.Join(home, ".stepsecurity", "config.json"))
 	}
 	if run := windowsProgram("rundll32.exe"); run != "" { // <drive>/Windows/System32/rundll32.exe
 		drive := filepath.Dir(filepath.Dir(filepath.Dir(run)))
@@ -333,8 +353,7 @@ func managedElsewhere() (customer string, err error) {
 
 // customerIn reads the customer id in the config of an agent, "" when there is none.
 func customerIn(path string) (string, error) {
-	// Root reads a file of someone else here: no link, and nothing that blocks.
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0) // #nosec G304 -- fixed place of the agent
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0) // #nosec G304 -- fixed place of the agent
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
