@@ -341,7 +341,7 @@ func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
 
 // counts returns the current decision totals, nil when reporting is off or they
 // are unavailable.
-func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
+func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *MCPCounts {
 	if !r.state.canCount(p) {
 		if err := purgeActivity(r.Target, false); err != nil {
 			r.warnf("could not remove decision totals: %v", err)
@@ -362,7 +362,7 @@ func (r *AIAgentReconciler) counts(p, prior *aiPolicy) *AIAgentCounts {
 	return counts
 }
 
-func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *AIAgentCounts) error {
+func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *aiPolicy, counts *MCPCounts) error {
 	// A missing or disabled hook can leave clean-looking zeros even when calls
 	// go through. Keep any decisions we did observe, even under a higher-priority error.
 	if counts != nil && (r.reasons[aiReasonManagedConflict] || r.reasons[aiReasonUnsupportedClient] || r.reasons[aiReasonUntrustedHook]) {
@@ -371,7 +371,7 @@ func (r *AIAgentReconciler) report(ctx context.Context, reason, hash string, p *
 	rep := ComplianceReport{
 		Category: CategoryAIAgent, Target: r.Target, State: aiReasonState[reason], EvaluatedHash: hash,
 		AgentVersion: AgentVersion(), Platform: r.Platform, EvaluatedEnforcement: enforcementDMG,
-		UserToken: r.UserToken, AIAgent: &AIAgentReport{Reason: reason, Counts: counts},
+		UserToken: r.UserToken, AIAgent: &AIAgentReport{Reason: reason, MCPCounts: counts},
 	}
 	if p != nil {
 		rep.AIAgent.ProfileID, rep.AIAgent.PolicyID, rep.AIAgent.GrantID = p.ProfileID, p.PolicyID, p.GrantID
@@ -414,14 +414,8 @@ func (r *AIAgentReconciler) applyClaude(ctx context.Context, rules *aiRules, ver
 	if slices.ContainsFunc(inv.Callbacks, func(c detector.MCPCallback) bool { return !rules.admits(r.Target, c.Server, c.Tool) }) {
 		r.fail(aiReasonUnsupportedSource, nil)
 	}
-	_, wrote, err := r.edit(r.handlerFile(), edits)
-	if err != nil {
+	if _, _, err := r.edit(r.handlerFile(), edits); err != nil {
 		r.fail(aiReasonWriteFailed, err)
-	}
-	// Open chats may still be using the previous executable after an update.
-	// Treat replacing the command like installing it for the first time.
-	if wrote && !r.handlers.current && len(r.reasons) == 0 {
-		r.fail(aiReasonReloadUnverified, nil)
 	}
 	return matched
 }
@@ -946,33 +940,11 @@ func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventor
 			for i, n := range group.Names {
 				names[i] = jsonString(n)
 			}
-			if group.Mode == aiModeBlock {
-				edit = settingsEdit{path: append(path, "disabled_tools"), add: names}
-			} else {
-				edit = settingsEdit{path: append(path, "enabled_tools"), replace: func(base string) (string, error) {
-					return onlyTools(base, names)
-				}}
-			}
+			edit = settingsEdit{path: append(path, "disabled_tools"), add: names}
 		}
 		edits = append(edits, edit)
 	}
 	return edits, labeled, matched, missingNative
-}
-
-// onlyTools narrows an enabled_tools list to names, or starts one.
-func onlyTools(base string, names []string) (string, error) {
-	if base == "" {
-		return configedit.RawArray(names), nil
-	}
-	have, err := (&settingsDoc{toml: true}).entries(base)
-	if err != nil {
-		return "", err
-	}
-	kept := slices.DeleteFunc(slices.Clone(have), func(n string) bool { return !slices.Contains(names, n) })
-	if len(kept) == len(have) {
-		return base, nil
-	}
-	return configedit.RawArray(kept), nil
 }
 
 // clear removes the recorded edits and our exact hook. A missing record

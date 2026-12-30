@@ -359,15 +359,15 @@ type ComplianceReport struct {
 // AIAgentReport is the AI agent part of a compliance report. A removal report
 // carries only the reason.
 type AIAgentReport struct {
-	ProfileID string         `json:"profile_id,omitempty"`
-	PolicyID  string         `json:"policy_id,omitempty"`
-	GrantID   string         `json:"grant_id,omitempty"`
-	Reason    string         `json:"reason"`
-	Counts    *AIAgentCounts `json:"counts,omitempty"`
+	ProfileID string     `json:"profile_id,omitempty"`
+	PolicyID  string     `json:"policy_id,omitempty"`
+	GrantID   string     `json:"grant_id,omitempty"`
+	Reason    string     `json:"reason"`
+	MCPCounts *MCPCounts `json:"mcp_counts,omitempty"`
 }
 
-// AIAgentCounts are running totals of local decisions, not per-call records.
-type AIAgentCounts struct {
+// MCPCounts are running totals of observed MCP hook decisions for one grant.
+type MCPCounts struct {
 	Passed     int64 `json:"passed"`
 	Denied     int64 `json:"denied"`
 	Incomplete bool  `json:"incomplete"`

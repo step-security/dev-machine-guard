@@ -81,10 +81,7 @@ func isClientFile(target, rel string) bool {
 	return filepath.IsLocal(rel) && slices.Contains(names, filepath.Base(rel))
 }
 
-var (
-	trustedHashRE = regexp.MustCompile(`^["']sha256:[0-9a-f]{64}["']$`)
-	toolListRE    = regexp.MustCompile(`^\[\s*(?:["'][A-Za-z0-9._-]{1,128}["']\s*,?\s*)*\]$`)
-)
+var trustedHashRE = regexp.MustCompile(`^["']sha256:[0-9a-f]{64}["']$`)
 
 // plainTOML reports whether raw is a value this agent may store to put back
 // later: the expected kind, and nothing a user could have written beside it.
@@ -92,8 +89,6 @@ func plainTOML(key, raw string) bool {
 	switch key {
 	case "enabled":
 		return raw == "true" || raw == "false"
-	case "enabled_tools":
-		return toolListRE.MatchString(raw)
 	case "trusted_hash":
 		return trustedHashRE.MatchString(raw)
 	}

@@ -246,18 +246,13 @@ func (r *aiRules) valid(target string) bool {
 		other := labels[label]
 		// A group on a server the list already denies could never apply.
 		if !validServerName(target, g.Server) || groups[label] || (other != "" && other != g.Server) ||
-			listed[g.Server] != (r.Mode == aiModeAllow) || g.Mode == aiModeAllow && suffixed(g.Server) ||
-			(g.Mode != aiModeBlock && (g.Mode != aiModeAllow || target == TargetClaudeCode)) || len(g.Names) == 0 {
+			listed[g.Server] != (r.Mode == aiModeAllow) || g.Mode != aiModeBlock || len(g.Names) == 0 {
 			return false
 		}
 		groups[label] = true
 		tools := map[string]bool{}
 		for _, n := range g.Names {
 			if !validToolName(target, n) || tools[mcpLabel(target, n)] {
-				return false
-			}
-			// An allowed tool must reach the hook under exactly this name.
-			if g.Mode == aiModeAllow && (mcpLabel(target, n) != n || strings.Contains(n, "__") || suffixed(n)) {
 				return false
 			}
 			tools[mcpLabel(target, n)] = true
@@ -321,13 +316,7 @@ func (r *aiRules) admits(target, server, tool string) bool {
 		return false
 	}
 	g := r.toolRules(target, server)
-	switch {
-	case g == nil:
-		return true
-	case g.Mode == aiModeAllow:
-		return slices.Contains(g.Names, tool)
-	}
-	return !containsLabel(target, g.Names, tool)
+	return g == nil || !containsLabel(target, g.Names, tool)
 }
 
 func (r *aiRules) toolRules(target, server string) *aiToolRules {

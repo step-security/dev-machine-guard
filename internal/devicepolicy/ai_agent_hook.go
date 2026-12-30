@@ -226,8 +226,8 @@ type activityFile struct {
 }
 
 type activityCount struct {
-	GrantID string `json:"grant_id"`
-	AIAgentCounts
+	GrantID   string `json:"grant_id"`
+	MCPCounts `json:"mcp_counts"`
 }
 
 // updateActivity runs fn on the totals under their own short lock and replaces
@@ -266,7 +266,7 @@ func updateActivity(wait time.Duration, fn func(f *activityFile, lost bool) (cha
 	}
 	for target := range f.Targets {
 		// Impossible or missing totals are dropped, and start again as incomplete.
-		raw := gjson.GetBytes(data, "targets."+target)
+		raw := gjson.GetBytes(data, "targets."+target+".mcp_counts")
 		if !validTotal(raw.Get("passed")) || !validTotal(raw.Get("denied")) || !raw.Get("incomplete").IsBool() {
 			delete(f.Targets, target)
 		}
@@ -323,7 +323,7 @@ func countDecision(target, grant string, passed bool, snapshot []byte) error {
 		}
 		c := f.Targets[target]
 		if c == nil || c.GrantID != grant {
-			c = &activityCount{GrantID: grant, AIAgentCounts: AIAgentCounts{Incomplete: true}}
+			c = &activityCount{GrantID: grant, MCPCounts: MCPCounts{Incomplete: true}}
 			f.Targets[target] = c
 		}
 		n := &c.Denied
@@ -341,8 +341,8 @@ func countDecision(target, grant string, passed bool, snapshot []byte) error {
 
 // activityCounts returns the totals for a grant, starting them when the grant
 // is new. Totals that should exist and do not are restarted as incomplete.
-func activityCounts(target, grant string, newGrant bool) (*AIAgentCounts, error) {
-	var out *AIAgentCounts
+func activityCounts(target, grant string, newGrant bool) (*MCPCounts, error) {
+	var out *MCPCounts
 	err := updateActivity(activityLockWait, func(f *activityFile, lost bool) bool {
 		if !reportingAllowed(target, grant, nil) {
 			return false
@@ -350,10 +350,10 @@ func activityCounts(target, grant string, newGrant bool) (*AIAgentCounts, error)
 		c := f.Targets[target]
 		known := c != nil && c.GrantID == grant
 		if !known {
-			c = &activityCount{GrantID: grant, AIAgentCounts: AIAgentCounts{Incomplete: lost || !newGrant}}
+			c = &activityCount{GrantID: grant, MCPCounts: MCPCounts{Incomplete: lost || !newGrant}}
 			f.Targets[target] = c
 		}
-		out = &c.AIAgentCounts
+		out = &c.MCPCounts
 		return !known
 	})
 	if err != nil {
