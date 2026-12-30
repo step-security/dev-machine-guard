@@ -1420,6 +1420,11 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (err err
 	fmt.Fprintln(os.Stderr)
 	endPhase(phaseCtx, phaseCancel, tracker, log, "agent_config_scan")
 	postPhase()
+	// A nil report means the configuration was not read. It is never listed,
+	// so the backend keeps the stored settings.
+	if skillsResult.AgentConfig != nil {
+		cp.complete(ctx, func(p *Payload) { p.AgentConfig = skillsResult.AgentConfig }, "agent_config_scan")
+	}
 
 	phaseCtx, phaseCancel = startPhase(ctx, tracker, "agent_plugins_scan")
 	log.Progress("Collecting agent plugins...")

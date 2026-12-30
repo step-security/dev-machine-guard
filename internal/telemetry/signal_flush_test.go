@@ -84,6 +84,7 @@ func withSignalAfterPhase(t *testing.T, b *uploadBackend, phase string, sig os.S
 type signalScan struct {
 	startID, partial, first string
 	npmPython               bool // scan node and python too
+	agentConfig             bool // give the agent configuration scan a settings file to read
 	dir                     string
 }
 
@@ -111,6 +112,12 @@ func (s *signalScan) run(t *testing.T) error {
 	m.SetUsername("test-user")
 	m.SetHomeDir(dir)
 	m.SetFile("/sys/class/dmi/id/product_serial", []byte("HW-123"))
+	if s.agentConfig {
+		// The local environment: the mock has no login-shell snapshot, which
+		// would otherwise withhold the agent configuration.
+		m.SetUsername("root")
+		m.SetFile(filepath.Join(dir, ".claude.json"), []byte("{}"))
+	}
 	off, on := false, true
 	npmPython := &off
 	if s.npmPython {
@@ -252,6 +259,32 @@ func TestSignalFlushSkipsAPhaseThatHitItsBudget(t *testing.T) {
 	}
 	if got := sectionsOf(t, h.uploadsAtExit[0]); !slices.Equal(got, []string{"ide_scan", "ai_tools_scan"}) {
 		t.Errorf("completed_sections %v, want [ide_scan ai_tools_scan]", got)
+	}
+}
+
+// A signal after the agent configuration phase sends the configuration and
+// lists agent_config_scan, like any other completed section.
+func TestSignalFlushCarriesCompletedAgentConfig(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv(envCheckpointMax, "0")
+	b := &uploadBackend{}
+	b.start(t)
+	// The signal lands as agent_plugins_scan ends, before it is recorded.
+	h := withSignalAfterPhase(t, b, "agent_plugins_scan", syscall.SIGTERM)
+	scan := &signalScan{startID: testStartID, partial: "1", first: "1", agentConfig: true}
+	if err := scan.run(t); !errors.Is(err, errSignalFlushed) {
+		t.Fatalf("Run = %v, want errSignalFlushed", err)
+	}
+	if len(h.uploadsAtExit) != 1 {
+		t.Fatalf("got %d uploads at exit, want only the signal upload", len(h.uploadsAtExit))
+	}
+	p := h.uploadsAtExit[0]
+	sections := sectionsOf(t, p)
+	if !slices.Contains(sections, "agent_config_scan") || slices.Contains(sections, "agent_plugins_scan") {
+		t.Errorf("completed_sections %v, want agent_config_scan and not agent_plugins_scan", sections)
+	}
+	if len(p["agent_config"]) == 0 || string(p["agent_config"]) == "null" {
+		t.Error("signal upload lists agent_config_scan without the configuration")
 	}
 }
 

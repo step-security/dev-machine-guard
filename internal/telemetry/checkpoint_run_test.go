@@ -473,6 +473,37 @@ func TestRun_TruncatedContainerScanFinalUploadIsPartial(t *testing.T) {
 	}
 }
 
+// An agent configuration phase that hits its budget sends no configuration and
+// is not listed, so the backend keeps the stored settings. The final upload is
+// partial.
+func TestRun_InterruptedAgentConfigIsNotListed(t *testing.T) {
+	withFastBackoff(t)
+	t.Setenv("STEPSEC_PHASE_BUDGET_AGENT_CONFIG_SCAN", "1ns")
+	b := &uploadBackend{}
+	b.start(t)
+	m, cfg := setupContainerScan(t, testStartID, "1", "")
+	m.SetUsername("root")
+	m.SetFile(filepath.Join(cfg.SearchDirs[0], ".claude.json"), []byte("{}"))
+	if err := Run(m, progress.NewNoop(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	ups := b.uploads()
+	final := ups[len(ups)-1]
+	if string(final["partial"]) != "true" || str(final["partial_reason"]) != partialReasonScanDeadline {
+		t.Fatalf("final upload partial=%s reason=%s, want a scan_deadline partial upload", final["partial"], final["partial_reason"])
+	}
+	sections := sectionsOf(t, final)
+	if slices.Contains(sections, "agent_config_scan") {
+		t.Errorf("final upload lists agent_config_scan, which hit its budget: %v", sections)
+	}
+	if _, ok := final["agent_config"]; ok {
+		t.Errorf("final upload carries agent_config from an interrupted phase: %s", final["agent_config"])
+	}
+	if !slices.Contains(sections, "agent_plugins_scan") {
+		t.Errorf("final upload sections %v lack agent_plugins_scan", sections)
+	}
+}
+
 // A scan that was not cut short, or whose only overrun was a phase that fills
 // no section, uploads its final payload complete, as before.
 func TestRun_UntruncatedContainerScanFinalUploadIsComplete(t *testing.T) {
