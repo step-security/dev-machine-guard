@@ -9,15 +9,11 @@ package communitytui
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
 	"os"
-	osexec "os/exec"
 	"os/signal"
-	"runtime"
 	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -28,7 +24,6 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/progress"
-	"github.com/step-security/dev-machine-guard/internal/winproc"
 )
 
 type phase int
@@ -76,7 +71,8 @@ type (
 		err     error
 	}
 	uploadedMsg struct{ err error }
-	copiedMsg   struct { // the code is on the clipboard, or err says why not
+	openedMsg   struct{ err error } // the browser was started, or err says why not
+	copiedMsg   struct {            // the code is on the clipboard, or err says why not
 		attempt int
 		err     error
 	}
@@ -111,6 +107,7 @@ type tui struct {
 	attempt int // sign-in attempt; answers to a cancelled one are ignored
 	sent    sent
 	copied  bool // the code on the screen was copied
+	noOpen  bool // the browser did not open, so the screen gives the address
 	account string
 	flash   string
 	problem problem
@@ -121,21 +118,26 @@ var errScanFailed = errors.New("the scan did not finish")
 // Run runs the interactive scan. Without a terminal to draw in, which is how a
 // script or an AI agent runs it, it saves the report and prints the main points.
 func Run(exec executor.Executor, cfg *cli.Config) error {
+	exec = forPerson(exec)
 	api, customer := clientFromEnv(), managedBy()
+	var unread error
+	if api != nil && customer == "" {
+		customer, unread = managedElsewhere()
+	}
 	if demo := demoMode(); demo != "" {
-		api, customer = demoClient(demo), ""
+		api, customer, unread = demoClient(demo), "", nil
 		if demo == "managed" || demo == "blocked" {
 			customer = "example"
 		}
 	}
-	if ok, err := api.allowed(customer); err != nil {
+	if ok, err := api.allowed(customer); cmp.Or(unread, err) != nil {
 		api.report(stepStopped)
 		return errors.New("your company manages this device, and its settings could not be read. Nothing was scanned. Check your internet connection, then try again")
 	} else if !ok {
 		fmt.Println(reportsOffText + " Nothing was scanned.")
 		return nil
 	}
-	if cfg.NonInteractive || !term.IsTerminal(os.Stdout.Fd()) {
+	if cfg.NonInteractive || !term.IsTerminal(os.Stdout.Fd()) || !canDraw() {
 		return runPlain(exec, cfg)
 	}
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
@@ -144,6 +146,7 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 		opts = append(opts, tea.WithInputTTY())
 	}
 
+	canCopy() // now, because it can ask the terminal, which the app is about to own
 	m := &tui{api: api, customer: customer}
 	p := tea.NewProgram(m, opts...)
 	m.collect = func() (*model.ScanResult, error) {
@@ -258,11 +261,14 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notSent("Check your internet connection, then try again."), m.openReport)
 		}
 		m.api = msg.api
-		if !m.api.linked {
-			openBrowser(m.api.page)
-		}
 		m.enter(phWait)
+		if !m.api.linked {
+			return m, tea.Batch(m.openPage(), m.poll())
+		}
 		return m, m.poll()
+
+	case openedMsg:
+		m.noOpen = msg.err != nil
 
 	case pollMsg:
 		if m.phase != phWait || msg.attempt != m.attempt {
@@ -326,9 +332,9 @@ func (m *tui) key(key string) (tea.Model, tea.Cmd) {
 	case phWait:
 		switch key {
 		case "enter":
-			openBrowser(m.api.page)
+			return m, m.openPage()
 		case "c", "C":
-			if copyCommand() != nil {
+			if canCopy() {
 				code, attempt := m.api.code, m.attempt
 				return m, func() tea.Msg { return copiedMsg{attempt, copyText(code)} }
 			}
@@ -444,6 +450,17 @@ func (m *tui) openReport() (tea.Model, tea.Cmd) {
 	}
 }
 
+// opens reports whether a browser can open here. If not, the screens give the address.
+func (m *tui) opens() bool { return canOpen() && !m.noOpen }
+
+func (m *tui) openPage() tea.Cmd {
+	if demoMode() != "" || !m.opens() {
+		return nil
+	}
+	url := m.api.page
+	return func() tea.Msg { return openedMsg{openURL(url)} }
+}
+
 // upload sends the scan. It is reached only after "Sign in and open report" was
 // chosen here, and someone signed in and typed the code that this screen shows.
 // It never sends part of a scan: a report with gaps would look better than the
@@ -492,45 +509,4 @@ func (m *tui) scanning() int {
 		}
 	}
 	return 0
-}
-
-// copyCommand is the program that puts its input on the clipboard, or nil where
-// no such program comes with the system.
-func copyCommand() []string {
-	switch runtime.GOOS {
-	case "darwin":
-		return []string{"/usr/bin/pbcopy"}
-	case "windows":
-		return []string{"clip"}
-	}
-	return nil
-}
-
-var copyText = func(text string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c := copyCommand()
-	cmd := osexec.CommandContext(ctx, c[0], c[1:]...) // #nosec G204 -- one of two fixed programs
-	cmd.Stdin = strings.NewReader(text)
-	winproc.HideWindow(cmd)
-	return cmd.Run()
-}
-
-func openBrowser(url string) {
-	if demoMode() != "" {
-		return
-	}
-	var cmd *osexec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = osexec.Command("open", url) // #nosec G204 -- fixed program, address checked by trustedURL
-	case "windows":
-		cmd = osexec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed program, address checked by trustedURL
-	default:
-		cmd = osexec.Command("xdg-open", url) // #nosec G204 -- fixed program, address checked by trustedURL
-	}
-	winproc.HideWindow(cmd)
-	if cmd.Start() == nil {
-		go func() { _ = cmd.Wait() }() // or it stays as a finished process until we quit
-	}
 }

@@ -2,7 +2,6 @@ package communitytui
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,9 +168,9 @@ func plain(s string) string {
 
 // tilde shortens a path in the home folder to "~/...".
 func tilde(path string) string {
-	home, _ := os.UserHomeDir()
+	home, _ := userHome()
 	if demoMode() != "" {
-		home = "/Users/alice" // the sample's home folder
+		home = demoHome()
 	}
 	path = plain(path)
 	for _, h := range []string{"$HOME", home} {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -27,6 +28,14 @@ const DemoEnv = "DMG_TUI_DEMO"
 
 func demoMode() string { return os.Getenv(DemoEnv) }
 
+// demoHome is the home folder in the sample data.
+func demoHome() string {
+	if runtime.GOOS == "linux" {
+		return "/home/alice"
+	}
+	return "/Users/alice"
+}
+
 var demoFound = []progress.StepEvent{
 	{Label: "ides", Count: 3}, {Label: "ai_tools", Count: 5}, {Label: "mcp_configs", Count: 8}, {Label: "ide_extensions", Count: 20},
 	{Label: "runtimes", Count: 21}, {Label: "agent_skills", Count: 911, Min: true}, {Label: "agent_plugins", Count: 13},
@@ -41,7 +50,7 @@ func demoCollect(mode string, log *progress.Logger, early func(*model.ScanResult
 		log.Found(f.Label, f.Count, f.Min)
 	}
 	if mode == "scanfail" {
-		return nil, errors.New("open /Users/alice/.config: permission denied")
+		return nil, errors.New("open " + demoHome() + "/.config: permission denied")
 	}
 	if early(demoResult()) {
 		time.Sleep(12 * time.Second)
@@ -90,7 +99,7 @@ func (d *demoAPI) do(method, path string, out any) error {
 }
 
 func demoResult() *model.ScanResult {
-	r := &model.ScanResult{Device: model.Device{Hostname: "alice-laptop", Platform: "darwin", OSVersion: "27.0"}}
+	r := &model.ScanResult{Device: model.Device{Hostname: "alice-laptop", Platform: runtime.GOOS, OSVersion: "27.0"}}
 	for _, t := range [][3]string{
 		{"Claude Code", "Anthropic", "2.1.0"}, {"Codex", "OpenAI", "0.90.0"}, {"Cursor Agent", "Cursor", "2.4.1"},
 		{"GitHub Copilot CLI", "GitHub", "1.8.0"}, {"Gemini CLI", "Google", "0.31.0"},
@@ -110,7 +119,7 @@ func demoResult() *model.ScanResult {
 			Publisher: "example", Version: fmt.Sprintf("1.%d.0", i), IDEType: ide, Source: "user_installed"})
 	}
 	for _, s := range []string{"claude_desktop", "claude_code", "cursor", "vscode", "codex", "gemini_cli", "windsurf", "zed"} {
-		r.MCPConfigs = append(r.MCPConfigs, model.MCPConfig{ConfigSource: s, ConfigPath: "/Users/alice/." + s + "/mcp.json", Vendor: "example"})
+		r.MCPConfigs = append(r.MCPConfigs, model.MCPConfig{ConfigSource: s, ConfigPath: demoHome() + "/." + s + "/mcp.json", Vendor: "example"})
 	}
 	r.AgentSkillScan = &model.AgentSkillScanInfo{SkillsFound: 911, Truncated: true}
 	for i := range 911 {

@@ -132,7 +132,7 @@ func reportPath() (string, error) {
 	if demoMode() != "" {
 		return filepath.Join(os.TempDir(), "dmg-demo", reportName), nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := userHome()
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +154,7 @@ func saveReport(text string) (string, error) {
 		return "", err
 	}
 	_, err = tmp.WriteString(text)
-	err = errors.Join(err, tmp.Close())
+	err = errors.Join(err, giveToPerson(tmp), tmp.Close())
 	if err == nil {
 		err = os.Rename(tmp.Name(), path)
 	}

@@ -68,7 +68,11 @@ func (m *tui) View() string {
 		lines[i] = ansi.Truncate(l, w, "…")
 	}
 	screen := lipgloss.NewStyle().Width(w).Render(strings.Join(lines, "\n"))
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, screen)
+	screen = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, screen)
+	if plainSymbols() {
+		return toASCII(screen)
+	}
+	return screen
 }
 
 // --- the explorer ---
@@ -308,7 +312,7 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		out = append(out, "", dim.Render(`"Not now" sends nothing.`))
 
 	case phOpen:
-		if m.api.web != nil {
+		if m.api.web != nil || !m.opens() {
 			title("Getting your code")
 		} else {
 			title("Opening your browser")
@@ -322,25 +326,34 @@ func (m *tui) panelView(w int) (out []string, help string) {
 		switch {
 		case m.copied:
 			box[1] += "  " + good.Render("✓ Copied")
-		case copyCommand() != nil:
+		case canCopy():
 			box[1] += "  " + button.Render(" C ") + " Copy"
 		}
 		out = append(out, box...)
 		open := "open the page again"
-		if m.api.linked {
+		address := strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")
+		switch {
+		case m.api.linked && m.opens():
 			add("Go back to the page where you copied the command. It is waiting for this code. If you closed it, press Enter.")
-			open = "open the page"
-		} else {
+			open, address = "open the page", nil
+		case m.api.linked:
+			add("Go back to the page where you copied the command. It is waiting for this code. If you closed it, go to:")
+		case m.opens():
 			add("Sign in first. If the page did not open, go to:")
-			out = append(out, strings.Split(ansi.Hardwrap(m.api.page, w, true), "\n")...)
+		default:
+			add("Sign in first. In a browser, here or on another machine, go to:")
 		}
+		out = append(out, address...)
 		out = append(out, "", spin+" Waiting for the code", "")
 		if m.sent == sentNo {
 			add("Your scan is not sent yet. Esc cancels.")
 		} else {
 			add("Esc cancels.")
 		}
-		help = hint("Enter", open) + "   " + hint("Esc", "cancel")
+		help = hint("Esc", "cancel")
+		if m.opens() {
+			help = hint("Enter", open) + "   " + help
+		}
 
 	case phFinish:
 		title("Almost there")

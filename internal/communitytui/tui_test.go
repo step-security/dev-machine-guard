@@ -279,11 +279,9 @@ func TestCancelWhileOpening(t *testing.T) {
 
 // C copies exactly the code. A late answer must not mark the next code as copied.
 func TestCopyCode(t *testing.T) {
-	if copyCommand() == nil {
-		t.Skip("no clipboard program on this system")
-	}
-	old := copyText
-	defer func() { copyText = old }()
+	oldCan, old := canCopy, copyText
+	defer func() { canCopy, copyText = oldCan, old }()
+	canCopy = func() bool { return true }
 	var got string
 	var fails error
 	copyText = func(s string) error { got = s; return fails }
