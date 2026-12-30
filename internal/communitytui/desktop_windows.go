@@ -7,11 +7,15 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/erikgeiser/coninput"
 	"golang.org/x/sys/windows"
 
 	"github.com/step-security/dev-machine-guard/internal/config"
@@ -66,13 +70,78 @@ func canDraw() bool {
 	if windows.SetConsoleMode(out, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) != nil {
 		return false
 	}
-	_ = windows.SetConsoleMode(out, mode)
+	defer func() { _ = windows.SetConsoleMode(out, mode) }()
+	lipgloss.SetHasDarkBackground(!lightBackground(out))
 	return true
 }
 
+var backgroundColor = regexp.MustCompile(`\]11;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})`)
+
+// lightBackground asks the terminal for its background, which the drawing library
+// does not do on Windows. Without an answer, as from older consoles, it is dark.
+func lightBackground(out windows.Handle) bool {
+	m := backgroundColor.FindStringSubmatch(askTerminal(out, "\x1b]11;?\x1b\\"))
+	if m == nil {
+		return false
+	}
+	var sum int64
+	for i, weight := range []int64{299, 587, 114} {
+		n, _ := strconv.ParseInt(m[i+1], 16, 64)
+		sum += n * weight
+	}
+	return sum > 128*1000
+}
+
+// askTerminal sends a question and returns the answer, or "". Every terminal
+// answers the second question, so the wait is short where the first one is not
+// known, and no late answer is taken for a key.
+func askTerminal(out windows.Handle, question string) string {
+	in, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = in.Close() }()
+	h := windows.Handle(in.Fd())
+	var mode uint32
+	if windows.GetConsoleMode(h, &mode) != nil || windows.SetConsoleMode(h, windows.ENABLE_VIRTUAL_TERMINAL_INPUT) != nil {
+		return ""
+	}
+	defer func() { _ = windows.SetConsoleMode(h, mode) }()
+	q := []byte(question + "\x1b[c")
+	var n uint32
+	if windows.WriteFile(out, q, &n, nil) != nil {
+		return ""
+	}
+	var answer strings.Builder
+	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+		events, err := coninput.PeekNConsoleInputs(h, 16)
+		if err != nil {
+			return ""
+		}
+		if len(events) == 0 {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		if events, err = coninput.ReadNConsoleInputs(h, uint32(len(events))); err != nil { // #nosec G115 -- 16 at most
+			return ""
+		}
+		for _, e := range events {
+			if k, ok := e.Unwrap().(coninput.KeyEventRecord); ok && k.KeyDown && k.Char != 0 {
+				answer.WriteRune(k.Char)
+			}
+		}
+		if deviceAnswer.MatchString(answer.String()) {
+			break
+		}
+	}
+	return answer.String()
+}
+
+var deviceAnswer = regexp.MustCompile(`\x1b\[\?[0-9;]*c`)
+
 // plainSymbols reports whether the font of this console lacks some of the signs
-// on the screens. The console of Windows 11 24H2 finds them in other fonts, and
-// so do the terminals that set one of these variables.
+// on the screens. The console of Windows 11 and Server 2022 finds them in
+// other fonts, and so do the terminals that set one of these variables.
 var plainSymbols = sync.OnceValue(func() bool {
 	for _, name := range []string{"WT_SESSION", "TERM_PROGRAM", "TERM", "ConEmuANSI"} {
 		if os.Getenv(name) != "" {
@@ -80,7 +149,7 @@ var plainSymbols = sync.OnceValue(func() bool {
 		}
 	}
 	_, _, build := windows.RtlGetNtVersionNumbers()
-	return build < 26100
+	return build < 20348
 })
 
 // consoleSigns has only signs that every console font on Windows knows.

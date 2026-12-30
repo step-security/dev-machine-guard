@@ -19,6 +19,7 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/model"
 	"github.com/step-security/dev-machine-guard/internal/progress"
 	"github.com/step-security/dev-machine-guard/internal/scan"
+	"github.com/step-security/dev-machine-guard/internal/tcc"
 )
 
 // The saved report: the results as one Markdown file that a person or an AI
@@ -65,6 +66,9 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 	if demo := demoMode(); demo != "" {
 		return demoCollect(demo, log, first)
 	}
+	if runtime.GOOS == "windows" && skipsOneDrive(executor.ResolveHome(exec), cfg.SearchDirs) {
+		gaps = append(gaps, gapOneDrive)
+	}
 	res, err := scan.CollectInStages(exec, log, cfg, scan.Stages{Early: first, FileRules: fileRules})
 	if err == nil && res.CredentialScan != nil {
 		home := executor.ResolveHome(exec) // as the login file check does, also under sudo
@@ -76,9 +80,25 @@ func collect(exec executor.Executor, cfg *cli.Config, hook func(progress.StepEve
 	return res, err
 }
 
+// skipsOneDrive reports whether the scan leaves out a OneDrive folder of this
+// person, which it does so that it downloads nothing. Desktop and Documents are
+// often in there.
+func skipsOneDrive(home string, searchDirs []string) bool {
+	skip := tcc.ForRun(home, nil, nil, searchDirs...)
+	for _, name := range []string{"OneDrive", "OneDriveCommercial", "OneDriveConsumer"} {
+		if dir := os.Getenv(name); dir != "" {
+			if fi, err := os.Stat(dir); err == nil && fi.IsDir() && skip.SkipCloudPath(dir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 const (
-	gapFolder  = "A folder given with --search-dirs: "
-	gapPlugins = labelPlugins + ", because of an error"
+	gapOneDrive = "OneDrive folders, which can hold Desktop and Documents (add --search-dirs and the folder)"
+	gapFolder   = "A folder given with --search-dirs: "
+	gapPlugins  = labelPlugins + ", because of an error"
 )
 
 // gapOf turns a warning into what the scan left out, or "" when the warning is
@@ -93,8 +113,11 @@ func gapOf(e progress.StepEvent) string {
 	case strings.HasPrefix(what, "macOS TCC: skipping") && strings.Contains(what, "network volume"):
 		return "Network volumes (add --include-network-volumes)"
 	case strings.HasPrefix(what, "search directory "):
-		// The warning quotes the folder, which doubles each backslash.
-		return gapFolder + code(strings.ReplaceAll(strings.TrimPrefix(what, "search directory "), `\\`, `\`))
+		dir := strings.TrimPrefix(what, "search directory ")
+		if runtime.GOOS == "windows" { // the warning quotes the folder, which doubles each backslash
+			dir = strings.ReplaceAll(dir, `\\`, `\`)
+		}
+		return gapFolder + code(dir)
 	case strings.HasPrefix(what, "agent plugins scan failed"):
 		return gapPlugins
 	}
@@ -158,8 +181,10 @@ func saveReport(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = tmp.WriteString(text)
-	err = errors.Join(err, giveToPerson(tmp), tmp.Close())
+	if err = giveToPerson(tmp); err == nil {
+		_, err = tmp.WriteString(text)
+	}
+	err = errors.Join(err, tmp.Close())
 	if err == nil {
 		err = os.Rename(tmp.Name(), path)
 	}

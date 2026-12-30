@@ -130,7 +130,11 @@ func Run(exec executor.Executor, cfg *cli.Config) error {
 			customer = "example"
 		}
 	}
-	if ok, err := api.allowed(customer); cmp.Or(unread, err) != nil {
+	if unread != nil {
+		api.report(stepStopped)
+		return errors.New("a company can manage this device, and the settings of its agent could not be read. Nothing was scanned")
+	}
+	if ok, err := api.allowed(customer); err != nil {
 		api.report(stepStopped)
 		return errors.New("your company manages this device, and its settings could not be read. Nothing was scanned. Check your internet connection, then try again")
 	} else if !ok {
