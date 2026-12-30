@@ -87,7 +87,7 @@ func skipsOneDrive(home string, searchDirs []string) bool {
 	skip := tcc.ForRun(home, nil, nil, searchDirs...)
 	for _, name := range []string{"OneDrive", "OneDriveCommercial", "OneDriveConsumer"} {
 		if dir := os.Getenv(name); dir != "" {
-			if fi, err := os.Stat(dir); err == nil && fi.IsDir() && skip.SkipCloudPath(dir) {
+			if fi, err := os.Stat(dir); err == nil && fi.IsDir() && skip.SkipCloudPath(dir) { // #nosec G703 -- a folder that this person set, only looked up
 				return true
 			}
 		}
