@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -84,9 +85,15 @@ func allowSkillEvent(stdin io.Reader, event string) bool {
 				return false
 			}
 			path = filepath.Clean(path)
+			manifest := "SKILL.md"
+			// Claude's macOS Read matcher also routes differently cased paths here.
+			if runtime.GOOS == model.PlatformDarwin {
+				path = strings.ToLower(path)
+				manifest = "skill.md"
+			}
 			dir := filepath.Dir(path)
 			skills := filepath.Dir(dir)
-			if filepath.Base(path) != "SKILL.md" || filepath.Base(skills) != "skills" || filepath.Base(filepath.Dir(skills)) != ".claude" {
+			if filepath.Base(path) != manifest || filepath.Base(skills) != "skills" || filepath.Base(filepath.Dir(skills)) != ".claude" {
 				return true
 			}
 			name, ok, count = filepath.Base(dir), true, false
@@ -172,7 +179,7 @@ func (r *AIAgentReconciler) skillHandlers(names []string) []settingsEdit {
 				e.add = []string{skillHandler(r.Executable, event, expansionMatcher(names), "")}
 			} else {
 				e.add = []string{skillHandler(r.Executable, event, "^Skill$", "")}
-				if r.Platform == model.PlatformLinux {
+				if r.Platform == model.PlatformLinux || r.Platform == model.PlatformDarwin {
 					for _, name := range names {
 						e.add = append(e.add, skillHandler(r.Executable, event, "^Read$", skillReadRule(name)))
 					}
