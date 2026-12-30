@@ -155,6 +155,8 @@ jobs:
   #   - authenticode: WinVerifyTrust against a test-signed copy (elevated runner)
   #   - firewall, fwpath: the on-device firewall manager's logic and the
   #     Program Files / ProgramData known folders on a Windows host
+  #   - communitytui: the clipboard, the signs of the old console and the access
+  #     list of the saved report
   #   - detector TestReal_*: the Kiro CLI registry reader against a scratch
   #     HKCU key, and skills junction folding over real junctions (the rest of
   #     the detector suite assumes a POSIX host, hence the -run filter)
@@ -173,7 +175,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
-      - run: go test -race -count=1 ./internal/devicepolicy/ ./internal/secureuserfile/ ./internal/detector/credentials/ ./internal/safepath/ ./internal/executor/ ./internal/updatestate/ ./internal/selfupdate/ ./internal/authenticode/ ./internal/awakeclock/ ./internal/firewall/ ./internal/fwpath/
+      - run: go test -race -count=1 ./internal/devicepolicy/ ./internal/secureuserfile/ ./internal/detector/credentials/ ./internal/safepath/ ./internal/executor/ ./internal/updatestate/ ./internal/selfupdate/ ./internal/authenticode/ ./internal/awakeclock/ ./internal/firewall/ ./internal/fwpath/ ./internal/communitytui/
       - run: go test -race -count=1 -run '^TestReal_' ./internal/detector/
       - name: Test identity validation and CLI parsing
         run: go test -race -count=1 ./internal/identity/ ./internal/cli/

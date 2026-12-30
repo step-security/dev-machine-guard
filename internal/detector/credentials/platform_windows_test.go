@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestContainsExpansion decides which stored values are usable as they are:
@@ -56,5 +58,21 @@ func TestBroadReadAllowACE_ReadsARealFile(t *testing.T) {
 	}
 	if got := broadReadAllowACE(filepath.Join(dir, "absent")); got != nil {
 		t.Errorf("verdict = %v, want nil when the list could not be read", *got)
+	}
+}
+
+// A file with no list at all is open to everyone, so "no entry grants it" would
+// be a wrong answer.
+func TestBroadReadAllowACE_NoList(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := broadReadAllowACE(path); got == nil || !*got {
+		t.Errorf("verdict = %v, want true", got)
 	}
 }

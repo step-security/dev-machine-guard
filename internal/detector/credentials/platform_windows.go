@@ -3,6 +3,7 @@
 package credentials
 
 import (
+	"errors"
 	"os/user"
 
 	"golang.org/x/sys/windows"
@@ -92,6 +93,11 @@ func broadReadAllowACE(path string) *bool {
 	if err != nil || sd == nil {
 		return nil
 	}
-	present := descriptorGrantsBroadRead(sd.String())
+	// A file without a list, as on a FAT drive, is open to everyone.
+	acl, _, err := sd.DACL()
+	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return nil
+	}
+	present := acl == nil || descriptorGrantsBroadRead(sd.String())
 	return &present
 }

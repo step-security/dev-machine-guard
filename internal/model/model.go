@@ -62,8 +62,23 @@ type ScanResult struct {
 	// Nil agent configuration means unreported; the backend keeps stored state.
 	AgentConfig *AgentConfigScan `json:"agent_config,omitempty"`
 
+	// NodeGlobalPackages are packages installed with -g, per global folder.
+	NodeGlobalPackages []ProjectInfo `json:"node_global_packages,omitempty"`
+	// CompletedChecks names the package checks that ran in a staged scan. A check
+	// that is not named did not run, which is not the same as nothing found.
+	CompletedChecks []string `json:"completed_checks,omitempty"`
+	// RuleScan is the suspicious file check. Nil means that it did not run.
+	RuleScan *RuleScan `json:"rule_scan,omitempty"`
+
 	Summary Summary `json:"summary"`
 }
+
+// Names in ScanResult.CompletedChecks.
+const (
+	CheckNPM      = "npm_packages"
+	CheckPython   = "python_packages"
+	CheckHomebrew = "homebrew_packages"
+)
 
 type Device struct {
 	// NoUserLoggedIn is the OS session state, independent of attribution: a

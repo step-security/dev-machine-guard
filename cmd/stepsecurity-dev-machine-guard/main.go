@@ -18,6 +18,8 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/aiagents/state"
 	"github.com/step-security/dev-machine-guard/internal/buildinfo"
 	"github.com/step-security/dev-machine-guard/internal/cli"
+	"github.com/step-security/dev-machine-guard/internal/communitytui"
+	"github.com/step-security/dev-machine-guard/internal/communitytui/quietterm"
 	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/containerlife"
 	"github.com/step-security/dev-machine-guard/internal/detector/configaudit"
@@ -59,6 +61,7 @@ func auditSkipper(exec executor.Executor, cfg *cli.Config) *tcc.Skipper {
 const hookReconcileTimeout = 30 * time.Second
 
 func main() {
+	quietterm.Restore()
 	if len(os.Args) > 1 && os.Args[1] == "container" {
 		if err := containerlife.Run(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -267,6 +270,19 @@ func main() {
 		cfg.Command, cfg.OutputFormat, cfg.OutputFormatSet, cfg.ColorMode, cfg.IncludeBundledPlugins)
 
 	switch cfg.Command {
+	case "tui":
+		// The interactive scan. Always community mode: it never sends
+		// telemetry, and it sends a scan only when the person chooses to.
+		run := communitytui.Run
+		if cfg.OutputFormatSet { // --json and the others give the same output as without "tui"
+			run = func(exec executor.Executor, cfg *cli.Config) error { return scan.Run(exec, log, cfg) }
+		}
+		if err := run(exec, cfg); err != nil {
+			log.Error("%v", err)
+			_ = capture.Stop()
+			os.Exit(1)
+		}
+		return
 	case "configure":
 		// Non-interactive path: any explicit config flag, an explicit
 		// --non-interactive, OR the DMG_API_KEY env var route configure

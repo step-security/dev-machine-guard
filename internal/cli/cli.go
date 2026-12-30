@@ -219,6 +219,8 @@ func Parse(args []string) (*Config, error) {
 			cfg.Command = "send-telemetry"
 		case arg == "identity":
 			cfg.Command = "identity"
+		case arg == "tui":
+			cfg.Command = "tui"
 		case arg == "configure":
 			// Check for "configure show" subcommand
 			if i+1 < len(args) && args[i+1] == "show" {
@@ -398,6 +400,8 @@ func printHelp() {
 Usage: %s [COMMAND] [OPTIONS]
 
 Commands:
+  tui                  Scan this machine and look through the results. Run by a script or an AI
+                       agent (or with --non-interactive), it saves a report to read instead
   configure            Configure enterprise settings and search directories
   configure show       Show current configuration
   install              Install scheduled scanning (enterprise)
