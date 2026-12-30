@@ -122,7 +122,7 @@ func (r *AIAgentReconciler) open() (err error) {
 		}
 	}
 	if err == nil {
-		r.state, err = readAIAgentState(r.Target)
+		r.state, err = readAIAgentState(r.account, r.Target)
 	}
 	if err != nil {
 		_ = r.home.Close()
@@ -301,7 +301,7 @@ func (r *AIAgentReconciler) accept(policy json.RawMessage, clear bool) error {
 		return r.stateErr
 	}
 	lost := r.state == nil && r.handlers.present()
-	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
+	return updateAIAgentState(r.account, r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
 		// Only a change since our fetch began can supersede the response. Never
 		// let a timestamp from an editable cache prevent a successful repair.
 		if (cur == nil) != (r.state == nil) || cur != nil && !samePolicy(cur.Policy, r.state.Policy) {
@@ -325,7 +325,7 @@ func (r *AIAgentReconciler) accept(policy json.RawMessage, clear bool) error {
 
 // save stores a change to this run's record unless another run replaced it.
 func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
-	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
+	return updateAIAgentState(r.account, r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
 		if cur == nil && len(r.state.Policy) == 0 {
 			change(r.state) // cleaning up after a lost record
 			return nil, nil

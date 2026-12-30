@@ -326,13 +326,22 @@ type aiAgentState struct {
 	// ReloadPending is set before a Codex settings change and unset once the
 	// running daemon has loaded it.
 	ReloadPending bool `json:"reload_pending,omitempty"`
-	// OwnershipLost means we found our hook without the record of prior native
+	// OwnershipLost means we cannot rely on the record of prior native
 	// settings. An existing restriction may belong to the user.
 	OwnershipLost bool `json:"ownership_lost,omitempty"`
-	// HookConflict suspends counting until the unrecorded hook and disputed totals are gone.
+	// HookConflict suspends counting until unrecorded hooks and disputed totals are gone.
 	HookConflict bool `json:"hook_conflict,omitempty"`
 	// Cleared is set once cleanup finished and the backend accepted its result.
 	Cleared bool `json:"cleared,omitempty"`
+}
+
+// After a home migration, keep native settings and discard the old account's
+// totals before counting again. Only a fresh directive can restore the policy.
+func (s *aiAgentState) forAccount(account string) *aiAgentState {
+	if s != nil && s.AccountID != account {
+		return &aiAgentState{AccountID: account, OwnershipLost: true, HookConflict: true}
+	}
+	return s
 }
 
 // policyFor returns the stored policy if it was accepted for this account and
@@ -360,7 +369,7 @@ func samePolicy(a, b json.RawMessage) bool {
 // updateAIAgentState replaces target's record with what fn returns, under the
 // state lock. fn gets nil when there is no record. An unchanged record is not
 // written.
-func updateAIAgentState(target string, fn func(*aiAgentState) (*aiAgentState, error)) error {
+func updateAIAgentState(account, target string, fn func(*aiAgentState) (*aiAgentState, error)) error {
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
 	return withStateLock(func() error {
@@ -372,7 +381,7 @@ func updateAIAgentState(target string, fn func(*aiAgentState) (*aiAgentState, er
 			return errFutureSchema
 		}
 		old := f.Categories[CategoryAIAgent].Targets[target].AIAgent
-		next, err := fn(old)
+		next, err := fn(old.forAccount(account))
 		if err == nil && next != nil && len(next.Owned) > 0 {
 			peer := AIClient(target)
 			if peer == target {
@@ -447,7 +456,7 @@ func (s *aiAgentState) check(target string) error {
 
 // readAIAgentState returns the record for target, nil when there is none. A
 // state file that exists but cannot be read is an error, never "no record".
-func readAIAgentState(target string) (*aiAgentState, error) {
+func readAIAgentState(account, target string) (*aiAgentState, error) {
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
 	f, status, err := readRepairedStateFile()
@@ -457,5 +466,5 @@ func readAIAgentState(target string) (*aiAgentState, error) {
 	case stateFuture:
 		return nil, errFutureSchema
 	}
-	return f.Categories[CategoryAIAgent].Targets[target].AIAgent, nil
+	return f.Categories[CategoryAIAgent].Targets[target].AIAgent.forAccount(account), nil
 }
