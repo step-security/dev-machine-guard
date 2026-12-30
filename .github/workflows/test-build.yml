@@ -71,7 +71,6 @@ jobs:
           version: latest
           args: release --snapshot --clean --skip=publish
         env:
-          DMG_AI_POLICY_VERIFICATION_KEYS: ${{ vars.DMG_AI_POLICY_VERIFICATION_KEYS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: List dist/

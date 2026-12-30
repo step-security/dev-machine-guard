@@ -2,7 +2,6 @@ package devicepolicy
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,10 +14,11 @@ import (
 )
 
 const (
-	hookKeyProbe    = "--verification-key"
-	maxHookInput    = 5 << 20
-	maxHookState    = 4 << 20
-	maxActivityFile = 64 << 10
+	hookPolicyProbe  = "--policy-format"
+	hookPolicyFormat = "mcp-sha256-v1"
+	maxHookInput     = 5 << 20
+	maxHookState     = 4 << 20
+	maxActivityFile  = 64 << 10
 	// maxActivityCount is the largest integer a JSON number holds exactly.
 	maxActivityCount = 1<<53 - 1
 	// Only the hook is on the client's critical path. Leave scheduled
@@ -32,7 +32,7 @@ const (
 )
 
 // RunPolicyHook decides one MCP call before a client runs it, from the stored
-// signed policy alone: no network, no subprocess, no logging. A pass prints
+// cached policy alone: no network, no subprocess, no logging. A pass prints
 // nothing, so the client's own permission checks still apply. Anything that
 // cannot be decided is denied.
 func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) {
@@ -47,12 +47,8 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 			code = deny()
 		}
 	}()
-	if len(args) == 2 && args[0] == hookKeyProbe {
-		key := verificationKey(args[1])
-		if key == nil {
-			return 2
-		}
-		if _, err := io.WriteString(stdout, base64.StdEncoding.EncodeToString(key)); err != nil {
+	if len(args) == 1 && args[0] == hookPolicyProbe {
+		if _, err := io.WriteString(stdout, hookPolicyFormat); err != nil {
 			return 2
 		}
 		return 0

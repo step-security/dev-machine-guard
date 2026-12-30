@@ -33,13 +33,13 @@
 //   - Reconciler (reconcile.go): orchestrates fetch → probe → idempotency →
 //     drift → ownership-safe write → verify → report, with malformed-→-no-op.
 //
-// The ai_agent category has its own path, because its policy is signed, belongs
+// The ai_agent category has its own path, because its policy belongs
 // to one user of the device, and is also enforced between scheduled runs:
-//   - ai_agent.go: verification of the signed policy, the rules, the decision.
+//   - ai_agent.go: policy validation, content hashes and local decisions.
 //   - ai_agent_reconcile.go: apply, removal and reporting for Claude Code and
 //     Codex. It narrows the client's own settings and installs a hook.
 //   - ai_agent_hook.go: the hook itself. It decides each MCP call from the
-//     stored signed policy, with no network, and denies what it cannot decide.
+//     cached policy, with no network, and denies what it cannot decide.
 //   - ai_agent_native.go: settings edits that can be taken back exactly.
 //   - ai_agent_codex.go: approval of the one hook definition, and proof that
 //     open chats loaded it, through the Codex daemon the user already runs.

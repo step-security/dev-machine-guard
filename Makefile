@@ -9,8 +9,7 @@ TAG     := $(shell git describe --tags --exact-match 2>/dev/null || echo "dev")
 LDFLAGS := -s -w \
 	-X $(MODULE)/internal/buildinfo.GitCommit=$(COMMIT) \
 	-X $(MODULE)/internal/buildinfo.ReleaseTag=$(TAG) \
-	-X $(MODULE)/internal/buildinfo.ReleaseBranch=$(BRANCH) \
-	-X $(MODULE)/internal/devicepolicy.policyVerificationKeys=$$DMG_AI_POLICY_VERIFICATION_KEYS
+	-X $(MODULE)/internal/buildinfo.ReleaseBranch=$(BRANCH)
 
 # MSI packaging is the only VERSION consumer, and an empty value is accepted
 # silently by both `wix -d` and the -out filename. Fail there instead.

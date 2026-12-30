@@ -1089,7 +1089,7 @@ func policyExecutable() (string, error) {
 	return filepath.Join(root, updatestate.BootstrapFile), nil
 }
 
-// runAIAgentPolicyEnforce converges Claude Code and Codex to the signed MCP
+// runAIAgentPolicyEnforce converges Claude Code and Codex to the MCP
 // policy of the signed-in user. It runs only as that user: root, SYSTEM and
 // service accounts never install a hook or fetch for a guessed identity.
 // Only an explicit hooks command uses the return value as its exit status.
@@ -1107,8 +1107,8 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 		skip = progress.NewLogger(progress.LevelError).Error
 		problem = skip
 	}
-	if !featuregate.IsEnabled(featuregate.FeatureDevicePolicy) || !devicepolicy.AIAgentPolicyAvailable() {
-		skip("ai-agent policy: this build cannot verify AI agent policies")
+	if !featuregate.IsEnabled(featuregate.FeatureDevicePolicy) {
+		skip("ai-agent policy: device policy is disabled")
 		return false
 	}
 	cfg, ok := ingest.Snapshot()
@@ -1188,13 +1188,9 @@ func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCf
 }
 
 // removeAIAgentPolicy takes the MCP policy out of the user's AI clients on
-// uninstall, also in a build that can no longer verify one. An elevated
-// uninstall leaves other users' settings alone.
+// uninstall. An elevated uninstall leaves other users' settings alone.
 func removeAIAgentPolicy(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) {
 	if exec.IsRoot() {
-		if !devicepolicy.AIAgentPolicyAvailable() {
-			return
-		}
 		log.Warn("AI agent hooks in user profiles were not removed. Unassign the policy and confirm cleanup for every user before removing DMG. If needed, reinstall DMG and run hooks uninstall from each affected account.")
 		return
 	}

@@ -84,6 +84,20 @@ type policyEnvelope struct {
 	Enforcement string          `json:"enforcement,omitempty"` // "dmg" | "mdm" | ""
 }
 
+// AI policy updates and removals rely on the enrolled HTTPS endpoint. Never
+// follow a redirect with the user identifier, credential or compliance body.
+func doPolicyRequest(client *http.Client, req *http.Request, category string) (*http.Response, error) {
+	if category != CategoryAIAgent {
+		return client.Do(req)
+	}
+	if req.URL.Scheme != "https" || req.URL.Hostname() == "" || req.URL.User != nil {
+		return nil, errors.New("AI agent policies require an HTTPS endpoint")
+	}
+	scoped := *client
+	scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return scoped.Do(req)
+}
+
 // Fetcher returns the effective policy for one device + category + target.
 type Fetcher interface {
 	Fetch(ctx context.Context, customerID, deviceID, category, target string) (EffectivePolicy, error)
@@ -181,7 +195,7 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := c.http.Do(req)
+	resp, err := doPolicyRequest(c.http, req, category)
 	if err != nil {
 		return EffectivePolicy{}, fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}
@@ -445,7 +459,7 @@ func (c *HTTPReporter) Report(ctx context.Context, customerID, deviceID string, 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := c.http.Do(req)
+	resp, err := doPolicyRequest(c.http, req, r.Category)
 	if err != nil {
 		return fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}

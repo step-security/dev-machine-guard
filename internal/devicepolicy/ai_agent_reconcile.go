@@ -2,7 +2,6 @@ package devicepolicy
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,7 +67,7 @@ var aiReasonState = map[string]string{
 var aiClientFloor = map[string]string{TargetClaudeCode: "2.1.341", TargetCodex: "0.180.0"}
 
 // AIAgentReconciler converges one AI coding client of the current user to the
-// signed MCP policy for that user. It runs only as that user, never elevated.
+// MCP policy for that user. It runs only as that user, never elevated.
 type AIAgentReconciler struct {
 	Exec       executor.Executor
 	Skipper    *tcc.Skipper
@@ -197,7 +196,7 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 	}
 	if !ep.present() {
 		if action != SyncHooks && r.state != nil && !r.state.Cleared {
-			return "", errors.New("no signed update, keeping the current policy")
+			return "", errors.New("no policy update, keeping the current policy")
 		}
 		if action == UninstallHooks {
 			if r.state != nil {
@@ -206,13 +205,13 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 				}
 			}
 			if r.inspectHandlers().present() {
-				return "", errors.New("an MCP policy hook is still present, signed removal required")
+				return "", errors.New("an MCP policy hook is still present, explicit removal required")
 			}
 		}
-		return "no signed update received, no changes made", nil
+		return "no policy update received, no changes made", nil
 	}
 	prior := r.state.policyFor(r.account, r.Target)
-	signed, p, err := openAIPolicy(ep.Policy)
+	p, err := decodeAIPolicy(ep.Policy)
 	if err != nil || !r.addressed(ep, p) {
 		if prior != nil && !prior.Clear {
 			if err := r.report(ctx, aiReasonInvalidPolicy, prior.Hash, prior, nil); err != nil {
@@ -221,12 +220,9 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 		}
 		return "", errAIPolicyInvalid
 	}
-	if prior != nil && p.IssuedAt < prior.IssuedAt {
-		return "", errors.New("ignored a policy older than the one in use")
-	}
 	r.handlers = r.inspectHandlers()
 	if p.Clear {
-		if err := r.clear(ctx, signed, p, prior); err != nil {
+		if err := r.clear(ctx, ep.Policy, p, prior); err != nil {
 			return "", err
 		}
 		return "no policy required", nil
@@ -234,19 +230,19 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 	if action == UninstallHooks {
 		return "", errors.New("your organization still requires this hook. Remove the policy assignment first")
 	}
-	// Honor signed reporting changes even if the current launcher cannot run.
-	if err := r.accept(signed, p); err != nil {
+	// Honor reporting changes even if the current launcher cannot run.
+	if err := r.accept(ep.Policy, p.Clear); err != nil {
 		r.fail(aiReasonWriteFailed, err)
 		return "", errors.Join(err, r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil))
 	}
 	counts := r.counts(p, prior)
 	if r.Platform == model.PlatformWindows {
 		// A previous version can run the scan while the bootstrap points at
-		// a different agent. The one handling calls must recognize this key.
-		out, _, code, err := r.Exec.RunWithTimeout(ctx, 6*time.Second, r.Executable, HookVerb, hookKeyProbe, signed.KeyID)
-		if err != nil || code != 0 || out != base64.StdEncoding.EncodeToString(verificationKey(signed.KeyID)) {
+		// a different agent. Check that the callback understands this policy format.
+		out, _, code, err := r.Exec.RunWithTimeout(ctx, 6*time.Second, r.Executable, HookVerb, hookPolicyProbe)
+		if err != nil || code != 0 || out != hookPolicyFormat {
 			r.fail(aiReasonUnsupportedClient, nil)
-			return "", errors.Join(errors.New("the Windows launcher cannot verify this policy"), r.report(ctx, aiReasonUnsupportedClient, p.Hash, p, counts))
+			return "", errors.Join(errors.New("the Windows launcher does not support this policy format"), r.report(ctx, aiReasonUnsupportedClient, p.Hash, p, counts))
 		}
 	}
 	if warning := r.state.ownershipWarning(); warning != nil {
@@ -292,31 +288,35 @@ func (r *AIAgentReconciler) version(ctx context.Context) (string, bool) {
 	return detector.AgentCLIVersion(ctx, r.Exec, r.Skipper, r.Target)
 }
 
-// addressed checks that a verified policy was issued for exactly this customer,
-// device, user and client, and that the unsigned envelope agrees with it.
+// addressed checks the requested user and client against the response and its envelope.
 func (r *AIAgentReconciler) addressed(ep EffectivePolicy, p *aiPolicy) bool {
 	return p.CustomerID == r.CustomerID && p.DeviceID == r.DeviceID && p.UserToken == r.UserToken && p.Target == r.Target &&
 		ep.Target == p.Target && ep.Clear == p.Clear && ep.Hash == p.Hash && ep.Enforcement == enforcementDMG
 }
 
 // accept stores a newly verified policy. The hook uses it from then on.
-func (r *AIAgentReconciler) accept(signed aiSignedPolicy, p *aiPolicy) error {
+func (r *AIAgentReconciler) accept(policy json.RawMessage, clear bool) error {
 	if r.stateErr != nil {
 		r.warnf("%v", r.stateErr)
 		return r.stateErr
 	}
 	lost := r.state == nil && r.handlers.present()
 	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
+		// Only a change since our fetch began can supersede the response. Never
+		// let a timestamp from an editable cache prevent a successful repair.
+		if (cur == nil) != (r.state == nil) || cur != nil && !samePolicy(cur.Policy, r.state.Policy) {
+			return nil, errors.New("devicepolicy: policy changed during fetch")
+		}
 		next := &aiAgentState{OwnershipLost: lost}
 		if cur != nil {
 			*next = *cur
 		}
-		if old := cur.policyFor(r.account, r.Target); old != nil && old.IssuedAt > p.IssuedAt {
-			return nil, errors.New("devicepolicy: a newer policy was stored meanwhile")
+		if !samePolicy(next.Policy, policy) {
+			next.Policy = policy
 		}
 		// Resume counting only after discarding any disputed totals.
-		next.HookConflict = r.handlers.unrecorded || next.HookConflict && !p.Clear
-		next.Receipt, next.AccountID, next.Cleared = signed, r.account, false
+		next.HookConflict = r.handlers.unrecorded || next.HookConflict && !clear
+		next.AccountID, next.Cleared = r.account, false
 		r.state = next
 		return next, nil
 	})
@@ -325,11 +325,11 @@ func (r *AIAgentReconciler) accept(signed aiSignedPolicy, p *aiPolicy) error {
 // save stores a change to this run's record unless another run replaced it.
 func (r *AIAgentReconciler) save(change func(*aiAgentState)) error {
 	return updateAIAgentState(r.Target, func(cur *aiAgentState) (*aiAgentState, error) {
-		if cur == nil && r.state.Receipt == (aiSignedPolicy{}) {
+		if cur == nil && len(r.state.Policy) == 0 {
 			change(r.state) // cleaning up after a lost record
 			return nil, nil
 		}
-		if cur == nil || cur.Receipt != r.state.Receipt {
+		if cur == nil || !samePolicy(cur.Policy, r.state.Policy) {
 			return nil, errors.New("devicepolicy: the stored policy changed during this run")
 		}
 		next := *cur
@@ -949,16 +949,16 @@ func (r *AIAgentReconciler) planCodex(rules *aiRules, inv detector.AgentInventor
 
 // clear removes the recorded edits and our exact hook. A missing record
 // prevents us from confirming that all native restrictions were restored.
-func (r *AIAgentReconciler) clear(ctx context.Context, signed aiSignedPolicy, p, prior *aiPolicy) error {
+func (r *AIAgentReconciler) clear(ctx context.Context, policy json.RawMessage, p, prior *aiPolicy) error {
 	if r.state == nil && !r.handlers.present() {
 		return nil
 	}
-	cleared := r.state != nil && r.state.Cleared && prior != nil
+	cleared := r.state != nil && r.state.Cleared && prior != nil && prior.Clear && samePolicy(r.state.Policy, policy)
 	if cleared && r.state.HookConflict == r.handlers.unrecorded && !r.handlers.current {
 		return r.state.ownershipWarning()
 	}
 	// The hook passes from here on, whatever happens to the rest.
-	err := r.accept(signed, p)
+	err := r.accept(policy, p.Clear)
 	if err == nil {
 		err = errors.Join(purgeActivity(r.Target, false), r.cleanup())
 		err = errors.Join(err, r.refreshCodex(ctx))

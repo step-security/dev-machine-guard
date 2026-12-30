@@ -363,8 +363,8 @@ func printHooksHelp() {
 Usage: %s hooks <install|uninstall> [--agent <name>]
 
 Subcommands:
-  install              Apply or repair the signed MCP policy and its PreToolUse hook.
-  uninstall            Remove policy settings and hooks after signed unassignment.
+  install              Apply or repair the assigned MCP policy and its PreToolUse hook.
+  uninstall            Remove policy settings and hooks after the service confirms unassignment.
 
 Options:
   --agent <name>       Target a specific agent (default: every detected agent).

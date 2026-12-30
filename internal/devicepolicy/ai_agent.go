@@ -2,8 +2,8 @@ package devicepolicy
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"encoding/base64"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,14 +29,6 @@ const (
 // AIAgentTargets are the clients of the ai_agent category.
 var AIAgentTargets = []string{TargetClaudeCode, TargetCodex}
 
-// policyVerificationKeys pins the Ed25519 public keys that may sign an AI agent
-// policy, as comma-separated id=base64 pairs. It is set at build time only.
-// Empty means this build has no key, so the category is unavailable.
-var policyVerificationKeys string
-
-// AIAgentPolicyAvailable reports whether this build can verify a policy.
-func AIAgentPolicyAvailable() bool { return policyVerificationKeys != "" }
-
 const (
 	aiModeBlock = "blocklist"
 	aiModeAllow = "allowlist"
@@ -53,15 +45,7 @@ const (
 	maxAIPayload    = 512 << 10
 )
 
-// aiSignedPolicy is the signed object exactly as delivered. The signature
-// covers the decoded payload bytes, so the payload is stored and never rebuilt.
-type aiSignedPolicy struct {
-	KeyID     string `json:"key_id"`
-	Payload   string `json:"payload"`
-	Signature string `json:"signature"`
-}
-
-// aiPolicy is the signed payload: rules to apply, or a clear with a reason.
+// aiPolicy is one user's instruction to apply rules or remove them.
 type aiPolicy struct {
 	Version    int      `json:"version"`
 	CustomerID string   `json:"customer_id"`
@@ -70,7 +54,6 @@ type aiPolicy struct {
 	Category   string   `json:"category"`
 	Target     string   `json:"target"`
 	Clear      bool     `json:"clear"`
-	IssuedAt   int64    `json:"issued_at"` // Unix milliseconds
 	ProfileID  string   `json:"profile_id"`
 	PolicyID   string   `json:"policy_id"`
 	Hash       string   `json:"hash"`
@@ -79,12 +62,14 @@ type aiPolicy struct {
 	Reason     string   `json:"reason"`
 }
 
+// Field order matches the API's canonical JSON. The outer keys are sorted,
+// while each tool rule uses the wire order server, mode, names.
 type aiRules struct {
-	Version   int           `json:"version"`
 	Mode      string        `json:"mode"`
+	Reporting string        `json:"reporting"`
 	Servers   []string      `json:"servers"`
 	Tools     []aiToolRules `json:"tools"`
-	Reporting string        `json:"reporting"`
+	Version   int           `json:"version"`
 }
 
 type aiToolRules struct {
@@ -98,55 +83,18 @@ var (
 
 	aiFieldRE = regexp.MustCompile(`^[a-z_]+$`)
 	aiTokenRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	aiHashRE  = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	// Codex appends a hash to a name when two registrations share a label.
 	codexSuffixRE = regexp.MustCompile(`_[0-9a-f]{12}$`)
 )
 
-// openAIPolicy decodes a delivered object and opens it.
-func openAIPolicy(raw json.RawMessage) (signed aiSignedPolicy, p *aiPolicy, err error) {
-	if err = decodeStrict(raw, &signed); err == nil {
-		p, err = signed.open()
-	}
-	return signed, p, err
-}
-
-// open authenticates the object against the pinned keys and only then decodes
-// and validates the payload.
-func (s aiSignedPolicy) open() (*aiPolicy, error) {
-	key := verificationKey(s.KeyID)
-	payload, err := decodeBase64(s.Payload)
-	signature, serr := decodeBase64(s.Signature)
-	if key == nil || err != nil || serr != nil || !ed25519.Verify(key, payload, signature) {
+// decodeAIPolicy checks both fresh and cached instructions. The hash catches
+// corruption. Someone who controls this account can edit both rules and hash.
+func decodeAIPolicy(raw json.RawMessage) (*aiPolicy, error) {
+	var p aiPolicy
+	if decodeStrict(raw, &p) != nil || !p.valid() {
 		return nil, errAIPolicyInvalid
 	}
-	p := new(aiPolicy)
-	if decodeStrict(payload, p) != nil || !p.valid() {
-		return nil, errAIPolicyInvalid
-	}
-	return p, nil
-}
-
-// decodeBase64 accepts only the one standard padded spelling of the bytes. The
-// decoder alone also skips line breaks.
-func decodeBase64(s string) ([]byte, error) {
-	if strings.ContainsAny(s, "\r\n") {
-		return nil, errAIPolicyInvalid
-	}
-	return base64.StdEncoding.Strict().DecodeString(s)
-}
-
-func verificationKey(id string) ed25519.PublicKey {
-	for pair := range strings.SplitSeq(policyVerificationKeys, ",") {
-		name, value, _ := strings.Cut(pair, "=")
-		if name == "" || name != id {
-			continue
-		}
-		if key, err := base64.StdEncoding.DecodeString(value); err == nil && len(key) == ed25519.PublicKeySize {
-			return key
-		}
-	}
-	return nil
+	return &p, nil
 }
 
 // decodeStrict rejects unknown and repeated fields, nulls and trailing data.
@@ -209,7 +157,7 @@ func uniqueNames(object gjson.Result) bool {
 }
 
 func (p *aiPolicy) valid() bool {
-	if p.Version != 1 || p.IssuedAt <= 0 || p.CustomerID == "" || p.DeviceID == "" || p.UserToken == "" ||
+	if p.Version != 1 || p.CustomerID == "" || p.DeviceID == "" || p.UserToken == "" ||
 		p.Category != CategoryAIAgent || !slices.Contains(AIAgentTargets, p.Target) {
 		return false
 	}
@@ -217,12 +165,20 @@ func (p *aiPolicy) valid() bool {
 		return p.ProfileID == "" && p.PolicyID == "" && p.Hash == "" && p.GrantID == "" && p.Rules == nil &&
 			(p.Reason == aiClearUnassigned || p.Reason == aiClearConsentRevoked)
 	}
-	return p.ProfileID != "" && p.PolicyID != "" && p.GrantID != "" && p.Reason == "" &&
-		aiHashRE.MatchString(p.Hash) && p.Rules != nil && p.Rules.valid(p.Target)
+	if p.ProfileID == "" || p.PolicyID == "" || p.GrantID == "" || p.Reason != "" ||
+		p.Rules == nil || !p.Rules.valid(p.Target) {
+		return false
+	}
+	raw, err := json.Marshal(p.Rules)
+	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256(raw)
+	return p.Hash == "sha256:"+hex.EncodeToString(sum[:])
 }
 
 func (r *aiRules) valid(target string) bool {
-	if r.Version != 1 || (r.Mode != aiModeBlock && r.Mode != aiModeAllow) || r.Servers == nil ||
+	if r.Version != 1 || (r.Mode != aiModeBlock && r.Mode != aiModeAllow) || r.Servers == nil || r.Tools == nil ||
 		(r.Reporting != aiReportingCounts && r.Reporting != aiReportingOff) ||
 		len(r.Servers) > maxAIServers || len(r.Tools) > maxAIToolGroups ||
 		(r.Mode == aiModeBlock && len(r.Servers) == 0 && len(r.Tools) == 0) {
@@ -332,12 +288,12 @@ func containsLabel(target string, names []string, name string) bool {
 	return slices.ContainsFunc(names, func(n string) bool { return mcpLabel(target, n) == mcpLabel(target, name) })
 }
 
-// aiAgentState is one client's record: the last accepted signed object, the
+// aiAgentState is one client's record: the last accepted policy, the
 // account it belongs to, and what the agent changed in the client's settings.
 type aiAgentState struct {
-	Receipt   aiSignedPolicy `json:"receipt"`
-	AccountID string         `json:"account_id"`
-	Owned     []ownedEdit    `json:"owned,omitempty"`
+	Policy    json.RawMessage `json:"policy,omitempty"`
+	AccountID string          `json:"account_id"`
+	Owned     []ownedEdit     `json:"owned,omitempty"`
 	// CreatedFiles lists settings files that did not exist before this agent
 	// wrote them, relative to the user's home.
 	CreatedFiles []string `json:"created_files,omitempty"`
@@ -363,11 +319,20 @@ func (s *aiAgentState) policyFor(account, target string) *aiPolicy {
 	if s == nil || s.AccountID != account {
 		return nil
 	}
-	p, err := s.Receipt.open()
+	p, err := decodeAIPolicy(s.Policy)
 	if err != nil || p.Target != target {
 		return nil
 	}
 	return p
+}
+
+// The shared state file indents embedded JSON while run-config is compact.
+func samePolicy(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var x, y bytes.Buffer
+	return json.Compact(&x, a) == nil && json.Compact(&y, b) == nil && bytes.Equal(x.Bytes(), y.Bytes())
 }
 
 // updateAIAgentState replaces target's record with what fn returns, under the
