@@ -56,7 +56,9 @@ var canOpen = func() bool { return true }
 
 // openURL opens the address in the browser.
 func openURL(url string) error {
-	return osexec.Command(system32("rundll32.exe"), "url.dll,FileProtocolHandler", url).Run() // #nosec G204 -- fixed program, address checked by trustedURL
+	cmd := osexec.Command(system32("rundll32.exe"), "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed program, address checked by trustedURL
+	winproc.HideWindow(cmd)
+	return cmd.Run()
 }
 
 // canDraw reports whether this console can show the screens. The one of older
