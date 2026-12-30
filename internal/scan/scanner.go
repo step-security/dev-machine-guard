@@ -26,6 +26,30 @@ import (
 
 // Run executes a community-mode scan and outputs results.
 func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
+	result, err := Collect(exec, log, cfg)
+	if err != nil {
+		return err
+	}
+	switch cfg.OutputFormat {
+	case "json":
+		return output.JSON(os.Stdout, result)
+	case "html":
+		return output.HTML(cfg.HTMLOutputFile, result)
+	default:
+		return output.Pretty(os.Stdout, result, cfg.ColorMode)
+	}
+}
+
+// Collect executes a community-mode scan and returns the result without
+// writing it anywhere.
+func Collect(exec executor.Executor, log *progress.Logger, cfg *cli.Config) (*model.ScanResult, error) {
+	return CollectInStages(exec, log, cfg, Stages{})
+}
+
+// CollectInStages is Collect with a first look. With Stages.Early set, it gets
+// everything but the package manager config audits, which take most of the time,
+// and the package and file checks that Collect leaves out by default.
+func CollectInStages(exec executor.Executor, log *progress.Logger, cfg *cli.Config, st Stages) (*model.ScanResult, error) {
 	ctx := context.Background()
 
 	// Resource accounting for the run, on every exit path including the
@@ -89,6 +113,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	start = time.Now()
 	ideDetector := detector.NewIDEDetector(exec).WithSkipper(tccSkipper).WithLogger(log)
 	ides := ideDetector.Detect(ctx)
+	log.Found("ides", len(ides), false)
 	log.StepDone(time.Since(start))
 
 	// Detect AI agents and tools
@@ -101,6 +126,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	fwDetector := detector.NewFrameworkDetector(exec).WithLogger(log)
 	frameworks := fwDetector.Detect(ctx)
 	aiTools := mergeAITools(cliTools, agents, frameworks)
+	log.Found("ai_tools", len(aiTools), false)
 	log.StepDone(time.Since(start))
 
 	// Collect MCP configurations
@@ -108,6 +134,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	start = time.Now()
 	mcpDetector := detector.NewMCPDetector(exec).WithSkipper(tccSkipper)
 	mcpConfigs := mcpDetector.Detect(ctx, dev.UserIdentity, searchDirs, false)
+	log.Found("mcp_configs", len(mcpConfigs), false)
 	log.StepDone(time.Since(start))
 
 	// Collect IDE extensions
@@ -129,6 +156,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		extensions = model.FilterUserInstalledExtensions(extensions)
 		log.Debug("windows bundled-plugin filter: %d → %d extensions", before, len(extensions))
 	}
+	log.Found("ide_extensions", len(extensions), false)
 	log.StepDone(time.Since(start))
 
 	// Node.js scanning (community mode defaults to off, explicit flag overrides)
@@ -246,6 +274,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	runtimesCount := 0
 	if runtimeScan != nil {
 		runtimesCount = runtimeScan.RuntimesCount
+		log.Found("runtimes", runtimesCount, false)
 	}
 
 	// Python scanning (community mode defaults to off, explicit flag overrides)
@@ -300,6 +329,7 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		WithConfigAgents(detector.ConfigAgents(cliTools, ides))
 	skillsResult := skillsDetector.DetectSkills(ctx, detector.CollectProjectRoots(nodeProjects, pythonProjects), searchDirs)
 	agentSkills, agentSkillScan := skillsResult.Skills, skillsResult.Info
+	log.Found("agent_skills", len(agentSkills), agentSkillScan != nil && agentSkillScan.Truncated)
 	log.StepDone(time.Since(start))
 
 	log.StepStart("Collecting AI agent configuration")
@@ -314,6 +344,8 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	}
 	mcpConfigs = skillsResult.ReconcilePluginMCPCommunity(mcpConfigs)
 	detector.StripNestedMCPContent(skillsResult.Plugins)
+	log.Found("agent_plugins", skillsResult.Plugins.PluginCount(), false)
+	log.Found("mcp_configs", len(mcpConfigs), false) // plugins can bring their own
 	log.StepDone(time.Since(start))
 
 	// Credential-location inventory — where this machine's developer tools keep
@@ -331,6 +363,9 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	credentialScan := credentials.New(exec).WithSkipper(tccSkipper).
 		WithProjects(skillsResult.CredentialCandidates).Detect(credentialCtx)
 	cancelCredentials()
+	if credentialScan != nil {
+		log.Found("credentials", len(credentialScan.Findings), !credentialScan.ScanComplete)
+	}
 	log.StepDone(time.Since(start))
 
 	// Browser extension inventory — which extensions the machine's browsers hold,
@@ -344,60 +379,6 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 	browserTarget, _ := exec.LoggedInUser()
 	browserExtensionScan := browserext.New(exec).WithOSVersion(dev.OSVersion).WithSkipper(tccSkipper).Detect(ctx, browserTarget)
 	log.StepDone(time.Since(start))
-
-	// npm config audit — surface-only inventory of every .npmrc on the host
-	// plus the merged effective view npm itself would resolve. The audit is
-	// cheap (a few stat calls and at most two npm invocations) but stays
-	// inert until the feature ships; zero-value structs flow through to the
-	// output so JSON/HTML keep emitting the audit shape.
-	loggedInUser, _ := exec.LoggedInUser()
-	var npmrcAudit model.NPMRCAudit
-	if featuregate.IsEnabled(featuregate.FeatureNPMRCAudit) {
-		log.StepStart("Auditing npm configuration")
-		start = time.Now()
-		npmrcAudit = configaudit.NewNPMRCDetector(exec).WithSkipper(tccSkipper).Detect(ctx, searchDirs, loggedInUser)
-		log.StepDone(time.Since(start))
-	}
-
-	// pip config audit — same shape: every pip.conf / pip.ini discovered,
-	// merged effective view, env-var snapshot, and a fixed finding catalog.
-	var pipAudit model.PipAudit
-	if featuregate.IsEnabled(featuregate.FeaturePipConfigAudit) {
-		log.StepStart("Auditing pip configuration")
-		start = time.Now()
-		pipAudit = configaudit.NewPipConfigDetector(exec).Detect(ctx, loggedInUser)
-		log.StepDone(time.Since(start))
-	}
-
-	// pnpm/bun/yarn config audits — pointers stay nil unless the
-	// corresponding feature gate ran the detector, so JSON `omitempty`
-	// drops the field entirely instead of emitting a zero-valued struct.
-	var pnpmAudit *model.PnpmAudit
-	if featuregate.IsEnabled(featuregate.FeaturePnpmConfigAudit) {
-		log.StepStart("Auditing pnpm configuration")
-		start = time.Now()
-		a := configaudit.NewPnpmDetector(exec).WithSkipper(tccSkipper).Detect(ctx, searchDirs, loggedInUser)
-		pnpmAudit = &a
-		log.StepDone(time.Since(start))
-	}
-
-	var bunAudit *model.BunAudit
-	if featuregate.IsEnabled(featuregate.FeatureBunConfigAudit) {
-		log.StepStart("Auditing bun configuration")
-		start = time.Now()
-		a := configaudit.NewBunDetector(exec).WithSkipper(tccSkipper).WithLogger(log).Detect(ctx, searchDirs, loggedInUser)
-		bunAudit = &a
-		log.StepDone(time.Since(start))
-	}
-
-	var yarnAudit *model.YarnAudit
-	if featuregate.IsEnabled(featuregate.FeatureYarnConfigAudit) {
-		log.StepStart("Auditing yarn configuration")
-		start = time.Now()
-		a := configaudit.NewYarnDetector(exec).WithSkipper(tccSkipper).WithLogger(log).Detect(ctx, searchDirs, loggedInUser)
-		yarnAudit = &a
-		log.StepDone(time.Since(start))
-	}
 
 	// Ensure no nil slices (JSON must emit [] not null)
 	if aiTools == nil {
@@ -467,11 +448,6 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		SnapPackages:      snapPackages,
 		FlatpakPkgManager: flatpakPkgManager,
 		FlatpakPackages:   flatpakPackages,
-		NPMRCAudit:        &npmrcAudit,
-		PipAudit:          &pipAudit,
-		PnpmAudit:         pnpmAudit,
-		BunAudit:          bunAudit,
-		YarnAudit:         yarnAudit,
 		AgentSkills:       agentSkills,
 		AgentSkillScan:    agentSkillScan,
 		AgentPlugins:      skillsResult.Plugins,
@@ -500,19 +476,80 @@ func Run(exec executor.Executor, log *progress.Logger, cfg *cli.Config) error {
 		},
 	}
 
+	finishDeepChecks := func() {}
+	if st.Early != nil {
+		view := *result // a copy: the checks below still write to result
+		if !st.Early(&view) {
+			return result, nil
+		}
+		finishDeepChecks = startDeepChecks(ctx, exec, cfg, searchDirs, tccSkipper, st.FileRules, result)
+	}
+
+	// npm config audit — surface-only inventory of every .npmrc on the host
+	// plus the merged effective view npm itself would resolve. The audit is
+	// cheap (a few stat calls and at most two npm invocations) but stays
+	// inert until the feature ships; zero-value structs flow through to the
+	// output so JSON/HTML keep emitting the audit shape.
+	loggedInUser, _ := exec.LoggedInUser()
+	var npmrcAudit model.NPMRCAudit
+	if featuregate.IsEnabled(featuregate.FeatureNPMRCAudit) {
+		log.StepStart("Auditing npm configuration")
+		start = time.Now()
+		npmrcAudit = configaudit.NewNPMRCDetector(exec).WithSkipper(tccSkipper).Detect(ctx, searchDirs, loggedInUser)
+		log.StepDone(time.Since(start))
+	}
+
+	// pip config audit — same shape: every pip.conf / pip.ini discovered,
+	// merged effective view, env-var snapshot, and a fixed finding catalog.
+	var pipAudit model.PipAudit
+	if featuregate.IsEnabled(featuregate.FeaturePipConfigAudit) {
+		log.StepStart("Auditing pip configuration")
+		start = time.Now()
+		pipAudit = configaudit.NewPipConfigDetector(exec).Detect(ctx, loggedInUser)
+		log.StepDone(time.Since(start))
+	}
+
+	// pnpm/bun/yarn config audits — pointers stay nil unless the
+	// corresponding feature gate ran the detector, so JSON `omitempty`
+	// drops the field entirely instead of emitting a zero-valued struct.
+	var pnpmAudit *model.PnpmAudit
+	if featuregate.IsEnabled(featuregate.FeaturePnpmConfigAudit) {
+		log.StepStart("Auditing pnpm configuration")
+		start = time.Now()
+		a := configaudit.NewPnpmDetector(exec).WithSkipper(tccSkipper).Detect(ctx, searchDirs, loggedInUser)
+		pnpmAudit = &a
+		log.StepDone(time.Since(start))
+	}
+
+	var bunAudit *model.BunAudit
+	if featuregate.IsEnabled(featuregate.FeatureBunConfigAudit) {
+		log.StepStart("Auditing bun configuration")
+		start = time.Now()
+		a := configaudit.NewBunDetector(exec).WithSkipper(tccSkipper).WithLogger(log).Detect(ctx, searchDirs, loggedInUser)
+		bunAudit = &a
+		log.StepDone(time.Since(start))
+	}
+
+	var yarnAudit *model.YarnAudit
+	if featuregate.IsEnabled(featuregate.FeatureYarnConfigAudit) {
+		log.StepStart("Auditing yarn configuration")
+		start = time.Now()
+		a := configaudit.NewYarnDetector(exec).WithSkipper(tccSkipper).WithLogger(log).Detect(ctx, searchDirs, loggedInUser)
+		yarnAudit = &a
+		log.StepDone(time.Since(start))
+	}
+
+	finishDeepChecks()
+	result.NPMRCAudit, result.PipAudit = &npmrcAudit, &pipAudit
+	result.PnpmAudit, result.BunAudit, result.YarnAudit = pnpmAudit, bunAudit, yarnAudit
+	now = time.Now()
+	result.ScanTimestamp, result.ScanTimestampISO = now.Unix(), now.UTC().Format(time.RFC3339)
+
 	log.Debug("scan complete: ais=%d ides=%d extensions=%d mcp=%d node_projects=%d brew_formulae=%d brew_casks=%d python_projects=%d agent_skills=%d",
 		len(aiTools), len(ides), len(extensions), len(mcpConfigs), len(nodeProjects), len(brewFormulae), len(brewCasks), len(pythonProjects), len(agentSkills))
 	tccSkipper.LogHits(log.Warn)
 
-	// Output
-	switch cfg.OutputFormat {
-	case "json":
-		return output.JSON(os.Stdout, result)
-	case "html":
-		return output.HTML(cfg.HTMLOutputFile, result)
-	default:
-		return output.Pretty(os.Stdout, result, cfg.ColorMode)
-	}
+	return result, nil
 }
 
 func resolveSearchDirs(exec executor.Executor, dirs []string) []string {
