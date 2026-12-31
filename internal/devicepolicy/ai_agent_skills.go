@@ -14,6 +14,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/step-security/dev-machine-guard/internal/detector"
+	"github.com/step-security/dev-machine-guard/internal/detector/configaudit"
 	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
@@ -84,13 +85,10 @@ func allowSkillEvent(stdin io.Reader, event string) bool {
 			if !valid || !filepath.IsAbs(path) {
 				return false
 			}
-			path = filepath.Clean(path)
-			manifest := "SKILL.md"
-			// Claude's macOS Read matcher also routes differently cased paths here.
-			if runtime.GOOS == model.PlatformDarwin {
-				path = strings.ToLower(path)
-				manifest = "skill.md"
-			}
+			// macOS and Windows usually ignore case, so a path can reach the same
+			// manifest in a different case than the rule.
+			path = configaudit.GoPathKey(runtime.GOOS, path)
+			manifest := configaudit.GoPathKey(runtime.GOOS, "SKILL.md")
 			dir := filepath.Dir(path)
 			skills := filepath.Dir(dir)
 			if filepath.Base(path) != manifest || filepath.Base(skills) != "skills" || filepath.Base(filepath.Dir(skills)) != ".claude" {
@@ -179,10 +177,8 @@ func (r *AIAgentReconciler) skillHandlers(names []string) []settingsEdit {
 				e.add = []string{skillHandler(r.Executable, event, expansionMatcher(names), "")}
 			} else {
 				e.add = []string{skillHandler(r.Executable, event, "^Skill$", "")}
-				if r.Platform == model.PlatformLinux || r.Platform == model.PlatformDarwin {
-					for _, name := range names {
-						e.add = append(e.add, skillHandler(r.Executable, event, "^Read$", skillReadRule(name)))
-					}
+				for _, name := range names {
+					e.add = append(e.add, skillHandler(r.Executable, event, "^Read$", skillReadRule(name)))
 				}
 			}
 		}
