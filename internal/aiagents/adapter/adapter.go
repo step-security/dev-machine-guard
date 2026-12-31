@@ -1,11 +1,5 @@
-// Package adapter defines the contract every per-agent integration
-// (Claude Code, Codex) implements.
-//
-// Lifecycle of an Adapter:
-//
-//   - hooks install handler   ⇢  Detect, ManagedFiles, Install
-//   - hooks uninstall handler ⇢  ManagedFiles, Uninstall
-//   - _hook runtime           ⇢  ParseEvent, ShellCommand, DecideResponse
+// Package adapter defines the optional activity recorder's client integrations.
+// Device policy setup and enforcement live in package devicepolicy.
 //
 // The interface is intentionally trimmed: Restore, Status,
 // RestoreOptions, BackupInfo, and HookStatus are absent — `hooks restore`

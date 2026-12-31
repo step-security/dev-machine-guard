@@ -10,15 +10,10 @@ import (
 	"github.com/step-security/dev-machine-guard/internal/executor"
 )
 
-// HookCommandFn is the install/uninstall seam shape. Production wires
-// these to internal/aiagents/cli.RunInstall and .RunUninstall in
-// main.go (state can't import cli without a cycle, so the seam stays
-// a plain function type).
+// HookCommandFn installs or removes activity recorder hooks.
 type HookCommandFn func(ctx context.Context, exec executor.Executor, agent string, stdout, stderr io.Writer) int
 
-// Reconciler turns a desired enable/disable into local actions. One
-// instance per main.go call site; the struct holds the wiring and no
-// per-call state.
+// Reconciler applies the requested activity recorder setting.
 type Reconciler struct {
 	Exec        executor.Executor
 	Fetcher     Fetcher

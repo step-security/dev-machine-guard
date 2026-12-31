@@ -443,12 +443,6 @@ func TestParseHooks_AcceptsInstallDir(t *testing.T) {
 	}
 }
 
-// The `_hook` runtime is intentionally not handled by Parse — main.go
-// intercepts it before any init runs to honor the fail-open contract.
-// See internal/aiagents/cli/hook_test.go for handler-level tests and
-// cmd/stepsecurity-dev-machine-guard/main_test.go for the integration
-// test that asserts the binary always exits 0 on `_hook` invocations.
-
 func TestParse_ConfigureDeviceIDAndRetireOnUninstall(t *testing.T) {
 	cfg, err := Parse([]string{"configure", "--device-id", "{hostname}", "--retire-on-uninstall"})
 	if err != nil {

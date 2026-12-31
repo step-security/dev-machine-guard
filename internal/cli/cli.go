@@ -166,8 +166,7 @@ type Config struct {
 	TelemetryOutFile string
 }
 
-// supportedHookAgents lists the agent names accepted by `hooks --agent <name>` and `_hook <agent> ...`.
-// Supported agents: claude-code and codex; the list grows as adapters are added.
+// supportedHookAgents lists the clients accepted by hooks install and uninstall.
 var supportedHookAgents = []string{"claude-code", "codex"}
 
 // boolCount returns how many of the booleans are true. Used to keep the
@@ -193,8 +192,7 @@ func Parse(args []string) (*Config, error) {
 	// scan/output flags apply, so we branch off the main parser here to
 	// reject them with a clear error rather than silently honoring them.
 	//
-	// Note: the hidden `_hook` runtime does NOT route through Parse — main
-	// intercepts it before any init runs. Don't add a `_hook` arm here.
+	// main dispatches _hook directly to the policy handler before parsing flags.
 	if len(args) > 0 && args[0] == "hooks" {
 		return parseHooks(args[1:])
 	}

@@ -26,9 +26,8 @@ import (
 //   - writes nothing to stdout unless emitting a valid agent-allow response
 //   - writes nothing to stderr on the success path
 //
-// args is os.Args[2:] — i.e., everything after the `_hook` verb. Two
-// positional args are required (agent, hookEvent) and any additional or
-// missing args fail-open silently.
+// RunHook expects an agent and event name. No CLI command calls this recorder.
+// The _hook command dispatches directly to devicepolicy.RunPolicyHook.
 func RunHook(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 	defer func() {
 		// Last-line defense: a panic anywhere in the runtime must still

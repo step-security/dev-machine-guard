@@ -1,4 +1,4 @@
-// Package state manages the optional activity recorder's enablement cache.
-// The recorder defaults to enabled when its state cannot be read. The
-// device policy handler has separate signed state and never reads this file.
+// Package state manages the optional activity recorder's hooks-state.json.
+// The recorder defaults to enabled if the cache cannot be read.
+// Device policy decisions use device-policy-state.json in package devicepolicy.
 package state
