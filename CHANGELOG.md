@@ -15,6 +15,13 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 - A device with no PyPI package policy no longer logs `PyPI package-config enforce: ... netrc: no trusted managed host: npmrc: target unusable` on every run. The backend sends a clear to every device that has no policy, and when the agent never wrote a PyPI credential there is nothing to clear. A clear that cannot remove a credential the agent recorded still fails and is logged. The shared "target unusable" error no longer names `.npmrc` when another file caused it.
 - PyPI and Go package policies apply when the agent runs as root in an image without `sudo` (minimal containers and MicroVMs). The agent now runs the user-environment check directly when the target user is root itself and `sudo` is not installed. Before, the policy was not applied, the device reported `verification_failed`, and the log showed `exec: "sudo": executable file not found`.
 - **A container scan cut short by a deadline no longer reports the missing items as removed.** When a section exceeds its time budget or the scan exceeds `STEPSEC_MAX_SCAN_DURATION`, and the lifecycle start response carried the `partial_uploads` capability, the final upload is partial (`partial_reason` `scan_deadline`) and lists only the sections that finished, so the backend keeps its stored copy of the others. Such a scan does not save a delta baseline. Host scans, and scans that finish within their deadlines, upload as before.
+- A failed container scan (network or backend not available, crash, timeout) is retried after 1 minute, then 2, 4 and 8, up to 15 minutes and never later than the scan frequency, instead of one full scan frequency later. A scan that the run gate skips is not a failure. A successful or skipped scan resets the backoff. The worker logs one line for each streak of failures.
+- The container worker counts the time that the container is frozen or its virtual machine is suspended. It now compares the wall clock with the due time at least once a minute, so the next scan no longer comes late by the suspended time. If the clock moves backwards, the wait ends no later than one scan frequency after the change.
+
+### Changed
+
+- The container worker uses a scan frequency of at least 5 minutes and logs once when the configured value is lower. The `configure --scan-frequency` validation and host installs do not change.
+- The container worker adds a random delay of up to a tenth of the scan frequency, at most 5 minutes, to each wait after a completed scan, so that containers that start together do not check in at the same time. Retries after a failed scan do not get this delay.
 
 ## [1.20.0] - 2026-12-18
 

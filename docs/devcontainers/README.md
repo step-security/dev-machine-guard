@@ -141,6 +141,28 @@ Offline does not confirm that a container was deleted. Stopping DMG does not
 retire the device or delete its history. Start and stop timestamps are shown when
 available; a missing heartbeat does not establish a stop time.
 
+## How often scans run
+
+- The first scan runs when DMG starts in the container.
+- After each scan, DMG waits for the scan frequency that you set with
+  `configure --scan-frequency` (in hours, default 1 hour), then checks in for
+  the next scan. The minimum is 5 minutes. DMG adds a small random delay to
+  each wait, so that containers that start together do not all check in at
+  the same time.
+- The scan interval that is set for your tenant in the StepSecurity dashboard
+  is the minimum time between two complete scans of a device. When DMG checks
+  in before that time, it skips the scan and uploads nothing. Thus a scan
+  frequency that is lower than the tenant interval does not make scans more
+  frequent.
+- If a scan fails, for example because the network or the backend is not
+  available, DMG tries again after 1 minute. Each further failure doubles the
+  wait, up to 15 minutes, and never more than the scan frequency. If the first
+  scan of a container run fails, its retries are also first scans and can send
+  checkpoints.
+- Time during which the container is frozen or its virtual machine is
+  suspended counts toward the wait. When the container resumes after the next
+  scan is due, the scan starts within about one minute.
+
 ## Scans of short-lived containers
 
 A container can stop before its first scan is complete. When the StepSecurity
