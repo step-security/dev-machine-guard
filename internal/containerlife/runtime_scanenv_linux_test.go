@@ -81,7 +81,9 @@ func TestScanChildReceivesRunEnv(t *testing.T) {
 			r := reviewRuntime(t, startResponder(tc.capabilities))
 			t.Setenv(model.EnvContainerPartialUploads, "1")
 			t.Setenv(model.EnvContainerFirstScan, "1")
-			// Scan every few milliseconds so the loop starts a second child.
+			// Scan every few milliseconds so the loop starts a second child:
+			// the 5 minute minimum interval at 100000 times real speed.
+			fastScanClock(r, 100000)
 			cfgBytes, err := os.ReadFile(r.configPath())
 			if err != nil {
 				t.Fatal(err)
@@ -181,7 +183,8 @@ func TestReenrolledScanIsFirstScanOfNewRun(t *testing.T) {
 	if err := os.WriteFile(r.binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	setScanFrequency(t, r, "0.00005") // every 180 ms
+	setScanFrequency(t, r, "0.1") // 6 minutes, every 180 ms at 2000 times real speed
+	fastScanClock(r, 2000)
 	lines := func() [][]string {
 		b, _ := os.ReadFile(scanLog)
 		var out [][]string

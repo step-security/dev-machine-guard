@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -70,6 +71,11 @@ type runtime struct {
 	saveFailed      bool
 	staleGeneration int64
 	staleAt         []time.Time // clone evidence inside the window, oldest first
+	// Scan schedule hooks for tests; zero values mean the wall clock, a check
+	// every scanCheckPeriod and a random jitter. See schedule_linux.go.
+	now            func() time.Time
+	scanCheckEvery time.Duration
+	jitter         func(bound time.Duration) time.Duration
 }
 
 const (
@@ -683,14 +689,17 @@ func (r *runtime) run() (runErr error) {
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
-		interval := time.Hour
-		if h, e := strconv.ParseFloat(r.cfg.ScanFrequencyHours, 64); e == nil && h > 0 {
-			interval = time.Duration(h * float64(time.Hour))
+		interval, clamped := scanInterval(r.cfg.ScanFrequencyHours)
+		if clamped {
+			r.logError("container scan frequency %q is below the %s minimum: scanning every %s", r.cfg.ScanFrequencyHours, minScanInterval, interval)
 		}
 		// Only the first scan of a run may send checkpoints; later scans of a
 		// long-lived run upload once. A re-enrolment starts a new run under a
 		// new device with no inventory, so its first scan is a first scan too.
-		lastStartID := ""
+		// A failed first scan uploaded nothing final, so its retry is still a
+		// first scan: doneStartID is the run whose first scan has completed.
+		lastStartID, doneStartID := "", ""
+		failures := 0
 		for {
 			id := r.scanIdentity()
 			if !id.started {
@@ -705,7 +714,7 @@ func (r *runtime) run() (runErr error) {
 				}
 				continue
 			}
-			firstScan := id.startID != lastStartID
+			firstScan := id.startID != doneStartID
 			lastStartID = id.startID
 			select {
 			case <-flush:
@@ -722,10 +731,22 @@ func (r *runtime) run() (runErr error) {
 				return
 			default:
 			}
+			// A scan the run gate skips exits 0, like a scan that uploads: both
+			// wait a full interval. Any other exit is a failure and is retried
+			// sooner, with one log line per streak of failures.
+			var delay time.Duration
 			if (e != nil || code != 0) && ctx.Err() == nil {
-				r.logError("container scan failed (exit code %d): %v %s", code, e, stderr)
+				failures++
+				delay = retryDelay(failures, interval)
+				if failures == 1 {
+					r.logError("container scan failed (exit code %d): %v %s; retrying in %s, backing off to at most %s until a scan succeeds", code, e, stderr, delay, retryDelay(math.MaxInt, interval))
+				}
+			} else {
+				failures = 0
+				doneStartID = id.startID
+				delay = interval + r.scanJitter(interval)
 			}
-			if !r.waitForNextScan(ctx, flush, interval, lastStartID) {
+			if !r.waitForNextScan(ctx, flush, delay, lastStartID) {
 				return
 			}
 		}
@@ -767,32 +788,6 @@ func (r *runtime) run() (runErr error) {
 				if errors.As(err, &stale) && stale.competingWriter() && r.countStale(time.Now()) >= staleLimit {
 					r.reenroll(stopRequested)
 				}
-			}
-		}
-	}
-}
-
-// waitForNextScan blocks until the next scan is due: the scan interval has
-// passed, or a start was accepted for an identity other than the one the last
-// scan ran under (a re-enrolment, see reenroll), which has no inventory yet. It
-// reports false when the worker is shutting down. It runs only between scans,
-// so a scan under the old identity has finished or failed on its own first.
-func (r *runtime) waitForNextScan(ctx context.Context, flush <-chan struct{}, interval time.Duration, lastStartID string) bool {
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-flush:
-			return false
-		case <-timer.C:
-			return true
-		case <-r.startAccepted:
-			// The worker's own first start leaves a signal behind: ignore it
-			// unless the accepted start is a new one.
-			if id := r.scanIdentity(); id.started && id.startID != lastStartID {
-				return true
 			}
 		}
 	}

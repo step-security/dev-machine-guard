@@ -421,7 +421,9 @@ func TestClonedWorkerEnrolsAsNewDevice(t *testing.T) {
 	if err := os.WriteFile(r.binary, []byte("#!/bin/sh\nprintf '%s\\n' \"$STEPSEC_DEVICE_ID\" >> \"$DMG_TEST_SCAN_LOG\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	// Scan every 180 ms so a scan runs after the identity changes.
+	// Scan every 180 ms so a scan runs after the identity changes: 6
+	// minutes at 2000 times real speed.
+	fastScanClock(r, 2000)
 	var cfg config.ConfigFile
 	b, err := os.ReadFile(r.configPath())
 	if err != nil {
@@ -430,7 +432,7 @@ func TestClonedWorkerEnrolsAsNewDevice(t *testing.T) {
 	if err = json.Unmarshal(b, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg.ScanFrequencyHours = "0.00005"
+	cfg.ScanFrequencyHours = "0.1"
 	if b, err = json.Marshal(cfg); err != nil {
 		t.Fatal(err)
 	}
