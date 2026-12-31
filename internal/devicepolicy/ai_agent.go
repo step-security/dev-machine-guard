@@ -93,8 +93,9 @@ type aiToolRules struct {
 var (
 	errAIPolicyInvalid = errors.New("devicepolicy: invalid AI agent policy")
 
-	aiFieldRE = regexp.MustCompile(`^[a-z_]+$`)
-	aiTokenRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	aiFieldRE            = regexp.MustCompile(`^[a-z_]+$`)
+	aiTokenRE            = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	claudePluginDenialRE = regexp.MustCompile(`^plugin:[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._ /@-]{1,128}$`)
 	// Codex appends a hash to a name when two registrations share a label.
 	codexSuffixRE = regexp.MustCompile(`_[0-9a-f]{12}$`)
 )
@@ -252,6 +253,12 @@ func validServerName(target, name string) bool {
 	}
 	label := mcpLabel(target, name)
 	return target != TargetCodex || !strings.Contains(label, "__") && !strings.HasSuffix(label, "_")
+}
+
+// Claude can deny a discovered plugin server by its exact registration even
+// when its name is outside the grammar accepted in an administrator's policy.
+func validClaudeDenial(name string) bool {
+	return !strings.Contains(name, "__") && (aiTokenRE.MatchString(name) || claudePluginDenialRE.MatchString(name))
 }
 
 // validToolName refuses, like validServerName, a Codex name whose label would

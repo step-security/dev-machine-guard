@@ -834,7 +834,7 @@ func (r *aiRules) priorClaudeDenials(owned []ownedEdit) (names, permissions []st
 		case slices.Equal(edit.Path, []string{"deniedMcpServers"}):
 			for _, entry := range edit.Added {
 				name := gjson.Get(entry, "serverName").String()
-				if validServerName(TargetClaudeCode, name) && !r.admitsServer(TargetClaudeCode, name) {
+				if validClaudeDenial(name) && !r.admitsServer(TargetClaudeCode, name) {
 					names = append(names, entry)
 				}
 			}
@@ -875,10 +875,18 @@ func (r *AIAgentReconciler) planClaude(rules *aiRules, inv detector.AgentInvento
 		permissions = append(permissions, jsonString("mcp__"+mcpLabel(r.Target, server)+"__"+method))
 	}
 	for _, name := range blocked {
-		if validServerName(r.Target, name) {
+		if validClaudeDenial(name) {
 			names = append(names, serverEntry(name))
 		} else {
-			r.fail(aiReasonUnsupportedSource, nil) // no server rule can name it
+			r.fail(aiReasonUnsupportedSource, nil)
+		}
+		// Only internal spaces with an unambiguous tool label are verified.
+		// Keep the exact denial for the other extended registration names.
+		if strings.ContainsAny(name, " /@") {
+			label := mcpLabel(r.Target, name)
+			if strings.ContainsAny(name, "/@") || strings.Contains(label, "__") || strings.HasSuffix(label, "_") {
+				r.fail(aiReasonUnsupportedSource, nil)
+			}
 		}
 		addDeny(name, "*")
 	}
