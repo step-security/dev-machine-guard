@@ -184,7 +184,7 @@ func (c *codexControl) policyHook(params map[string]any, command, hooksFile stri
 			return nil, errors.New("devicepolicy: Codex could not load its hooks")
 		}
 		for _, h := range d.Hooks {
-			if h.Command != command || h.EventName != "preToolUse" || h.HandlerType != "command" || h.Matcher != policyHookMatcher ||
+			if h.Command != command || h.EventName != "preToolUse" || h.HandlerType != "command" || h.Matcher != mcpHookMatcher ||
 				h.TimeoutSec != policyHookTimeout || h.Source != "user" || h.PluginID != nil || h.IsManaged || h.Async ||
 				h.Key == "" || h.CurrentHash == "" || !sameDir(filepath.Dir(h.SourcePath), filepath.Dir(hooksFile)) ||
 				filepath.Base(h.SourcePath) != filepath.Base(hooksFile) {

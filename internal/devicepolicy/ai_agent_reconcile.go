@@ -64,7 +64,7 @@ var aiReasonState = map[string]string{
 
 // aiClientFloor is the first version of each client whose controls were
 // verified together.
-var aiClientFloor = map[string]string{TargetClaudeCode: "2.1.341", TargetCodex: "0.180.0"}
+var aiClientFloor = map[string]string{model.AgentClaudeCode: "2.1.341", model.AgentCodex: "0.180.0"}
 
 // AIAgentReconciler converges one AI coding client of the current user to the
 // assigned policy for that user. It runs only as that user, never elevated.
@@ -155,12 +155,12 @@ func (r *AIAgentReconciler) openFile(path string) (*clientFile, error) {
 }
 
 func (r *AIAgentReconciler) handlerEdit(install bool) settingsEdit {
-	group, _ := policyHandler(r.Target, r.Executable)
+	group, _ := mcpHandler(r.Target, r.Executable)
 	return handlerEdit(group, install)
 }
 
 func (r *AIAgentReconciler) handlerFile() string {
-	if AIClient(r.Target) == TargetCodex {
+	if AIClient(r.Target) == model.AgentCodex {
 		return filepath.Join(r.dir, "hooks.json")
 	}
 	return filepath.Join(r.dir, "settings.json")
@@ -397,18 +397,18 @@ func (r *AIAgentReconciler) apply(ctx context.Context, rules *aiRules, version s
 	if skillTarget(r.Target) {
 		return r.applySkills(ctx, rules, version)
 	}
-	if r.Target == TargetCodex {
+	if r.Target == TargetCodexMCP {
 		return r.applyCodex(ctx, rules, version)
 	}
 	return r.applyClaude(ctx, rules, version)
 }
 
 func (r *AIAgentReconciler) applyClaude(ctx context.Context, rules *aiRules, version string) (matched bool) {
-	if !detector.VersionAtLeast(version, aiClientFloor[r.Target]) {
+	if !detector.VersionAtLeast(version, aiClientFloor[AIClient(r.Target)]) {
 		r.fail(aiReasonUnsupportedClient, nil)
 		return false
 	}
-	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, r.Target)
+	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, AIClient(r.Target))
 	edits, matched := r.planClaude(rules, inv)
 	if !inv.HooksOff {
 		edits = append(edits, r.handlerEdit(true))
@@ -428,12 +428,12 @@ func (r *AIAgentReconciler) applyClaude(ctx context.Context, rules *aiRules, ver
 }
 
 func (r *AIAgentReconciler) applyCodex(ctx context.Context, rules *aiRules, version string) (matched bool) {
-	floor := aiClientFloor[r.Target]
+	floor := aiClientFloor[AIClient(r.Target)]
 	if version != "" && !detector.VersionAtLeast(version, floor) {
 		r.fail(aiReasonUnsupportedClient, nil)
 		return false
 	}
-	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, r.Target)
+	inv := detector.InspectAgent(ctx, r.Exec, r.Skipper, AIClient(r.Target))
 	restricted := inv.HooksOff
 	if inv.ProjectHooksOff {
 		r.fail(aiReasonManagedConflict, nil)
@@ -542,12 +542,12 @@ func (r *AIAgentReconciler) inspectHandlers() (found policyHandlers) {
 		return found
 	}
 	found.unrecorded = false
-	current, _ := policyHandler(r.Target, r.Executable)
+	current, _ := mcpHandler(r.Target, r.Executable)
 	for _, hook := range hooks {
 		switch {
 		case hook == current:
 			found.current = true
-		case !isPolicyHandler(r.Target, hook):
+		case !isMCPHandler(r.Target, hook):
 			continue
 		case r.state != nil && slices.ContainsFunc(r.state.Owned, func(o ownedEdit) bool {
 			return o.at(file.rel, handlerPath) && slices.Contains(o.Added, hook)
@@ -571,7 +571,7 @@ func (r *AIAgentReconciler) activateCodexHook(ctx context.Context, ctl *codexCon
 		return
 	}
 	stateBefore := *r.state
-	_, command := policyHandler(r.Target, r.Executable)
+	_, command := mcpHandler(r.Target, r.Executable)
 	file, wrote, err := r.edit(path, []settingsEdit{r.handlerEdit(true)})
 	if err != nil {
 		r.fail(aiReasonWriteFailed, err)
@@ -636,7 +636,7 @@ func (r *AIAgentReconciler) reload(ctl *codexControl) error {
 // refreshCodex makes a running daemon drop settings that were taken out. It
 // starts none: without a daemon there is no open chat to refresh.
 func (r *AIAgentReconciler) refreshCodex(ctx context.Context) error {
-	if AIClient(r.Target) != TargetCodex || !r.state.ReloadPending {
+	if AIClient(r.Target) != model.AgentCodex || !r.state.ReloadPending {
 		return nil
 	}
 	if r.dirErr != nil && !r.absent() {
@@ -760,7 +760,7 @@ func (r *AIAgentReconciler) editOwned(path string, edits []settingsEdit, managed
 		// Nothing is left in a file that exists only because of this agent.
 		remove := skipped == nil && file.existed && file.blank() && len(records) == 0 && slices.Contains(r.state.CreatedFiles, file.rel) &&
 			!slices.ContainsFunc(rest, func(o ownedEdit) bool { return o.File == file.rel })
-		if AIClient(r.Target) == TargetCodex && !r.state.ReloadPending && (remove || file.changed()) {
+		if AIClient(r.Target) == model.AgentCodex && !r.state.ReloadPending && (remove || file.changed()) {
 			if err = r.save(func(s *aiAgentState) { s.ReloadPending = true }); err != nil {
 				return file, wrote, err
 			}
@@ -834,7 +834,7 @@ func (r *aiRules) priorClaudeDenials(owned []ownedEdit) (names, permissions []st
 		case slices.Equal(edit.Path, []string{"deniedMcpServers"}):
 			for _, entry := range edit.Added {
 				name := gjson.Get(entry, "serverName").String()
-				if validClaudeDenial(name) && !r.admitsServer(TargetClaudeCode, name) {
+				if validClaudeDenial(name) && !r.admitsServer(TargetClaudeMCP, name) {
 					names = append(names, entry)
 				}
 			}
@@ -842,7 +842,7 @@ func (r *aiRules) priorClaudeDenials(owned []ownedEdit) (names, permissions []st
 			for _, entry := range edit.Added {
 				tool := strings.TrimPrefix(gjson.Parse(entry).String(), "mcp__")
 				label, wildcard := strings.CutSuffix(tool, "__*")
-				if wildcard && label != "" && label == mcpLabel(TargetClaudeCode, label) && !containsLabel(TargetClaudeCode, r.Servers, label) {
+				if wildcard && label != "" && label == mcpLabel(TargetClaudeMCP, label) && !containsLabel(TargetClaudeMCP, r.Servers, label) {
 					permissions = append(permissions, entry)
 				}
 			}

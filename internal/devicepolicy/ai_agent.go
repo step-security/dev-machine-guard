@@ -22,18 +22,18 @@ import (
 
 const (
 	CategoryAIAgent    = "ai_agent"
-	TargetClaudeCode   = model.AgentClaudeCode
-	TargetCodex        = model.AgentCodex
-	TargetClaudeSkills = "claude-code-skills"
-	TargetCodexSkills  = "codex-skills"
+	TargetClaudeMCP    = model.AgentClaudeCode + "-mcp"
+	TargetCodexMCP     = model.AgentCodex + "-mcp"
+	TargetClaudeSkills = model.AgentClaudeCode + "-skills"
+	TargetCodexSkills  = model.AgentCodex + "-skills"
 )
 
 // AIAgentTargets separates consent, removal and totals for each client and capability.
-var AIAgentTargets = []string{TargetClaudeCode, TargetCodex, TargetClaudeSkills, TargetCodexSkills}
+var AIAgentTargets = []string{TargetClaudeMCP, TargetCodexMCP, TargetClaudeSkills, TargetCodexSkills}
 
 // AIClient is the CLI that owns a policy target's settings.
 func AIClient(target string) string {
-	return strings.TrimSuffix(target, "-skills")
+	return strings.TrimSuffix(strings.TrimSuffix(target, "-skills"), "-mcp")
 }
 
 func skillTarget(target string) bool {
@@ -207,7 +207,7 @@ func (r *aiRules) valid(target string) bool {
 	}
 	// The hook denies a name with Codex's collision suffix, so allowing it is void.
 	suffixed := func(name string) bool {
-		return target == TargetCodex && codexSuffixRE.MatchString(mcpLabel(target, name))
+		return target == TargetCodexMCP && codexSuffixRE.MatchString(mcpLabel(target, name))
 	}
 	listed := map[string]bool{}
 	labels := map[string]string{} // label -> the one name that may use it
@@ -241,7 +241,7 @@ func (r *aiRules) valid(target string) bool {
 
 func validServerName(target, name string) bool {
 	parts := []string{name}
-	if rest, ok := strings.CutPrefix(name, "plugin:"); ok && target == TargetClaudeCode {
+	if rest, ok := strings.CutPrefix(name, "plugin:"); ok && target == TargetClaudeMCP {
 		if parts = strings.Split(rest, ":"); len(parts) != 2 {
 			return false
 		}
@@ -252,7 +252,7 @@ func validServerName(target, name string) bool {
 		}
 	}
 	label := mcpLabel(target, name)
-	return target != TargetCodex || !strings.Contains(label, "__") && !strings.HasSuffix(label, "_")
+	return target != TargetCodexMCP || !strings.Contains(label, "__") && !strings.HasSuffix(label, "_")
 }
 
 // Claude can deny a discovered plugin server by its exact registration even
@@ -264,7 +264,7 @@ func validClaudeDenial(name string) bool {
 // validToolName refuses, like validServerName, a Codex name whose label would
 // extend the separator: in mcp__a___b nothing tells server "a_" from tool "_b".
 func validToolName(target, name string) bool {
-	return aiTokenRE.MatchString(name) && (target != TargetCodex || !strings.HasPrefix(mcpLabel(target, name), "_"))
+	return aiTokenRE.MatchString(name) && (target != TargetCodexMCP || !strings.HasPrefix(mcpLabel(target, name), "_"))
 }
 
 // mcpLabel is how a client spells a server or method inside mcp__server__tool.
@@ -272,7 +272,7 @@ func validToolName(target, name string) bool {
 // share one Codex label.
 func mcpLabel(target, name string) string {
 	return strings.Map(func(c rune) rune {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' && target == TargetClaudeCode {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' && target == TargetClaudeMCP {
 			return c
 		}
 		return '_'
@@ -290,7 +290,7 @@ func (r *aiRules) admitsServer(target, server string) bool {
 }
 
 func sameServer(target, a, b string) bool {
-	return a == b || target == TargetCodex && mcpLabel(target, a) == mcpLabel(target, b)
+	return a == b || target == TargetCodexMCP && mcpLabel(target, a) == mcpLabel(target, b)
 }
 
 // admits decides one call. The server list wins, then the optional tool list.
@@ -390,9 +390,9 @@ func updateAIAgentState(account, target string, fn func(*aiAgentState) (*aiAgent
 		old := f.Categories[CategoryAIAgent].Targets[target].AIAgent
 		next, err := fn(old.forAccount(account))
 		if err == nil && next != nil && len(next.Owned) > 0 {
-			peer := AIClient(target)
-			if peer == target {
-				peer += "-skills"
+			peer := AIClient(target) + "-skills"
+			if skillTarget(target) {
+				peer = AIClient(target) + "-mcp"
 			}
 			sibling := f.Categories[CategoryAIAgent].Targets[peer].AIAgent
 			if sibling != nil && sibling.AccountID == next.AccountID && sibling.check(peer) == nil {

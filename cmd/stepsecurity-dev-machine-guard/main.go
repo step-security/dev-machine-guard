@@ -350,7 +350,7 @@ func main() {
 		// A failed inventory upload must not delay policy changes or removal.
 		if targetOK {
 			runPackageConfigEnforce(targetExec, log, cfg)
-			runAIAgentPolicyEnforce(targetExec, log, cfg)
+			reconcileAIAgentPolicies(targetExec, log, cfg)
 		}
 		if telemetryErr != nil {
 			restoreTarget()
@@ -472,7 +472,7 @@ func main() {
 			telemetryErr = nil
 		}
 		if runtime.GOOS != model.PlatformWindows && targetOK {
-			runAIAgentPolicyEnforce(targetExec, log, cfg)
+			reconcileAIAgentPolicies(targetExec, log, cfg)
 		}
 		if telemetryErr != nil {
 			restoreTarget()
@@ -530,7 +530,7 @@ func main() {
 		}
 
 	case "hooks install", "hooks uninstall":
-		if !runAIAgentPolicyEnforce(exec, log, cfg) {
+		if !reconcileAIAgentPolicies(exec, log, cfg) {
 			_ = capture.Stop()
 			os.Exit(1)
 		}
@@ -614,7 +614,7 @@ func main() {
 			targetExec, restoreTarget, targetOK := resolveDevicePolicyTarget(exec, log)
 			if targetOK {
 				runPackageConfigEnforce(targetExec, log, cfg)
-				runAIAgentPolicyEnforce(targetExec, log, cfg)
+				reconcileAIAgentPolicies(targetExec, log, cfg)
 			}
 			restoreTarget()
 			if telemetryErr != nil {
@@ -1089,11 +1089,11 @@ func policyExecutable() (string, error) {
 	return filepath.Join(root, updatestate.BootstrapFile), nil
 }
 
-// runAIAgentPolicyEnforce converges Claude Code and Codex to the assigned
+// reconcileAIAgentPolicies converges Claude Code and Codex to the assigned
 // policy of the signed-in user. It runs only as that user: root, SYSTEM and
 // service accounts never install a hook or fetch for a guessed identity.
 // Only an explicit hooks command uses the return value as its exit status.
-func runAIAgentPolicyEnforce(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) bool {
+func reconcileAIAgentPolicies(exec executor.Executor, log *progress.Logger, runCfg *cli.Config) bool {
 	action := devicepolicy.SyncHooks
 	switch runCfg.Command {
 	case "hooks install":

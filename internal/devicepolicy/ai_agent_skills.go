@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	expansionEvent = "UserPromptExpansion"
-	maxSkillNames  = 128
+	userPromptExpansionEvent = "UserPromptExpansion"
+	maxSkillNames            = 128
 )
 
 var skillName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -38,7 +38,7 @@ func validSkillNames(names []string, limit int) bool {
 }
 
 func skillDenial(event string) string {
-	if event == expansionEvent {
+	if event == userPromptExpansionEvent {
 		return `{"decision":"block","reason":"Blocked by your organization’s skill policy."}` + "\n"
 	}
 	return `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by your organization’s skill policy."}}` + "\n"
@@ -59,7 +59,7 @@ func allowSkillEvent(stdin io.Reader, event string) bool {
 	var ok bool
 	count := true
 	switch event {
-	case expansionEvent:
+	case userPromptExpansionEvent:
 		kind, valid := stringMember(root, "expansion_type")
 		if !valid {
 			return false
@@ -71,7 +71,7 @@ func allowSkillEvent(stdin io.Reader, event string) bool {
 			return false
 		}
 		name, ok = stringMember(root, "command_name")
-	case policyHookEvent:
+	case preToolUseEvent:
 		tool, valid := stringMember(root, "tool_name")
 		input, unique := member(root, "tool_input")
 		if !valid || !unique || !input.IsObject() {
@@ -145,16 +145,16 @@ func isSkillHandler(group, event, exe string) bool {
 	matcher := item.Get("matcher").String()
 	condition := item.Get("hooks.0.if").String()
 	switch {
-	case event == policyHookEvent && matcher == "^Skill$":
+	case event == preToolUseEvent && matcher == "^Skill$":
 		if condition != "" {
 			return false
 		}
-	case event == policyHookEvent && matcher == "^Read$":
+	case event == preToolUseEvent && matcher == "^Read$":
 		name := strings.TrimSuffix(strings.TrimPrefix(condition, "Read(//**/.claude/skills/"), "/SKILL.md)")
 		if !skillName.MatchString(name) || condition != skillReadRule(name) {
 			return false
 		}
-	case event == expansionEvent:
+	case event == userPromptExpansionEvent:
 		names := strings.Split(strings.TrimSuffix(strings.TrimPrefix(matcher, "^("), ")$"), "|")
 		if condition != "" || !validSkillNames(names, maxSkillNames) || matcher != expansionMatcher(names) {
 			return false
@@ -170,10 +170,10 @@ func expansionMatcher(names []string) string { return "^(" + strings.Join(names,
 
 func (r *AIAgentReconciler) skillHandlers(names []string) []settingsEdit {
 	var edits []settingsEdit
-	for _, event := range []string{policyHookEvent, expansionEvent} {
+	for _, event := range []string{preToolUseEvent, userPromptExpansionEvent} {
 		e := settingsEdit{path: []string{"hooks", event}, owns: func(entry string) bool { return isSkillHandler(entry, event, r.Executable) }}
 		if len(names) > 0 {
-			if event == expansionEvent {
+			if event == userPromptExpansionEvent {
 				e.add = []string{skillHandler(r.Executable, event, expansionMatcher(names), "")}
 			} else {
 				e.add = []string{skillHandler(r.Executable, event, "^Skill$", "")}
@@ -335,7 +335,7 @@ func (e ownedEdit) validSkillEdit(target string) bool {
 			return false
 		}
 		switch {
-		case e.Path[0] == "hooks" && (key == policyHookEvent || key == expansionEvent):
+		case e.Path[0] == "hooks" && (key == preToolUseEvent || key == userPromptExpansionEvent):
 			if !isSkillHandler(entry, key, "") {
 				return false
 			}

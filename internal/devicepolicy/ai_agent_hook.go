@@ -63,10 +63,10 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 		}
 		return 0
 	}
-	if len(args) != 2 || (args[0] != TargetClaudeCode && args[0] != TargetCodex) {
+	if len(args) != 2 || (args[0] != TargetClaudeMCP && args[0] != TargetCodexMCP) {
 		return deny()
 	}
-	if args[1] != policyHookEvent {
+	if args[1] != preToolUseEvent {
 		return 0
 	}
 	data, err := io.ReadAll(io.LimitReader(stdin, maxHookInput+1))
@@ -97,7 +97,7 @@ func RunPolicyHook(stdin io.Reader, stdout io.Writer, args []string) (code int) 
 		return 0
 	}
 	server, tool, ok := call.identify(target)
-	if target == TargetCodex {
+	if target == TargetCodexMCP {
 		server = state.registeredName(server)
 	}
 	passed := ok && policy.Rules.admits(target, server, tool)
@@ -155,7 +155,7 @@ func stringMember(obj gjson.Result, name string) (string, bool) {
 // could stand for several registrations, or be split in two places, is refused.
 func (c hookCall) identify(target string) (server, tool string, ok bool) {
 	rest := strings.TrimPrefix(c.tool, "mcp__")
-	if target == TargetClaudeCode {
+	if target == TargetClaudeMCP {
 		label := mcpLabel(target, c.server)
 		tool, ok = strings.CutPrefix(rest, label+"__")
 		if !ok && strings.HasPrefix(c.server, "claude.ai ") {
@@ -174,7 +174,7 @@ func (c hookCall) identify(target string) (server, tool string, ok bool) {
 // label itself when none was verified.
 func (s *aiAgentState) registeredName(label string) string {
 	for _, name := range s.Labeled {
-		if mcpLabel(TargetCodex, name) == label {
+		if mcpLabel(TargetCodexMCP, name) == label {
 			return name
 		}
 	}
@@ -293,7 +293,7 @@ func updateActivity(wait time.Duration, fn func(f *activityFile, lost bool) (cha
 		f = activityFile{SchemaVersion: 1, Targets: map[string]*activityCount{}}
 	}
 	for target, c := range f.Targets {
-		if c == nil || (target != TargetClaudeCode && target != TargetCodex && target != TargetClaudeSkills) || (c.MCPCounts != nil && c.SkillCounts != nil) {
+		if c == nil || (target != TargetClaudeMCP && target != TargetCodexMCP && target != TargetClaudeSkills) || (c.MCPCounts != nil && c.SkillCounts != nil) {
 			delete(f.Targets, target)
 			continue
 		}

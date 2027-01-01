@@ -63,10 +63,10 @@ func (e ownedEdit) valid(target string) bool {
 		return (e.isApproval() || server && leaf != "trusted_hash") && len(e.Added) == 0 &&
 			(e.Prior == "" || plainTOML(leaf, e.Prior)) && plainTOML(leaf, e.Written)
 	case path == "hooks\x00PreToolUse":
-		entry = func(s string) bool { return isPolicyHandler(target, s) }
-	case target == TargetClaudeCode && path == "deniedMcpServers":
+		entry = func(s string) bool { return isMCPHandler(target, s) }
+	case target == TargetClaudeMCP && path == "deniedMcpServers":
 		entry = func(s string) bool { return s == serverEntry(gjson.Get(s, "serverName").String()) }
-	case target == TargetClaudeCode && path == "permissions\x00deny":
+	case target == TargetClaudeMCP && path == "permissions\x00deny":
 		entry = func(s string) bool { return strings.HasPrefix(gjson.Parse(s).String(), "mcp__") }
 	default:
 		return false
@@ -81,7 +81,7 @@ func isClientFile(target, rel string) bool {
 	switch target {
 	case TargetCodexSkills:
 		names = []string{"config.toml"}
-	case TargetCodex:
+	case TargetCodexMCP:
 		names = []string{"hooks.json", "config.toml"}
 	}
 	return filepath.IsLocal(rel) && slices.Contains(names, filepath.Base(rel))
@@ -519,11 +519,11 @@ func (c *clientFile) remove() error {
 	return c.Remove()
 }
 
-// policyHandler is this agent's hook group for one client.
-func policyHandler(target, exe string) (group, command string) {
+// mcpHandler is this agent's hook group for one client.
+func mcpHandler(target, exe string) (group, command string) {
 	handler := map[string]any{"type": "command", "timeout": policyHookTimeout, "onFailure": "block"}
-	if command = exe; target == TargetClaudeCode {
-		handler["args"] = hookArgs(target)
+	if command = exe; target == TargetClaudeMCP {
+		handler["args"] = mcpHookArgs(target)
 	} else {
 		// PowerShell needs the call operator to execute a quoted path.
 		if runtime.GOOS == model.PlatformWindows {
@@ -531,30 +531,30 @@ func policyHandler(target, exe string) (group, command string) {
 		} else {
 			command = "'" + strings.ReplaceAll(exe, "'", `'\''`) + "'"
 		}
-		command += " " + strings.Join(hookArgs(target), " ")
+		command += " " + strings.Join(mcpHookArgs(target), " ")
 	}
 	handler["command"] = command
-	b, _ := json.Marshal(map[string]any{"matcher": policyHookMatcher, "hooks": []any{handler}})
+	b, _ := json.Marshal(map[string]any{"matcher": mcpHookMatcher, "hooks": []any{handler}})
 	return string(b), command
 }
 
 // HookVerb is the hidden entry point for client callbacks.
 const HookVerb = "_hook"
 
-func hookArgs(target string) []string { return []string{HookVerb, target, policyHookEvent} }
+func mcpHookArgs(target string) []string { return []string{HookVerb, target, preToolUseEvent} }
 
 const (
-	policyHookEvent   = "PreToolUse"
-	policyHookMatcher = "^mcp__.*"
+	preToolUseEvent   = "PreToolUse"
+	mcpHookMatcher    = "^mcp__.*"
 	policyHookTimeout = 5
 )
 
-// isPolicyHandler reports whether a hook group is exactly what this agent writes
+// isMCPHandler reports whether a hook group is exactly what this agent writes
 // for the program the group names.
-func isPolicyHandler(target, group string) bool {
+func isMCPHandler(target, group string) bool {
 	exe := gjson.Get(group, "hooks.0.command").String()
-	if target == TargetCodex {
-		exe = strings.TrimSuffix(exe, " "+strings.Join(hookArgs(target), " "))
+	if target == TargetCodexMCP {
+		exe = strings.TrimSuffix(exe, " "+strings.Join(mcpHookArgs(target), " "))
 		if runtime.GOOS == model.PlatformWindows {
 			exe = strings.TrimSuffix(strings.TrimPrefix(exe, "& '"), "'")
 			exe = strings.ReplaceAll(exe, "''", "'")
@@ -563,7 +563,7 @@ func isPolicyHandler(target, group string) bool {
 			exe = strings.ReplaceAll(exe, `'\''`, "'")
 		}
 	}
-	own, _ := policyHandler(target, exe)
+	own, _ := mcpHandler(target, exe)
 	return group == own
 }
 
@@ -579,7 +579,7 @@ func (e ownedEdit) isApproval() bool {
 	return len(e.Path) == 4 && slices.Equal(e.Path, approvalPath(e.Path[2]))
 }
 
-var handlerPath = []string{"hooks", policyHookEvent}
+var handlerPath = []string{"hooks", preToolUseEvent}
 
 // handlerEdit adds group, this agent's current hook entry, or takes it out. Other
 // entries are this agent's only when its record lists them.
