@@ -112,11 +112,3 @@ func scheduledSelfUpdate(exec executor.Executor, log *progress.Logger, cfg *cli.
 	}
 	selfupdate.RunUnix(context.Background(), deps)
 }
-
-// wslGuestRun reports a scan the Windows agent launched inside a WSL distro
-// (both --wsl-host-serial and --wsl-distro-id set, see
-// internal/telemetry/wsl_scan.go). Such a run scans as a guest of the
-// Windows device and never manages its own binary.
-func wslGuestRun(cfg *cli.Config) bool {
-	return cfg != nil && cfg.WSLHostSerial != "" && cfg.WSLDistroID != ""
-}

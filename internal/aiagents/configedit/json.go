@@ -3,10 +3,10 @@
 // rewrite key order, drop comments (TOML), and renormalize whitespace.
 // configedit performs path-targeted edits backed by tidwall/gjson and
 // tidwall/sjson for JSON, plus a narrow regex+mask patcher for the
-// codex_hooks TOML feature flag.
+// Codex hooks TOML feature flag.
 //
 // Scope is intentionally narrow: only what the claudecode and codex
-// adapters need.
+// adapters and the AI agent policy need.
 package configedit
 
 import (
@@ -67,6 +67,10 @@ func SetRaw(data []byte, path string, raw string) ([]byte, error) {
 	out, err := sjson.SetRawBytes(data, path, []byte(raw))
 	if err != nil {
 		return nil, fmt.Errorf("configedit: sjson set: %w", err)
+	}
+	// sjson drops what follows the root object when it adds a root key.
+	if tail := data[len(bytes.TrimRight(data, " \t\r\n")):]; len(tail) > 0 {
+		out = append(bytes.TrimRight(out, " \t\r\n"), tail...)
 	}
 	if !json.Valid(out) {
 		return nil, fmt.Errorf("configedit: sjson produced invalid JSON")

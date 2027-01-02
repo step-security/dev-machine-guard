@@ -62,6 +62,7 @@ type File struct {
 	pending      *secureFileSnapshot
 	requiredPath string
 	shared       bool
+	noBackups    bool
 }
 
 type secureFileSnapshot struct {
@@ -487,6 +488,10 @@ func (f *File) SharedWithOtherWriters() {
 	f.shared = true
 	f.requiredPath = f.relativePath
 }
+
+// WithoutBackups keeps the previous content in memory only, for a file whose
+// content this agent must never copy to disk. RestoreSnapshot still works.
+func (f *File) WithoutBackups() { f.noBackups = true }
 
 func (f *File) log(format string, args ...any) {
 	if f.home.logf != nil {
@@ -1200,6 +1205,9 @@ func (f *File) syncDir(rt *secureResolvedTarget) {
 }
 
 func (f *File) backup(rt *secureResolvedTarget, data []byte) error {
+	if f.noBackups {
+		return nil
+	}
 	file, name, err := f.createExclusive(rt, rt.base+f.backupPrefix, ".bak")
 	if err != nil {
 		return err

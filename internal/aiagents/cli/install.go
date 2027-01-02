@@ -17,7 +17,7 @@ import (
 // binary or to drive the resolver-failure branch.
 var resolveBinary = Resolve
 
-// RunInstall is the entry point for `hooks install`.
+// RunInstall installs the optional activity recorder.
 //
 // agent is the --agent flag value; "" means "every detected agent".
 // stdout/stderr are the writers main wires from os.Stdout/os.Stderr.

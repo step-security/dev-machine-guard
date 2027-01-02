@@ -12,10 +12,7 @@ import (
 
 // Config holds all parsed CLI flags.
 //
-// The hidden `_hook` runtime is intentionally NOT represented here. Agents
-// invoke `_hook` on every event and any non-zero exit is treated as a hook
-// failure, so the hot path bypasses cli.Parse entirely — see main.go's
-// early-return and internal/aiagents/cli.RunHook.
+// The hidden `_hook <agent> <event>` callback runs before Parse.
 type Config struct {
 	Command               string // "", "install", "uninstall", "send-telemetry", "identity", "configure", "configure show", "hooks install", "hooks uninstall"
 	OutputFormat          string // "pretty", "json", "html"
@@ -169,8 +166,7 @@ type Config struct {
 	TelemetryOutFile string
 }
 
-// supportedHookAgents lists the agent names accepted by `hooks --agent <name>` and `_hook <agent> ...`.
-// Supported agents: claude-code and codex; the list grows as adapters are added.
+// supportedHookAgents lists the clients accepted by hooks install and uninstall.
 var supportedHookAgents = []string{"claude-code", "codex"}
 
 // boolCount returns how many of the booleans are true. Used to keep the
@@ -196,8 +192,7 @@ func Parse(args []string) (*Config, error) {
 	// scan/output flags apply, so we branch off the main parser here to
 	// reject them with a clear error rather than silently honoring them.
 	//
-	// Note: the hidden `_hook` runtime does NOT route through Parse — main
-	// intercepts it before any init runs. Don't add a `_hook` arm here.
+	// main dispatches _hook directly to the policy handler before parsing flags.
 	if len(args) > 0 && args[0] == "hooks" {
 		return parseHooks(args[1:])
 	}
@@ -366,10 +361,8 @@ func printHooksHelp() {
 Usage: %s hooks <install|uninstall> [--agent <name>]
 
 Subcommands:
-  install              Install audit-mode hooks for detected AI coding agents.
-                       Hook events are uploaded to your StepSecurity dashboard;
-                       no agent activity is blocked.
-  uninstall            Remove hooks previously installed by this tool.
+  install              Apply or repair the assigned MCP and skill controls.
+  uninstall            Remove policy settings and hooks after the service confirms unassignment.
 
 Options:
   --agent <name>       Target a specific agent (default: every detected agent).
@@ -379,12 +372,14 @@ Options:
                        to disable file logging. Equivalent to $STEPSECURITY_HOME.
 
 Examples:
-  %s hooks install                       # install for every detected agent
+  %s hooks install                       # apply assigned policies for this user
   %s hooks install --agent claude-code   # install only for Claude Code
-  %s hooks uninstall                     # remove all DMG-owned hook entries
+  %s hooks uninstall                     # clean up after unassignment
 
-Diagnostics:
-  Hook errors are appended to ~/.stepsecurity/ai-agent-hook-errors.jsonl.
+Use these commands as the enrolled user. For Codex, keep a normal CLI chat
+open so DMG can verify the hook with the shared Codex process.
+Scheduled scans also apply changes. The hook makes a local decision without
+uploading prompts, tool arguments or session transcripts.
 
 %s
 `, buildinfo.Version, name, strings.Join(supportedHookAgents, ", "),
@@ -404,7 +399,7 @@ Commands:
   uninstall            Remove scheduled scanning (enterprise)
   send-telemetry       Upload scan results to the StepSecurity dashboard (enterprise)
   identity             Show the device identity this machine reports under (--json for one object)
-  hooks                Install/uninstall AI coding agent hooks (run '%s hooks --help')
+  hooks                Manage AI agent policy hooks (run '%s hooks --help')
 
 Output formats (community mode, mutually exclusive):
 %s

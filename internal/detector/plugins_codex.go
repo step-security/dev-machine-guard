@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"net"
@@ -137,10 +138,7 @@ type codexAdapter struct {
 // no home on this machine.
 func (s *pluginScan) detectCodex() *model.AgentPluginContext {
 	homeEnv := s.d.exec.Getenv("CODEX_HOME")
-	codexHome := filepath.Join(s.home, ".codex")
-	if homeEnv != "" {
-		codexHome = filepath.Clean(homeEnv)
-	}
+	codexHome := codexConfigDir(s.d.exec, s.home)
 	pluginRoot := filepath.Join(codexHome, "plugins")
 	if state, _, _ := s.stat(s.guarded(codexHome), codexHome); state != fileDir {
 		if state != fileAbsent || homeEnv != "" {
@@ -207,7 +205,7 @@ func (a *codexAdapter) readConfigs() {
 		if absent {
 			continue
 		}
-		if code == "" && toml.Unmarshal(data, &layer.config) != nil {
+		if code == "" && toml.Unmarshal(bytes.TrimPrefix(data, utf8BOM), &layer.config) != nil {
 			code = model.AgentScanErrParseFailed
 		}
 		if code != "" {

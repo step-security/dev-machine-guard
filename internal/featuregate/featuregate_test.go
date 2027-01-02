@@ -7,17 +7,15 @@ import (
 
 func TestIsEnabled_DefaultDeny(t *testing.T) {
 	resetOverride(t)
-	for _, f := range []Feature{FeatureAIAgentHooks} {
-		if IsEnabled(f) {
-			t.Errorf("%s should be gated by default", f)
-		}
+	if IsEnabled("test-gated-feature") {
+		t.Error("an unlisted feature should be gated by default")
 	}
 }
 
 func TestIsEnabled_OverrideEnablesEverything(t *testing.T) {
 	resetOverride(t)
 	EnableOverride()
-	for _, f := range []Feature{FeatureAIAgentHooks, FeatureNPMRCAudit, FeaturePipConfigAudit, FeaturePnpmConfigAudit, FeatureBunConfigAudit, FeatureYarnConfigAudit} {
+	for _, f := range []Feature{"test-gated-feature", FeatureNPMRCAudit, FeaturePipConfigAudit, FeaturePnpmConfigAudit, FeatureBunConfigAudit, FeatureYarnConfigAudit} {
 		if !IsEnabled(f) {
 			t.Errorf("%s should be enabled when override is set", f)
 		}
@@ -25,8 +23,8 @@ func TestIsEnabled_OverrideEnablesEverything(t *testing.T) {
 }
 
 func TestUnavailableMessage(t *testing.T) {
-	msg := UnavailableMessage("hooks install")
-	if !strings.Contains(msg, "hooks install") {
+	msg := UnavailableMessage("test-command")
+	if !strings.Contains(msg, "test-command") {
 		t.Errorf("message %q should name the command", msg)
 	}
 	if !strings.Contains(msg, "beta") {

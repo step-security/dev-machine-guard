@@ -606,6 +606,14 @@ func claudeConfigDir(exec executor.Executor, home string) string {
 	return filepath.Join(home, ".claude")
 }
 
+// codexConfigDir is ~/.codex, or CODEX_HOME when visible to this process.
+func codexConfigDir(exec executor.Executor, home string) string {
+	if cfg := exec.Getenv("CODEX_HOME"); cfg != "" {
+		return filepath.Clean(cfg)
+	}
+	return filepath.Join(home, ".codex")
+}
+
 // enumerateCommands inventories standalone Claude command Markdown files under
 // the user commands root and each discovered project's .claude/commands. Each
 // file is one AgentSkill row of definition kind "command"; the callable name

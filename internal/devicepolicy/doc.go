@@ -7,11 +7,12 @@
 // itself performs the disabling — the agent never uninstalls extensions,
 // never installs anything, and never touches non-VS-Code IDEs.
 //
-// This subsystem shares NO code or state with the AI-agent hook-policy feature
-// in internal/aiagents (PRD N11). The backend computes the compiled
-// extensions.allowed object and a content hash; the agent applies it verbatim
-// (compacted for canonical comparison) and never re-implements allow/deny
-// merging, so on-device and exported enforcement stay at parity.
+// This subsystem shares no state with the AI-agent observer hooks in
+// internal/aiagents, only the settings editors in aiagents/configedit. The
+// backend computes the compiled extensions.allowed object and a content hash;
+// the agent applies it verbatim (compacted for canonical comparison) and never
+// re-implements allow/deny merging, so on-device and exported enforcement stay
+// at parity.
 //
 // Scope: Windows, macOS, and Linux, all through the same settings.json writer
 // — only the per-OS path differs (%APPDATA%\Code\User, ~/Library/Application
@@ -31,4 +32,17 @@
 //     existing developer-mdm-agent auth channel.
 //   - Reconciler (reconcile.go): orchestrates fetch → probe → idempotency →
 //     drift → ownership-safe write → verify → report, with malformed-→-no-op.
+//
+// The ai_agent category has its own path, because its policy belongs
+// to one user of the device, and is also enforced between scheduled runs:
+//   - ai_agent.go: policy validation, content hashes and local decisions.
+//   - ai_agent_reconcile.go: apply, removal and reporting for Claude Code and
+//     Codex. It narrows the client's own settings and installs a hook.
+//   - ai_agent_hook.go: the hook itself. It decides each MCP call from the
+//     cached policy, with no network, and denies what it cannot decide.
+//   - ai_agent_native.go: settings edits that can be taken back exactly.
+//   - ai_agent_codex.go: approval of the one hook definition, and proof that
+//     open chats loaded it, through the Codex daemon the user already runs.
+//     Its config reload can also activate other changes the user had already
+//     approved.
 package devicepolicy

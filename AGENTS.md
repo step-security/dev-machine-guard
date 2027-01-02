@@ -359,10 +359,10 @@ and pre-logger startup/signal paths).
 only at entry points (and deliberately in cleanup/`recover` paths where the inherited ctx may *be* the
 failure). Long operations carve named per-phase budgets off the parent.
 
-### 6.7 `panic`/`recover` — only at fail-open boundaries
-Exactly two sanctioned `recover()` sites, both documented: the hook entry point (silent fail-open so a
-panic still exits 0) and the top-level `telemetry.Run` (converts a panic into a reported failure row
-before exit). **Do not add `recover()` inside detectors or per-item loops.**
+### 6.7 `panic`/`recover` at process boundaries
+The policy hook returns a denial on panic. The standalone activity recorder retains its
+fail-open behavior. The top-level `telemetry.Run` converts a panic into a reported failure row
+before exit. **Do not add `recover()` inside detectors or per-item loops.**
 
 ### 6.8 Treat external data as hostile
 Bound reads (`io.LimitReader`), `TrimSpace` + empty-check before `json.Unmarshal`, tolerate unmarshal
@@ -618,8 +618,9 @@ default:     return output.Pretty(os.Stdout, result, cfg.ColorMode)
   `TestFlagTable_EveryKeyReachesConfigFile` fail until the flag exists and reaches the file.
 - **Exit-code contract** (scheduler-facing — use these, don't invent new ones): `0` success ·
   `1` generic failure/usage/config error · `2` execution-watchdog hard timeout (and `--exec` launcher
-  misuse) · `130` SIGINT/SIGTERM. **The hidden `_hook` path MUST exit `0` even on bad args** (agents
-  treat any non-zero as a hook block).
+  misuse) · `130` SIGINT/SIGTERM. The hidden `_hook <agent> PreToolUse` path returns `0` with
+  no output for a pass or a fixed denial on stdout for a block, including malformed arguments.
+  If the denial cannot be written, exit `2` so the client blocks the call.
 - **Version:** the semantic version is the `Version` const in `internal/buildinfo/version.go` — **bump
   it there** (the Makefile greps it for MSI versioning). Git commit/tag/branch are `-ldflags`-injected
   vars. Print via `buildinfo.VersionString()`.

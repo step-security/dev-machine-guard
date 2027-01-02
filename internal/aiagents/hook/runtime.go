@@ -1,13 +1,6 @@
-// Package hook implements the bounded, fail-open hot path invoked by
-// `stepsecurity-dev-machine-guard _hook <agent> <hookEvent>`. Every stage
-// MUST be capped, redaction-first, and resilient to internal errors:
-// the agent waits for stdout, so a failure here can never become a
-// non-zero exit or a stalled response.
-//
-// Persistence-by-design omission: this package does NOT write
-// events.jsonl. The only on-disk artifact is the errors log appended
-// through the LogError seam; the event itself is either delivered to
-// UploadEvent or dropped.
+// Package hook implements the optional activity recorder. Recording failures
+// leave the action allowed. The _hook command uses devicepolicy.RunPolicyHook
+// instead and never sends events through this recorder.
 package hook
 
 import (

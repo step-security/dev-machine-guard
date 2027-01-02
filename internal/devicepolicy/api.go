@@ -84,6 +84,21 @@ type policyEnvelope struct {
 	Enforcement string          `json:"enforcement,omitempty"` // "dmg" | "mdm" | ""
 }
 
+// AI policies rely on the enrolled HTTPS base URL. Reject an endpoint that
+// swallows the API path, and never forward credentials or reports to a redirect.
+func policyClient(client *http.Client, endpoint, category string) (*http.Client, error) {
+	if category != CategoryAIAgent {
+		return client, nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(endpoint, "?#") {
+		return nil, errors.New("AI agent policies require an HTTPS base URL")
+	}
+	scoped := *client
+	scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &scoped, nil
+}
+
 // Fetcher returns the effective policy for one device + category + target.
 type Fetcher interface {
 	Fetch(ctx context.Context, customerID, deviceID, category, target string) (EffectivePolicy, error)
@@ -91,9 +106,17 @@ type Fetcher interface {
 
 // HTTPFetcher is the production Fetcher. Safe for concurrent use.
 type HTTPFetcher struct {
-	endpoint string
-	apiKey   string
-	http     *http.Client
+	endpoint  string
+	apiKey    string
+	http      *http.Client
+	userToken string // set only for a policy scoped to one user of the device
+}
+
+// ForUser returns a fetcher that asks for one user's policy on the device.
+func (c *HTTPFetcher) ForUser(userToken string) *HTTPFetcher {
+	scoped := *c
+	scoped.userToken = userToken
+	return &scoped
 }
 
 // NewHTTPFetcher builds a Fetcher from the same strict enterprise-config gate
@@ -156,11 +179,18 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 		target = TargetVSCode
 	}
 
+	client, err := policyClient(c.http, c.endpoint, category)
+	if err != nil {
+		return EffectivePolicy{}, err
+	}
 	endpoint := c.endpoint +
 		"/v1/" + url.PathEscape(customerID) +
 		"/developer-mdm-agent/run-config?device_id=" + url.QueryEscape(deviceID) +
 		"&category=" + url.QueryEscape(category) +
 		"&target=" + url.QueryEscape(target)
+	if c.userToken != "" {
+		endpoint += "&user_token=" + url.QueryEscape(c.userToken)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -170,13 +200,17 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return EffectivePolicy{}, fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if category == CategoryAIAgent {
+			// The reply can quote rules, which name the user's servers.
+			return EffectivePolicy{}, fmt.Errorf("devicepolicy: unexpected status %d", resp.StatusCode)
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		return EffectivePolicy{}, fmt.Errorf("devicepolicy: unexpected status %d: %s",
 			resp.StatusCode, redact.String(strings.TrimSpace(string(snippet))))
@@ -189,6 +223,9 @@ func (c *HTTPFetcher) Fetch(ctx context.Context, customerID, deviceID, category,
 	// Decode only the `policy` sub-object of run-config; sibling fields
 	// (detection_rules, …) are ignored. The pointer distinguishes an
 	// omitted/null policy (no directive) from a present one.
+	if category == CategoryAIAgent && !routedOnce(body, category, target) {
+		return EffectivePolicy{}, errors.New("devicepolicy: malformed AI agent policy response")
+	}
 	var env struct {
 		Policy *policyEnvelope `json:"policy"`
 	}
@@ -334,6 +371,26 @@ type ComplianceReport struct {
 	Platform             string          `json:"platform"`
 	Observed             json.RawMessage `json:"observed,omitempty"`
 	EvaluatedEnforcement string          `json:"evaluated_enforcement,omitempty"`
+	UserToken            string          `json:"user_token,omitempty"`
+	AIAgent              *AIAgentReport  `json:"ai_agent,omitempty"`
+}
+
+// AIAgentReport is the AI agent part of a compliance report. A removal report
+// carries only the reason.
+type AIAgentReport struct {
+	ProfileID   string          `json:"profile_id,omitempty"`
+	PolicyID    string          `json:"policy_id,omitempty"`
+	GrantID     string          `json:"grant_id,omitempty"`
+	Reason      string          `json:"reason"`
+	MCPCounts   *DecisionCounts `json:"mcp_counts,omitempty"`
+	SkillCounts *DecisionCounts `json:"skill_counts,omitempty"`
+}
+
+// DecisionCounts are running totals of observed hook decisions for one grant.
+type DecisionCounts struct {
+	Passed     int64 `json:"passed"`
+	Denied     int64 `json:"denied"`
+	Incomplete bool  `json:"incomplete"`
 }
 
 // Reporter submits a compliance report for one device.
@@ -394,6 +451,10 @@ func (c *HTTPReporter) Report(ctx context.Context, customerID, deviceID string, 
 		return fmt.Errorf("devicepolicy: marshal report: %w", err)
 	}
 
+	client, err := policyClient(c.http, c.endpoint, r.Category)
+	if err != nil {
+		return err
+	}
 	endpoint := c.endpoint +
 		"/v1/" + url.PathEscape(customerID) +
 		"/developer-mdm-agent/devices/" + url.PathEscape(deviceID) +
@@ -408,13 +469,17 @@ func (c *HTTPReporter) Report(ctx context.Context, customerID, deviceID string, 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "dmg/"+buildinfo.Version)
 
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("devicepolicy: transport: %s", redact.String(err.Error()))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if r.Category == CategoryAIAgent {
+			// The reply can quote rules, which name the user's servers.
+			return fmt.Errorf("devicepolicy: unexpected status %d", resp.StatusCode)
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		return fmt.Errorf("devicepolicy: unexpected status %d: %s",
 			resp.StatusCode, redact.String(strings.TrimSpace(string(snippet))))

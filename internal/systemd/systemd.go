@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/step-security/dev-machine-guard/internal/config"
 	"github.com/step-security/dev-machine-guard/internal/executor"
@@ -24,7 +25,7 @@ const unitName = "stepsecurity-dev-machine-guard"
 // empty when the home directory cannot be resolved.
 func TimerUnitPath() string {
 	homeDir, _ := os.UserHomeDir()
-	if homeDir == "" {
+	if !filepath.IsAbs(homeDir) {
 		return ""
 	}
 	return filepath.Join(homeDir, ".config", "systemd", "user", unitName+".timer")
@@ -51,6 +52,11 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 		return fmt.Errorf("systemd install as root is not supported — run as the target user (system-wide unit deployment will land in a future release)")
 	}
 
+	timerPath := TimerUnitPath()
+	if timerPath == "" {
+		return errNoUserUnitDir
+	}
+
 	// Check for existing installation and upgrade
 	if isConfigured(ctx, exec) {
 		log.Progress("Existing agent installation detected. Upgrading...")
@@ -70,13 +76,12 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 		hours = 4
 	}
 
-	homeDir, _ := os.UserHomeDir()
 	logDir := paths.Home()
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return fmt.Errorf("creating log directory: %w", err)
 	}
 
-	unitDir := filepath.Join(homeDir, ".config", "systemd", "user")
+	unitDir := filepath.Dir(timerPath)
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return fmt.Errorf("creating systemd user unit directory: %w", err)
 	}
@@ -95,7 +100,6 @@ func Install(exec executor.Executor, log *progress.Logger) error {
 	}
 
 	// Write timer unit
-	timerPath := filepath.Join(unitDir, unitName+".timer")
 	if err := writeTemplate(timerPath, timerTmpl, data); err != nil {
 		return fmt.Errorf("writing timer unit: %w", err)
 	}
@@ -157,9 +161,29 @@ func StartTimer(exec executor.Executor, log *progress.Logger) error {
 func Uninstall(exec executor.Executor, log *progress.Logger) error {
 	ctx := context.Background()
 
-	if !isConfigured(ctx, exec) {
+	if exec.IsRoot() {
+		return errors.New("systemd uninstall must run as the user who installed the agent")
+	}
+	// Stopped timers disappear from list-timers even when both units remain.
+	timer := TimerUnitPath()
+	if timer == "" {
+		return errNoUserUnitDir
+	}
+	found := false
+	for _, path := range []string{timer, filepath.Join(filepath.Dir(timer), ServiceUnitName())} {
+		if _, err := exec.Stat(path); err == nil {
+			found = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("checking systemd user units: %w", err)
+		}
+	}
+	stdout, _, code, err := exec.RunWithTimeout(ctx, 10*time.Second, "systemctl", "--user", "list-timers", "--no-pager")
+	if !found && !strings.Contains(stdout, unitName) {
 		log.Progress("Agent is not currently configured for periodic execution")
 		return nil
+	}
+	if err != nil || code != 0 {
+		return errors.New("systemd: cannot reach the user manager, retry from the signed-in user's session")
 	}
 
 	return doUninstall(ctx, exec, log)
@@ -168,7 +192,9 @@ func Uninstall(exec executor.Executor, log *progress.Logger) error {
 func doUninstall(ctx context.Context, exec executor.Executor, log *progress.Logger) error {
 	// Disable and stop the timer
 	if _, stderr, code, err := exec.Run(ctx, "systemctl", "--user", "disable", "--now", unitName+".timer"); err != nil || code != 0 {
-		log.Debug("systemctl disable --now %s.timer: exit_code=%d err=%v stderr=%q (ignored)", unitName, code, err, strings.TrimSpace(stderr))
+		if exec.FileExists(TimerUnitPath()) {
+			return fmt.Errorf("disabling systemd user timer (exit code %d): %s", code, strings.TrimSpace(stderr))
+		}
 	}
 	log.Progress("Disabled systemd timer")
 
@@ -181,24 +207,31 @@ func doUninstall(ctx context.Context, exec executor.Executor, log *progress.Logg
 	stillActive := serviceActive(ctx, exec)
 
 	// Remove unit files
-	homeDir, _ := os.UserHomeDir()
-	unitDir := filepath.Join(homeDir, ".config", "systemd", "user")
+	unitDir := filepath.Dir(TimerUnitPath())
+	var removeErr error
 	for _, suffix := range []string{".service", ".timer"} {
 		unitPath := filepath.Join(unitDir, unitName+suffix)
 		if err := os.Remove(unitPath); err == nil {
 			log.Progress("Removed %s", unitPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			removeErr = errors.Join(removeErr, err)
 		}
 	}
 
 	// Reload
 	_, _, _, _ = exec.Run(ctx, "systemctl", "--user", "daemon-reload")
 
-	log.Progress("systemd configuration removed successfully")
 	if stillActive {
 		return fmt.Errorf("%w: %s.service is still active after systemctl stop; the device stays registered until the agent has stopped", errStillRunning, unitName)
 	}
+	if removeErr != nil {
+		return fmt.Errorf("removing systemd user units: %w", removeErr)
+	}
+	log.Progress("systemd configuration removed successfully")
 	return nil
 }
+
+var errNoUserUnitDir = errors.New("systemd: cannot locate the user unit directory")
 
 // errStillRunning is returned by Uninstall when the agent service survived the
 // teardown; the unit files are removed all the same.
