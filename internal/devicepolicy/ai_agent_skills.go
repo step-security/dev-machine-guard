@@ -15,7 +15,6 @@ import (
 
 	"github.com/step-security/dev-machine-guard/internal/detector"
 	"github.com/step-security/dev-machine-guard/internal/detector/configaudit"
-	"github.com/step-security/dev-machine-guard/internal/model"
 )
 
 const (
@@ -247,7 +246,7 @@ func (r *AIAgentReconciler) applySkills(ctx context.Context, rules *aiRules, ver
 	if inv.HooksOff || inv.ProjectHooksOff {
 		r.fail(aiReasonManagedConflict, nil)
 	}
-	if r.Platform != model.PlatformLinux || filepath.Base(r.dir) != ".claude" {
+	if filepath.Base(r.dir) != ".claude" {
 		r.fail(aiReasonUnsupportedSource, nil)
 	}
 	edits := r.planClaudeSkills(names, inv.HooksOff)
