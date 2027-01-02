@@ -11,7 +11,7 @@ See [VERSIONING.md](VERSIONING.md) for why the version starts at 1.8.1.
 
 ### Added
 
-- Added skill blocklists for Claude Code CLI on macOS, Linux and Windows. DMG checks skill calls, matching slash commands and direct reads of blocked `.claude/skills/<name>/SKILL.md` files through Claude’s Read tool. DMG reports incomplete coverage when it cannot verify all relevant skill sources, including blocked skills supplied by plugins.
+- Added allowlists and blocklists for personal and known project skills in Claude Code CLI and Codex CLI on macOS, Linux and Windows. New skills can remain available until the next successful scan and client refresh. Claude Code also checks skill calls, matching slash commands and reads of blocked skill manifests through its Read tool. Codex uses native settings only and reports no skill invocation counts. Plugin-provided skills are outside this scope.
 - Added local MCP policy checks for Claude Code CLI and Codex CLI. DMG 1.21 targets macOS, Linux and Windows. Windows requires the 1.21 MSI launcher. Codex setup requires the user's shared Codex process to be running when DMG syncs. When user hooks are disabled, DMG cannot block a Codex server defined only in project or system settings. Unassign the policy and confirm removal for each user before uninstalling or downgrading DMG.
 
 ### Fixed

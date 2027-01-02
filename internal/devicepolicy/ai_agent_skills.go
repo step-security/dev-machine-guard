@@ -114,7 +114,8 @@ func allowSkillEvent(stdin io.Reader, event string) bool {
 	if p.Clear {
 		return true
 	}
-	allowed := !slices.Contains(p.Rules.Skills, name) && !slices.Contains(state.SkillNames, name)
+	// Only a blocklist names denials directly. An allowlist is resolved at scan time.
+	allowed := !slices.Contains(state.SkillNames, name) && (p.Rules.Mode != aiModeBlock || !slices.Contains(p.Rules.Skills, name))
 	if count && state.canCount(p) {
 		_ = countDecision(p.Target, p.GrantID, allowed, snapshot)
 	}
@@ -226,14 +227,13 @@ func (r *AIAgentReconciler) applySkills(ctx context.Context, rules *aiRules, ver
 		return false
 	}
 	inv := detector.InspectSkillSources(ctx, r.Exec, r.Skipper, client)
-	names, matched := r.resolveSkillNames(rules.Skills, inv)
+	names, matched := r.resolveSkillNames(rules, inv)
 	if err := r.save(func(s *aiAgentState) { s.SkillNames = names }); err != nil {
 		r.fail(aiReasonWriteFailed, err)
 		return false
 	}
 	if r.Target == TargetCodexSkills {
-		// Structured selections can load a skill before any public tool event.
-		r.fail(aiReasonUnsupportedSource, nil)
+		// Codex skill compliance covers only the native settings and reload.
 		_, _, err := r.edit(filepath.Join(r.dir, "config.toml"), []settingsEdit{{path: codexSkillPath, add: names}})
 		if err != nil {
 			r.fail(aiReasonWriteFailed, err)
@@ -270,8 +270,12 @@ func (r *AIAgentReconciler) planClaudeSkills(names []string, hooksOff bool) []se
 	return edits
 }
 
-func (r *AIAgentReconciler) resolveSkillNames(literals []string, inv detector.AgentInventory) ([]string, bool) {
-	names := slices.Clone(literals)
+func (r *AIAgentReconciler) resolveSkillNames(rules *aiRules, inv detector.AgentInventory) ([]string, bool) {
+	var names []string
+	if rules.Mode == aiModeBlock {
+		// Block a listed name even before the skill is installed.
+		names = slices.Clone(rules.Skills)
+	}
 	matched := false
 	add := func(name string) {
 		if slices.Contains(names, name) {
@@ -284,20 +288,25 @@ func (r *AIAgentReconciler) resolveSkillNames(literals []string, inv detector.Ag
 		names = append(names, name)
 	}
 	for _, skill := range inv.Skills {
-		if !slices.Contains(literals, skill.Folder) && !slices.Contains(literals, skill.Name) {
+		listed := slices.Contains(rules.Skills, skill.Folder) || slices.Contains(rules.Skills, skill.Name)
+		if listed == (rules.Mode == aiModeAllow) {
 			continue
 		}
 		matched = true
 		if skill.Uncovered {
 			r.fail(aiReasonUnsupportedSource, nil)
-			continue
 		}
 		add(skill.Name)
 		add(skill.Folder)
 	}
 	if !inv.Complete {
 		r.fail(aiReasonUnsupportedSource, nil)
+		// Only a missing source warrants carrying denials between scans.
+		// A known but unsupported skill must not keep unrelated names blocked.
 		for _, n := range r.state.SkillNames {
+			if rules.Mode == aiModeAllow && slices.Contains(rules.Skills, n) {
+				continue
+			}
 			add(n)
 		}
 	}

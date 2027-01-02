@@ -236,7 +236,7 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 		return "", errors.Join(err, r.report(ctx, aiReasonWriteFailed, p.Hash, p, nil))
 	}
 	counts := r.counts(p, prior)
-	if r.Platform == model.PlatformWindows {
+	if r.Platform == model.PlatformWindows && r.Target != TargetCodexSkills {
 		// A previous version can run the scan while the bootstrap points at
 		// a different agent. Check that the callback understands this policy format.
 		out, _, code, err := r.Exec.RunWithTimeout(ctx, 6*time.Second, r.Executable, HookVerb, hookPolicyProbe)
@@ -274,7 +274,7 @@ func (r *AIAgentReconciler) Reconcile(ctx context.Context, action HookAction) (s
 	}
 	err = r.report(ctx, reason, p.Hash, p, counts)
 	if reason == aiReasonReloadUnverified {
-		return "settings saved, hooks not yet verified in running sessions", err
+		return "settings saved, reload not yet verified in running sessions", err
 	}
 	if action == InstallHooks && aiReasonState[reason] != StateCompliant {
 		return "", errors.Join(fmt.Errorf("policy not verified (%s)", reason), err)
@@ -312,7 +312,10 @@ func (r *AIAgentReconciler) accept(policy json.RawMessage, clear bool) error {
 			*next = *cur
 		}
 		if !samePolicy(next.Policy, policy) {
-			next.SkillNames = nil
+			// Keep the last resolved denials until the new inventory is ready.
+			if clear {
+				next.SkillNames = nil
+			}
 			next.Policy = policy
 		}
 		// Resume counting only after discarding any disputed totals.

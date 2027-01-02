@@ -196,7 +196,7 @@ func (p *aiPolicy) valid() bool {
 
 func (r *aiRules) valid(target string) bool {
 	if skillTarget(target) {
-		return (target != TargetCodexSkills || r.Reporting == aiReportingOff) && r.Version == 1 && r.Mode == aiModeBlock && r.Servers == nil && r.Tools == nil &&
+		return (target != TargetCodexSkills || r.Reporting == aiReportingOff) && r.Version == 1 && (r.Mode == aiModeBlock || r.Mode == aiModeAllow) && r.Servers == nil && r.Tools == nil &&
 			(r.Reporting == aiReportingCounts || r.Reporting == aiReportingOff) && validSkillNames(r.Skills, 64)
 	}
 	if r.Skills != nil || r.Version != 1 || (r.Mode != aiModeBlock && r.Mode != aiModeAllow) || r.Servers == nil || r.Tools == nil ||
@@ -328,7 +328,7 @@ type aiAgentState struct {
 	// matches a server in the rules, and stood for no other registration in the
 	// last complete inventory. Codex reports only the label.
 	Labeled []string `json:"labeled,omitempty"`
-	// SkillNames also includes the folder and declared aliases found at sync.
+	// SkillNames holds the resolved denials, including folder and declared names.
 	SkillNames []string `json:"skill_names,omitempty"`
 	// ReloadPending is set before a Codex settings change and unset once the
 	// running daemon has loaded it.

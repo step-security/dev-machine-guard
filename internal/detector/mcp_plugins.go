@@ -151,7 +151,7 @@ func InspectAgent(ctx context.Context, exec executor.Executor, skipper *tcc.Skip
 	return inspectClient(ctx, exec, skipper, agent, false)
 }
 
-// InspectSkillSources reuses the client's trusted projects and plugin roots.
+// InspectSkillSources covers personal skills and the client’s known projects.
 // It does not run the inventory usage or transcript collectors.
 func InspectSkillSources(ctx context.Context, exec executor.Executor, skipper *tcc.Skipper, agent string) AgentInventory {
 	return inspectClient(ctx, exec, skipper, agent, true)
@@ -216,7 +216,9 @@ func inspectClient(ctx context.Context, exec executor.Executor, skipper *tcc.Ski
 			}
 		}
 		inv.readSettings(s)
-		plugins = s.detectClaude()
+		if !skills {
+			plugins = s.detectClaude()
+		}
 	} else {
 		type config struct {
 			MCPServers map[string]map[string]any `toml:"mcp_servers"`
@@ -248,19 +250,22 @@ func inspectClient(ctx context.Context, exec executor.Executor, skipper *tcc.Ski
 			}
 		}
 		setProjects(trusted)
-		system := read(s.codexSystemConfigPath(), false)
-		for _, p := range s.projects {
-			read(filepath.Join(p, ".codex", codexConfigFile), false)
+		if !skills {
+			system := read(s.codexSystemConfigPath(), false)
+			for _, p := range s.projects {
+				read(filepath.Join(p, ".codex", codexConfigFile), false)
+			}
+			inv.readSettings(s)
+			if inv.ProjectHooksOff {
+				// System registrations also apply in projects that disable user hooks.
+				inv.ServersInProjectsWithHooksOff = append(inv.ServersInProjectsWithHooksOff, sortedMapKeys(system.MCPServers)...)
+			}
+			plugins = s.detectCodex()
 		}
-		inv.readSettings(s)
-		if inv.ProjectHooksOff {
-			// System registrations also apply in projects that disable user hooks.
-			inv.ServersInProjectsWithHooksOff = append(inv.ServersInProjectsWithHooksOff, sortedMapKeys(system.MCPServers)...)
-		}
-		plugins = s.detectCodex()
 	}
 	if skills {
 		inv.collectSkillNames(s)
+		return inv
 	}
 	if plugins == nil {
 		inv.Complete = inv.Complete && ctx.Err() == nil
@@ -273,9 +278,6 @@ func inspectClient(ctx context.Context, exec executor.Executor, skipper *tcc.Ski
 		}
 		inv.Complete = inv.Complete && p.ComponentStatus == model.AgentScanStatusComplete
 		for _, c := range p.Components {
-			if skills && c.Kind == model.PluginComponentSkill {
-				inv.Skills = append(inv.Skills, SkillIdentity{Name: c.Name, Uncovered: true})
-			}
 			// A failed read can leave a component named after the file, not a server.
 			if c.Kind != model.PluginComponentMCP || c.MCPConfig == nil {
 				continue
@@ -329,7 +331,7 @@ func VersionAtLeast(version, floor string) bool {
 // Only inspect personal and known project roots of the selected CLI.
 func (inv *AgentInventory) collectSkillNames(s *pluginScan) {
 	var info model.AgentSkillScanInfo
-	add := func(dir, scope string) {
+	add := func(dir, scope, exclude string) {
 		if s.ctx.Err() != nil || s.d.skipper.WithinProtected(dir) {
 			inv.Complete = false
 			return
@@ -342,23 +344,26 @@ func (inv *AgentInventory) collectSkillNames(s *pluginScan) {
 			inv.Complete = false
 			return
 		}
-		root := skillsRoot{path: dir, scope: scope, agent: inv.agent}
+		root := skillsRoot{path: dir, scope: scope, agent: inv.agent, excludeName: exclude}
 		for _, entry := range s.d.enumerateRoot(s.ctx, root, &info, s.memo) {
 			skill := entry.rec
 			inv.Skills = append(inv.Skills, SkillIdentity{Folder: skill.SkillSlug, Name: skill.SkillName,
 				Uncovered: entry.isSymlink || strings.Contains(skill.RootRelPath, "/") || skill.FrontmatterError != ""})
 		}
 	}
-	add(filepath.Join(AgentConfigDir(s.d.exec, s.home, inv.agent), "skills"), "global")
+	dir := AgentConfigDir(s.d.exec, s.home, inv.agent)
 	if inv.agent == model.AgentCodex {
-		add(filepath.Join(s.home, ".agents", "skills"), "global")
+		add(filepath.Join(dir, "skills"), "global", ".system")
+		add(filepath.Join(s.home, ".agents", "skills"), "global", "")
+	} else {
+		add(filepath.Join(dir, "skills"), "global", "")
 	}
 	for _, p := range s.projects {
 		if inv.agent == model.AgentClaudeCode {
-			add(filepath.Join(p, ".claude", "skills"), "project")
+			add(filepath.Join(p, ".claude", "skills"), "project", "")
 		} else {
-			add(filepath.Join(p, ".codex", "skills"), "project")
-			add(filepath.Join(p, ".agents", "skills"), "project")
+			add(filepath.Join(p, ".codex", "skills"), "project", "")
+			add(filepath.Join(p, ".agents", "skills"), "project", "")
 		}
 	}
 	inv.Complete = inv.Complete && !info.Truncated && len(info.Errors) == 0 && s.ctx.Err() == nil
